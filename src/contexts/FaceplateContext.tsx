@@ -154,7 +154,12 @@ export function FaceplateProvider({ children, legacyThemeName = 'white' }:
       .then((j: string | null) => {
         if (live) setStoredKnown(true);
         if (!live || touched.current) return;
-        const { settings: s, crashed } = decideLaunch(parseSettings(j, legacyThemeName), launchMark);
+        // PADDY SDR: a FIRST launch (nothing stored) starts from the Paddy look — brushed-black chassis
+        // with cyan (teal) readouts and the green controls. DEFAULT_SETTINGS itself is left alone (its
+        // tests and the upstream "default = today's deck" rule stay true); the user can change every
+        // part in the faceplate settings, and the choice is stored like any other.
+        const seed = j ?? JSON.stringify({ chassis: 'black', text: 'teal' });
+        const { settings: s, crashed } = decideLaunch(parseSettings(seed, legacyThemeName), launchMark);
         // ★ Written BEFORE the stored faceplate is drawn: this launch is now the one on trial.
         faceplateGuard.arm(s);
         setSettings(s);

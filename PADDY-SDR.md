@@ -10,6 +10,7 @@ original copyright notices. Not an official VibeSDR build.
 |---|---|
 | App name "Paddy SDR", Android id `nl.paddysdr.app` (installs next to VibeSDR) | `app.json`, `android/app/build.gradle`, `strings.xml` |
 | Permanent favourite **Paddy Nijmegen SDR** (OpenWebRX+ 1.2, Raspberry Pi 3B, RTL-SDR, port 8073); cannot be removed, name/address editable | `src/services/favourites.ts` |
+| First launch starts with the Paddy look: brushed-black chassis, cyan readouts, green controls (changeable in the faceplate settings) | `src/contexts/FaceplateContext.tsx` (branch `paddy-design`) |
 | One-click APK build in GitHub Actions | `.github/workflows/paddy-sdr-apk.yml` |
 
 Everything else (OpenWebRX/OpenWebRX+, KiwiSDR, UberSDR adapters, waterfall, decoders, receiver directory
