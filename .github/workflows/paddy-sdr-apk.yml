@@ -1,3 +1,4 @@
+# Run via Actions > "Paddy SDR - build Android APK" > Run workflow.
 name: Paddy SDR – build Android APK
 
 # Builds an installable, standalone release APK (JavaScript bundled, no Metro needed).
