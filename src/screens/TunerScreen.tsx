@@ -1,0 +1,1509 @@
+import { useEffect, useRef, useState, useCallback, useMemo } from 'react';
+import { AppState, View, Text, TouchableOpacity, ScrollView, Image, ActivityIndicator, StyleSheet, Modal, Pressable, NativeEventEmitter, NativeModules, Alert, Platform } from 'react-native';
+import { LOGO_DECODE } from '../constants/logoDecode';
+import * as FileSystem from 'expo-file-system/legacy';
+import { noteRecordingServer } from '../services/recordingsIndex';
+import RecordingsOverlay from '../components/RecordingsOverlay';
+import AudioSheet from '../components/AudioSheet';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import StepPicker from '../components/StepPicker';
+import { useIsFocused } from '@react-navigation/native';
+import { shortcutsSuppressed, useKeyboardMode, useRepeatingKeys, NAV_REPEAT_KEYS, useNavFocus } from '../components/PanelNav';
+import { v4 as uuidv4 } from 'uuid';
+import type { NativeStackScreenProps } from '@react-navigation/native-stack';
+import { RootStackParamList } from '../../App';
+import { createBackend } from '../services/backendFactory';
+import type { SDRBackend, FmdxState, FmdxServerInfo } from '../services/SDRBackend';
+import { resolveStationLogo } from '../services/stationLogoCache';
+import { getFavourites, toggleFavourite } from '../services/favourites';
+import { isoToFlag, ituToIso, validIso } from '../services/rdsCountry';
+import { useTheme, type ThemeTokens } from '../contexts/ThemeContext';
+import ControlsBar, { createMeterBus } from '../components/ControlsBar';
+import { VibePowerModule } from '../components/AudioPlayer';
+import { watchProvider } from '../services/watchProvider';
+import ChatDrawer, { type ChatMessage, useHiddenChatUsers } from '../components/ChatDrawer';
+import VTSBar, { type VtsNotifData } from '../components/VTSBar';
+import { useFaceplate } from '../contexts/FaceplateContext';
+import RdsMark from '../components/RdsMark';
+import AnnunciatorLegend from '../components/AnnunciatorLegend';
+import { rgba } from '../constants/faceplate';
+import FreqModal from '../components/FreqModal';
+import FmdxDial, { type DialStation } from '../components/FmdxDial';
+import { dialKeyFor, pruneDial, stampUndatedDial } from '../services/dialSync';
+import { fmdxDeclaredRange } from '../services/fmdxDirectory';
+import { requestSync } from '../services/cloudSync';
+import { fmdxLayout, LOGO_BOX_COMPACT } from '../constants/fmdxLayout';
+import { FMDX_TUNE_LO, FMDX_TUNE_HI, FMDX_DIAL_VIEW_LO, FMDX_DIAL_VIEW_HI } from '../constants/fmBand';
+import { checkTlsAfterFailure } from '../services/tlsTrust';
+import { tlsTarget } from '../utils/tlsPin';
+
+// FM-DX Webserver tuner screen (v7). Single shared hardware tuner: server-side
+// demod + RDS, native MP3 audio. No waterfall — station/RDS panels fill the top,
+// and the app's real control island (single VFO drum, no bandwidth) sits at the
+// bottom so it reads as native VibeSDR. Chat is first-class (shared tuning).
+
+type Props = NativeStackScreenProps<RootStackParamList, 'Tuner'>;
+
+/** What the WATCH gets. One builder, so the live frame and the hello reply can
+ *  never drift apart. `dBf` is FM-DX's own unit — the watch prints whatever string
+ *  we hand it and so can never disagree with the phone about the signal. */
+function watchFmdxPayload(s: FmdxState, level: number, rx: string,
+                         antennas: { id: number; name: string }[] = []) {
+  const iso = ituToIso(s.tx?.itu) || s.countryIso;
+  return {
+    eq: !!(s as any).eq,
+    ims: !!(s as any).ims,
+    ant: (s as any).ant ?? 0,
+    antennas,
+    freq: s.freqHz,
+    ps: s.ps ?? '',
+    rt: s.rt ?? '',
+    pi: s.pi ?? '',
+    sig: s.sig,
+    users: s.users ?? 0,
+    stereo: !!s.stereo,
+    tx: s.tx?.tx ?? '',
+    city: s.tx?.city ?? '',
+    dist: Math.round(s.tx?.dist ?? 0),      // km from the SERVER's QTH, not ours
+    rx,                                     // ...which is HERE. A distance needs an origin.
+    pty: PTY[s.pty] ?? '',
+    flag: validIso(iso) ? isoToFlag(iso) : '',
+    meter: `${Math.round(s.sig)} dBf`,
+    level,
+  };
+}
+
+const PTY = [
+  'None', 'News', 'Current Affairs', 'Information', 'Sport', 'Education', 'Drama',
+  'Culture', 'Science', 'Varied', 'Pop Music', 'Rock Music', 'Easy Listening',
+  'Light Classical', 'Serious Classical', 'Other Music', 'Weather', 'Finance',
+  'Children', 'Social Affairs', 'Religion', 'Phone In', 'Travel', 'Leisure',
+  'Jazz Music', 'Country Music', 'National Music', 'Oldies Music', 'Folk Music',
+  'Documentary', 'Alarm Test', 'Alarm',
+];
+
+const FM_HI = FMDX_TUNE_HI;
+/** Storage key for the per-server extended-band toggle and the learned floor. */
+const extKeyFor = (base: string) => `fmdx_ext:${base}`;
+/** Best country for flag/logo: transmitter ITU (reliable) → RDS country_iso
+ *  (only if a real code, not 'UN'/blank). Returns ISO alpha-2 or ''. */
+function countryOf(st: FmdxState | null): string {
+  return ituToIso(st?.tx?.itu) || (validIso(st?.countryIso) ? st!.countryIso!.trim().toUpperCase() : '');
+}
+// FM step ladder (Hz) — server accepts any kHz via T<kHz>, so we lock the STEP
+// button to broadcast-FM-sensible values (1 kHz DX → 1 MHz coarse).
+// ★ 50 kHz added 2026-07-30: it is the normal spacing across much of Europe (Italy especially), it
+//   was the one common raster the ladder skipped, and the watch offers it — the two must agree.
+const FM_STEPS = [1_000, 10_000, 50_000, 100_000, 1_000_000];
+// VFO drum feel — ported from SDRScreen's velocity-adaptive tuning.
+const DRUM_VFO_SENS = 22, VFO_FINE_MULT = 4, VFO_VEL_FINE = 40, VFO_VEL_FAST = 350;
+const pad2 = (n: number) => String(n).padStart(2, '0');
+const zulu = () => { const d = new Date(); return `${pad2(d.getUTCHours())}${pad2(d.getUTCMinutes())}z`; };
+
+// Shared-tuner notice: remind ONCE PER APP RUN (listen session), not once per
+// install and not on every server (re)connect. A module-level flag resets on a
+// cold start, so each session the user is reminded a single time.
+let fmdxNoticeShownThisSession = false;
+
+export default function TunerScreen({ route, navigation }: Props) {
+  const focusC = useNavFocus();   // ★ focus ring: white on green controls (Stuart, 2026-10-12)
+  const { baseUrl, instanceName } = route.params;
+  /** ★ How a recording made here is filed in Recordings: the server's name, else its host. */
+  const recServerName = instanceName || String(baseUrl ?? '').replace(/^\w+:\/\//, '').replace(/\/.*$/, '');
+  const { theme: baseTheme } = useTheme();
+  const insets = useSafeAreaInsets();
+  /* ★★★ THE FM-DX SCREEN FOLLOWS THE COLOUR SCHEME (Stuart, 2026-10-02, a blue VCR deck under a green and
+   *  yellow screen). On silver / black it takes the faceplate's DISPLAY text colour — the same resolved
+   *  colour the VTS and the deck's readouts light in, neon under Nixie (resolveTextColour) — for its text,
+   *  chips and borders, and the dial's scale. The default chassis keeps today's theme exactly (§13.1).
+   *  ★ Meaning colours stay: the favourite heart, the red errors and paused banner, the dial's red pointer. */
+  const fp = useFaceplate();
+  const skinned = fp.settings.chassis !== 'default';
+  const theme = useMemo<ThemeTokens>(() => {
+    if (!skinned) return baseTheme;
+    const tx = fp.text;
+    return {
+      ...baseTheme,
+      freqColor: tx.hot, btnText: tx.hot, btnActiveText: tx.core, snrColor: tx.core,
+      sectionColor: rgba(tx.rgb, 0.75), unitColor: rgba(tx.rgb, 0.62),
+      btnBorder: rgba(tx.rgb, 0.35), btnActiveBdr: rgba(tx.rgb, 0.8), btnActiveBg: rgba(tx.rgb, 0.14),
+      barBorder: rgba(tx.rgb, 0.25),
+    };
+  }, [baseTheme, skinned, fp.text]);
+  const dialInk = skinned ? fp.text.rgb : undefined;
+  const styles = useMemo(() => makeStyles(theme), [theme]);
+
+  const backendRef = useRef<SDRBackend | null>(null);
+  const pausedRef = useRef(false);   // power-saving pause — freezes the meter + SNR
+  // The /text stream pushes state many times a second (signal meter etc.). A full
+  // React re-render per frame pegs the JS thread → iOS kills the app for exceeding
+  // its background-CPU limit. So the live meter is driven imperatively (meterBus,
+  // no re-render) and the React state (panels/dial) is committed at ~5 Hz only.
+  const latestStRef = useRef<FmdxState | null>(null);
+  const stThrottleRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const destroyed = useRef(false);
+
+  const [st, setSt] = useState<FmdxState | null>(null);
+  const [connected, setConnected] = useState(false);
+  /** ★ GitHub #52: bumped when the person trusts this server's certificate, to connect again. */
+  const [tlsEpoch, setTlsEpoch] = useState(0);
+  const [paused, setPaused] = useState(false);   // power-saving pause (media controls) → disconnected
+  const [error, setError] = useState<string | null>(null);
+  const [logo, setLogo] = useState<string | null>(null);
+  const lastLogoName = useRef<string>('');
+
+  // Client-learned dial map: every RDS name we decode is pinned to its frequency
+  // on the vintage dial, persisted per server. Accumulate in a ref, flush to state
+  // + storage debounced.
+  const [dialStations, setDialStations] = useState<DialStation[]>([]);
+  const dialMapRef = useRef<Map<number, DialStation>>(new Map());
+  const dialFlushTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const DIAL_KEY = dialKeyFor(baseUrl);
+  // How stale a lastHeard has to get before a re-hear is worth a write. Without
+  // this every RDS frame while parked on a station would rewrite the whole dial.
+  const TOUCH_MS = 3600_000;
+  const learnStation = useCallback((freqHz: number, name: string, pi?: string) => {
+    const n = name.trim();
+    if (n.length < 2) return;                          // wait for a real PS lock
+    const now = Date.now();
+    const prev = dialMapRef.current.get(freqHz);
+    // ★ A NEW STATION TAKES THE SLOT. Same frequency, different PI is a
+    // different broadcaster — replace it, don't merge, or the dial keeps
+    // showing whoever used to be there.
+    const displaced = !!(prev && prev.pi && pi && prev.pi !== pi);
+    const unchanged = !!prev && !displaced && prev.name === n && (!pi || prev.pi === pi);
+    if (unchanged && now - (prev!.lastHeard ?? 0) < TOUCH_MS) return;  // no spam while parked
+    dialMapRef.current.set(freqHz, { freqHz, name: n, lastHeard: now, pi: pi || prev?.pi });
+    // Update the dial LIVE as you tune; persist to storage debounced.
+    const arr = pruneDial([...dialMapRef.current.values()]);
+    dialMapRef.current = new Map(arr.map((s) => [s.freqHz, s]));
+    setDialStations(arr);
+    if (dialFlushTimer.current) clearTimeout(dialFlushTimer.current);
+    dialFlushTimer.current = setTimeout(() => {
+      AsyncStorage.setItem(DIAL_KEY, JSON.stringify(arr)).catch(() => {});
+      requestSync();
+    }, 800);
+  }, [DIAL_KEY]);
+
+  // Tuning: displayFreq is what the pill/drum show; while dragging we update it
+  // locally and only COMMIT (tune the shared radio) on settle so a drum spin
+  // doesn't spam retunes for everyone. When not dragging, the server frame drives it.
+  const [displayFreq, setDisplayFreq] = useState(95_000_000);
+  const [step, setStep] = useState(100_000);
+  /** Mirror of `step` for callbacks that outlive a render (the watch handlers are
+   *  attached once). */
+  const stepRef = useRef(step);
+  /** The iPhone's real SYSTEM volume (0…1). The watch sends DELTAS against it — never
+   *  an absolute — because the phone owns the value and the wrist only nudges it. */
+  const sysVolRef = useRef(1);
+  useEffect(() => { stepRef.current = step; }, [step]);
+  /** Where the RECEIVER is (from /static_data). Every txInfo distance is measured
+   *  from here, so the watch needs it to make "46 km" mean anything. */
+  const rxNameRef = useRef('');
+  const [freqModalOpen, setFreqModalOpen] = useState(false);
+
+  // ── Band extent ─────────────────────────────────────────────────────────────
+  // ★ THE DIAL GROWS ONLY ON A CONFIRMED TUNE — never on an attempted one.
+  //
+  // The dial reads 87.5–108 as it always has, which is the right scale for very
+  // nearly every server: a 44 MHz dial would squash the band all the listening
+  // happens in to make room for frequencies most receivers never visit. It
+  // stretches down only to where this radio has been SEEN to tune.
+  //
+  // "Seen", not "asked". An out-of-range T<kHz> is dropped by the server in
+  // silence (server/index.js) and our display snaps back a second or so later —
+  // so growing on the attempt would leave a nudge towards 71 MHz with a
+  // permanently stretched dial and nothing down there. Only the server's own
+  // reported frequency counts as proof.
+  //
+  // Tuning itself is NOT clamped at 87.5 — that clamp is what put a server parked
+  // on 84 MHz out of reach. It is clamped to the receiver's 64 MHz sweep instead;
+  // anything the owner disallows simply doesn't take, and we say so.
+  const [confirmedLo, setConfirmedLo] = useState(FMDX_DIAL_VIEW_LO);
+  const confirmedLoRef = useRef(confirmedLo);
+  /** Dial floor: 1 MHz of headroom below the lowest confirmed frequency, so the
+   *  proven edge isn't jammed against the dial's end and there is somewhere to
+   *  tune next. Never above the standard band's own 87.5. */
+  const evidenceFloor = confirmedLo >= FMDX_DIAL_VIEW_LO ? null
+             : Math.max(FMDX_TUNE_LO, Math.floor((confirmedLo - 1_000_000) / 1_000_000) * 1_000_000);
+
+  // ★★★ THE SERVER DOES DECLARE ITS RANGE — just not to us. `server/fmdx_list.js`
+  // posts a `bwLimit` string ("65 - 108 MHz") to the fm-dx.org directory, which
+  // this app already fetches and, until now, threw away. Confirmed by the
+  // webserver's author: "they do announce it, but only on maps, i might have to
+  // add something in the API tho" (2026-07-28).
+  //
+  // ★ This is strictly better than growing on confirmation, and it covers the one
+  // case confirmation CANNOT: a server that limits tuning refuses out-of-range
+  // commands in silence, so it can never prove its own floor by being tuned to.
+  // Matched by host, so a manually typed URL that happens to be listed benefits
+  // too; anything unlisted returns null and falls back to the learned path.
+  const [declared, setDeclared] = useState<{ lo: number; hi: number } | null>(null);
+  useEffect(() => {
+    let live = true;
+    fmdxDeclaredRange(baseUrl).then((r) => { if (live && r) setDeclared(r); }).catch(() => {});
+    return () => { live = false; };
+  }, [baseUrl]);
+
+  // A declaration sets the dial outright — including NARROWING it, which is right:
+  // a server limited to 100–108 should show 100–108, not 20 MHz it will refuse.
+  // Evidence still wins if it is lower, because a stale declaration must not lock
+  // out a frequency the radio has actually been seen to reach.
+  /** How far the radio can actually reach — declaration or evidence. NOT what the dial shows. */
+  const fmLoFull = declared ? Math.min(declared.lo, evidenceFloor ?? declared.lo)
+                            : (evidenceFloor ?? FMDX_DIAL_VIEW_LO);
+  const fmHi = declared ? Math.max(declared.hi, FMDX_DIAL_VIEW_HI) : FM_HI;
+  /** Is there anything below 87.5 to offer at all? */
+  const extendedAvail = fmLoFull < FMDX_DIAL_VIEW_LO;
+  // ★★★ "TAP FOR 87.5" DID NOTHING ON A SERVER THAT DECLARES ITS RANGE (shipped in 10.0.1).
+  // The tap called resetReach(), which forgets the LEARNED floor — but a DECLARED range comes
+  // from the fm-dx directory's bwLimit and is not learned, so fmLo was recomputed straight back
+  // to declared.lo and the chip sat there promising something it could not do. Stuart's own
+  // screenshot shows it: "EXTENDED · 65.8–108 · TAP FOR 87.5", and 65.8 can only be a declaration.
+  // ★★ So the dial's VIEW is now its own state, separate from what the radio can REACH. Collapsing
+  // is a display choice; it must not forget evidence and must not clamp tuning — the note above
+  // records why tuning is deliberately not clamped at 87.5.
+  // ★ And it is a TOGGLE, not a one-way reset: a chip that hides the extension has to offer it
+  // back, or the only way to see 65.8 again would be to find the storage key.
+  const [dialCollapsed, setDialCollapsed] = useState(false);
+  const fmLo = dialCollapsed ? FMDX_DIAL_VIEW_LO : fmLoFull;
+  const extended = fmLo < FMDX_DIAL_VIEW_LO;
+  /** Clamp to what the RADIO can reach, not to what the dial happens to show —
+   *  the dial can only learn to grow if we let the tune out of the band first.
+   *  ★ With a declared range we clamp to THAT instead: there is no point letting
+   *  the user tune into a region the owner has told us will be dropped. */
+  const bandRef = useRef({ lo: FMDX_TUNE_LO, hi: FM_HI });
+  bandRef.current = { lo: declared ? fmLoFull : FMDX_TUNE_LO, hi: fmHi };
+  const clampFm = useCallback((hz: number) =>
+    Math.min(bandRef.current.hi, Math.max(bandRef.current.lo, hz)), []);
+  const EXT_KEY = extKeyFor(baseUrl);
+  useEffect(() => {
+    AsyncStorage.getItem(EXT_KEY).then((raw) => {
+      if (destroyed.current || !raw) return;
+      const lo = Number(JSON.parse(raw)?.confirmedLo);
+      if (Number.isFinite(lo)) {
+        const clamped = Math.min(FMDX_DIAL_VIEW_LO, Math.max(FMDX_TUNE_LO, lo));
+        confirmedLoRef.current = clamped;
+        setConfirmedLo(clamped);
+      }
+    }).catch(() => {});
+  }, [EXT_KEY]);
+  /** Record a frequency the server ITSELF reported. Below 87.5 that is proof this
+   *  radio tunes there, and the dial stretches to match — once, and remembered. */
+  const confirmReach = useCallback((hz: number) => {
+    if (!(hz > 0) || hz >= confirmedLoRef.current) return;
+    const lo = Math.max(FMDX_TUNE_LO, hz);
+    confirmedLoRef.current = lo;
+    setConfirmedLo(lo);
+    AsyncStorage.setItem(EXT_KEY, JSON.stringify({ confirmedLo: lo })).catch(() => {});
+  }, [EXT_KEY]);
+  // ★ resetReach() lived here — "forget what we learned". Gone with the chip that called it:
+  //   collapsing the dial does the job the user actually wanted (see 87.5 again) and is
+  //   REVERSIBLE, where forgetting threw away evidence the radio had genuinely proven and could
+  //   only be re-earned by tuning back down there. Nothing else called it.
+
+  const [dialView, setDialView] = useState({ lo: FMDX_DIAL_VIEW_LO, hi: FMDX_DIAL_VIEW_HI });
+
+  // Keep the tuned frequency inside the dial window. Widening the band means the
+  // window can now sit somewhere the radio isn't; slide it (span preserved)
+  // rather than snapping the zoom the user chose.
+  useEffect(() => {
+    if (displayFreq <= 0) return;
+    setDialView((v) => {
+      const inBand = v.lo >= fmLo && v.hi <= fmHi;
+      if (inBand && displayFreq >= v.lo && displayFreq <= v.hi) return v;
+      const sp = Math.min(fmHi - fmLo, Math.max(1, v.hi - v.lo));
+      let lo = displayFreq - sp / 2, hi = lo + sp;
+      if (lo < fmLo) { lo = fmLo; hi = lo + sp; }
+      if (hi > fmHi) { hi = fmHi; lo = hi - sp; }
+      return { lo, hi };
+    });
+  }, [displayFreq, fmLo, fmHi]);
+  const [bottomH, setBottomH] = useState(0);   // measured island height (+ its bottom margin) → padding + VTS position
+  const [vtsH, setVtsH] = useState(0);         // the VTS strip's own height (VTSBar onHeight)
+  // ★★ THE SCROLL AREA'S OWN SIZE — the window, not the device (fmdxLayout.ts). It is the ScrollView's frame
+  // (flex: 1), which does not depend on its content, so the growth below cannot feed back into it.
+  const [scrollBox, setScrollBox] = useState({ w: 0, h: 0 });
+  const [forcedMono, setForcedMono] = useState(false);
+  const [demodOpen, setDemodOpen] = useState(false);
+  const [stepOpen, setStepOpen] = useState(false);
+
+  // ★★ THE SAME CONTROLS AS THE REST OF THE APP. FM-DX hardcoded the drums, so a user who had
+  // chosen the tuner keys got drums back on this one backend — Stuart: "controls being the
+  // same as the rest". Read from the same two keys SDRScreen persists, so the choice follows
+  // the user rather than the screen they happen to be on.
+  const [vfoKeys, setVfoKeys]   = useState(false);
+  const [zoomKeys, setZoomKeys] = useState(false);
+  useEffect(() => {
+    AsyncStorage.getItem('lsv_vfo_keys').then((v: string | null) => { if (v === '1') setVfoKeys(true); }).catch(() => {});
+    AsyncStorage.getItem('lsv_zoom_keys').then((v: string | null) => { if (v === '1') setZoomKeys(true); }).catch(() => {});
+  }, []);
+  /** Drums ↔ keys, from the header — this screen has no MenuSheet (its menu slot
+   *  is Back), so without this the setting is readable here and not changeable.
+   *
+   *  ★ It moves BOTH controls together, where SDRScreen's menu keeps them
+   *  independent ("VFO keys + zoom drum" is a real combination). One header
+   *  button cannot express two settings, and on a screen whose "zoom" is just the
+   *  dial's span, moving them as a pair is what the button plainly says it does.
+   *  The mixed combination is still reachable from the SDR screen's menu. */
+  const toggleKeys = useCallback(() => {
+    const on = !vfoKeys;
+    setVfoKeys(on);
+    setZoomKeys(on);
+    AsyncStorage.setItem('lsv_vfo_keys',  on ? '1' : '0').catch(() => {});
+    AsyncStorage.setItem('lsv_zoom_keys', on ? '1' : '0').catch(() => {});
+  }, [vfoKeys]);   // S — reuses StepPicker, so it is
+                                                     // navigable by keyboard for free
+  const [isRecording, setIsRecording] = useState(false);
+  const [recSeconds, setRecSeconds] = useState(0);
+  const recTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const [recordingsOpen, setRecordingsOpen] = useState(false);
+  const [audioSheetOpen, setAudioSheetOpen] = useState(false);
+  // iOS: defer the native share sheet to the AudioSheet's onDismiss (see SDRScreen).
+  const pendingRecShare = useRef<string | null>(null);
+  const [serverInfo, setServerInfo] = useState<FmdxServerInfo | null>(null);
+  const serverInfoRef = useRef<FmdxServerInfo | null>(null);   // for the watch payload (static per server)
+  const [showNotice, setShowNotice] = useState(false);   // first-connect shared-tuner notice
+
+  // Meter bus — carries the signal fill AND the 3-bar server-connection link
+  // quality (derived from /text frame arrival, since FM-DX has no FFT frames).
+  const meterBus = useMemo(() => createMeterBus(), []);
+  const lastFrameAt = useRef(Date.now());
+  const lastSigNorm = useRef(0);
+  /** The last dBf reading — the LED / analogue meters and the mode box read `dbfs` off the bus, so the
+   *  1 s link watchdog must restate it, not zero it (it used to drop the needle to 0 dBf every second). */
+  const lastSig = useRef(0);
+  const dragFreqRef = useRef<number | null>(null);
+  const commitTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const vfoPendingHz = useRef(0);
+  const vfoVel = useRef({ t: 0, v: 0 });   // EMA thumb speed, px/s
+  // After we command a tune, the server keeps streaming the OLD freq for a beat
+  // before it retunes. Hold our target and ignore mismatching frames until it
+  // converges (or a grace timeout — a locked/spectator server never will), so
+  // the display doesn't bounce back to the old frequency.
+  const targetFreqRef = useRef<number | null>(null);
+  const convergeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** One-line explanation of a refused tune, shown under the dial until the next one. */
+  const [bandNote, setBandNote] = useState<string | null>(null);
+  const armTarget = useCallback((f: number) => {
+    setBandNote(null);
+    targetFreqRef.current = f;
+    if (convergeTimer.current) clearTimeout(convergeTimer.current);
+    convergeTimer.current = setTimeout(() => {
+      const missed = targetFreqRef.current;
+      targetFreqRef.current = null;
+      // Never converged, and the display is about to snap back to where the radio
+      // really is. Out of band that means the owner's tuning limit dropped the
+      // command in silence — worth saying, because a snap-back with no explanation
+      // reads as a bug. In band it means nothing reliable (a locked or spectator
+      // server refuses everything), so we say nothing. Either way the DIAL does
+      // not move: it grows on confirmation only.
+      if (missed == null || missed >= FMDX_DIAL_VIEW_LO) return;
+      setBandNote(`This server refused ${(missed / 1e6).toFixed(1)} MHz — its owner limits tuning`);
+    }, 3000);
+  }, []);
+
+  // Chat
+  const [chatOpen, setChatOpen] = useState(false);
+  const [chatUnread, setChatUnread] = useState(false);
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [myCallsign, setMyCallsign] = useState<string | null>(null);
+  const myCallsignRef = useRef<string | null>(null);
+  const chatOpenRef = useRef(false);
+  const msgId = useRef(0);
+  const lastNpTitle = useRef('');   // dedupe lock-screen now-playing pushes
+  useEffect(() => { myCallsignRef.current = myCallsign; }, [myCallsign]);
+  useEffect(() => { chatOpenRef.current = chatOpen; }, [chatOpen]);
+  /** ★★★ HIDE THIS USER (2026-10-05, src/services/chatHide.ts) — for this FM-DX connection only. */
+  const { hidden: chatHidden, hiddenRef: chatHiddenRef, hide: hideChatUser, showAll: showChatHidden } =
+    useHiddenChatUsers(baseUrl);
+
+  const CALLSIGN_KEY = `lsv_chat_callsign:${baseUrl}`;
+  const dismissNotice = useCallback(() => { setShowNotice(false); fmdxNoticeShownThisSession = true; }, []);
+
+  // ── Connect / teardown ──────────────────────────────────────────────────────
+  useEffect(() => {
+    destroyed.current = false;
+    AsyncStorage.getItem(CALLSIGN_KEY).then((cs) => { if (!destroyed.current && cs) setMyCallsign(cs); });
+    // The shared-tuner notice must be SEEN, not merely fired.
+    //
+    // The watch can boot this screen HEADLESSLY (phone asleep in a pocket), and the
+    // notice was shown on mount and immediately marked as shown-this-session — so it
+    // was used up with nobody looking, and the user never got the one warning that
+    // says "retuning this server moves the frequency for everyone else on it". A
+    // notice nobody sees is worse than no notice, because we then believe they've had
+    // it. Wait until the app is actually IN FRONT OF THEM.
+    let noticeSub: { remove(): void } | null = null;
+    if (!fmdxNoticeShownThisSession) {
+      if (AppState.currentState === 'active') {
+        fmdxNoticeShownThisSession = true;
+        setShowNotice(true);
+      } else {
+        noticeSub = AppState.addEventListener('change', (st) => {
+          if (st !== 'active' || fmdxNoticeShownThisSession || destroyed.current) return;
+          fmdxNoticeShownThisSession = true;
+          setShowNotice(true);
+          noticeSub?.remove();
+          noticeSub = null;
+        });
+      }
+    }
+    AsyncStorage.getItem(DIAL_KEY).then((raw) => {
+      if (destroyed.current || !raw) return;
+      try {
+        // ★ MIGRATION FIRST, THEN EXPIRY. Entries written before `lastHeard`
+        // existed have none, and a naive expiry pass would read that as
+        // "unheard since 1970" and wipe a dial someone spent hours filling.
+        const arr = pruneDial(stampUndatedDial(JSON.parse(raw)));
+        dialMapRef.current = new Map(arr.map((s) => [s.freqHz, s]));
+        setDialStations(arr);
+      } catch {}
+    });
+
+    const uuid = uuidv4();
+    /* ★★ GitHub #52: a first connection over https that failed may have failed on the certificate (a server with its
+     *  own self-signed pair). Asked ONCE per attempt; trusted → connect again; declined → say so; not a certificate
+     *  problem → the error exactly as before. */
+    let everConnected = false, tlsAsked = false;
+    const failed = (m: string) => {
+      if (destroyed.current) return;
+      if (everConnected || tlsAsked || !tlsTarget(baseUrl)) { setError(m); return; }
+      tlsAsked = true;
+      checkTlsAfterFailure(baseUrl).then((o) => {
+        if (destroyed.current) return;
+        if (o === 'trusted') setTlsEpoch((n) => n + 1);
+        else setError(o === 'none' ? m : "This server's certificate is not trusted on this device");
+      }).catch(() => setError(m));
+    };
+    const backend = createBackend('fmdx', baseUrl, uuid, {
+      onSpectrum: () => {},
+      onStatus:   () => {},
+      onError:    (m) => failed(m),
+      onConnect:  () => { if (!destroyed.current) { everConnected = true; setConnected(true); setError(null); } },
+      onDisconnect: () => { if (!destroyed.current) setConnected(false); },
+      onServerLost: () => failed('Server stopped responding'),
+      onFmdxInfo: (info) => {
+        if (destroyed.current) return;
+        setServerInfo(info);
+        serverInfoRef.current = info;
+        rxNameRef.current = info.tunerName ?? '';
+      },
+      onFmdxState: (s) => {
+        if (destroyed.current) return;
+        // Commit to React state at ~5 Hz (trailing) — NOT per frame. The dial +
+        // panels don't need 20–30 Hz; the live meter is imperative (below).
+        latestStRef.current = s;
+        if (!stThrottleRef.current) {
+          stThrottleRef.current = setTimeout(() => {
+            stThrottleRef.current = null;
+            if (!destroyed.current && latestStRef.current) setSt(latestStRef.current);
+          }, 200);
+        }
+        // Data flowing → link good; feed the signal fill too.
+        lastFrameAt.current = Date.now();
+        const sn = Math.min(1, Math.max(0, s.sig / 70));
+        lastSigNorm.current = sn;
+        lastSig.current = s.sig;
+        meterBus.emit({ level: sn, peak: sn, snr: 0, dbfs: s.sig, active: true, link: 3 });
+        // The wrist gets the same frame. Throttled inside the provider (4/sec) —
+        // RDS RadioText changes constantly and WCSession queues rather than drops.
+        // `dBf` is FM-DX's own unit; the watch prints whatever string we send, so
+        // it can never disagree with us about the signal.
+        watchProvider.sendFmdx(watchFmdxPayload(s, sn, rxNameRef.current, serverInfoRef.current?.antennas ?? []));
+        if (s.rds && s.ps) learnStation(s.freqHz, s.ps, s.pi);  // pin RDS name (+PI) to the dial
+        // Lock-screen card: "STATION · 89.2" (freq beside the RDS name), or just
+        // the frequency until RDS locks. Deduped so we don't spam the card.
+        const mhz = (s.freqHz / 1e6).toFixed(1);
+        const psName = s.ps?.trim();
+        const npTitle = psName ? `${psName} · ${mhz}` : `${mhz} MHz`;
+        if (npTitle !== lastNpTitle.current) {
+          lastNpTitle.current = npTitle;
+          VibePowerModule?.setNowPlaying?.(npTitle, instanceName ?? 'FM-DX');
+        }
+        // ★ THE ONE PLACE THE DIAL IS ALLOWED TO GROW. s.freqHz is where the radio
+        // actually is — a frequency it has been seen to reach, whether we asked for
+        // it (a confirmed tune) or found it parked there (the 84 MHz server that
+        // started this). An out-of-range command never gets this far: the server
+        // drops it and keeps reporting the old frequency.
+        confirmReach(s.freqHz);
+        if (dragFreqRef.current != null) return;          // dragging — drum owns the display
+        const target = targetFreqRef.current;
+        if (target != null) {
+          if (s.freqHz === target) {                       // server caught up
+            targetFreqRef.current = null;
+            if (convergeTimer.current) clearTimeout(convergeTimer.current);
+            setDisplayFreq(s.freqHz);
+          }
+          // else: still the stale old freq — hold the target, don't bounce
+        } else {
+          setDisplayFreq(s.freqHz);                        // idle — server drives
+        }
+      },
+      onChatMessage: (name, text) => {
+        if (destroyed.current) return;
+        const own = name === myCallsignRef.current;
+        setChatMessages((prev) => [...prev.slice(-99), {
+          id: `m${msgId.current++}`, type: own ? 'own' : 'other', user: name, text, ts: zulu(),
+        }]);
+        // ★ A hidden sender's line is kept (Show brings it back) but must not light the unread pulse.
+        if (!chatOpenRef.current && !own && !chatHiddenRef.current.has(name)) setChatUnread(true);
+      },
+    });
+    backendRef.current = backend;
+    backend.connect().catch((e) => failed(String(e?.message ?? e)));
+    // FM-DX lock-screen card: neutral FM artwork + server name (the native side
+    // also disables skip + owns reconnect for the shared tuner).
+    VibePowerModule?.setInstanceName?.(instanceName ?? 'FM-DX');
+    (VibePowerModule as any)?.setArtwork?.('fmdx');
+
+    return () => {
+      destroyed.current = true;
+      noticeSub?.remove();
+      if (commitTimer.current) clearTimeout(commitTimer.current);
+      if (convergeTimer.current) clearTimeout(convergeTimer.current);
+      if (dialFlushTimer.current) clearTimeout(dialFlushTimer.current);
+      if (stThrottleRef.current) clearTimeout(stThrottleRef.current);
+      backendRef.current?.destroy();
+      backendRef.current = null;
+    };
+  }, [baseUrl, tlsEpoch]);
+
+  // ── Connection-link watchdog: degrade the 3-bar meter when /text frames go
+  //    stale (green → yellow → red → down), independent of a single frame. ──
+  useEffect(() => {
+    const id = setInterval(() => {
+      if (pausedRef.current) {   // paused for power saving — meter flat, SNR frozen
+        meterBus.emit({ level: 0, peak: 0, snr: 0, dbfs: 0, active: false, link: 0 });
+        return;
+      }
+      const gap = Date.now() - lastFrameAt.current;
+      const link: 0 | 1 | 2 | 3 = gap < 2000 ? 3 : gap < 4000 ? 2 : gap < 8000 ? 1 : 0;
+      const sn = link > 0 ? lastSigNorm.current : 0;
+      meterBus.emit({ level: sn, peak: sn, snr: 0, dbfs: link > 0 ? lastSig.current : 0, active: link > 0, link });
+    }, 1000);
+    return () => clearInterval(id);
+  }, [meterBus]);
+
+  // ── Power-saving pause (lock-screen pause / AirPods out / Bluetooth off) ──────
+  //    Native emits VibeMuted + stops the /audio stream; we drop the /text + /chat
+  //    control sockets too so the whole FM-DX session disconnects (no background
+  //    battery drain, SNR freezes) — a true disconnect like UberSDR, not a mute.
+  //    ▶ (VibeMuted false) reopens everything.
+  useEffect(() => {
+    const emitter = new NativeEventEmitter(NativeModules.VibePowerModule);
+    const sub = emitter.addListener('VibeMuted', (e: { muted: boolean }) => {
+      pausedRef.current = !!e.muted;
+      setPaused(!!e.muted);
+      const b = backendRef.current as any;
+      if (e.muted) {
+        b?.pauseForPower?.();
+        meterBus.emit({ level: 0, peak: 0, snr: 0, dbfs: 0, active: false, link: 0 });
+      } else {
+        b?.resumeFromPower?.();
+      }
+    });
+    // The iPhone's SYSTEM volume — mirrored to the wrist so its meter shows the truth
+    // rather than a knob of its own. See VibePowerModule's volume section.
+    const subVol = emitter.addListener('VibeVolume', (e: { volume: number }) => {
+      sysVolRef.current = e.volume;
+      watchProvider.setVolume(e.volume);
+    });
+    (NativeModules.VibePowerModule as { getSystemVolume?: () => Promise<number> })
+      ?.getSystemVolume?.()
+      .then((v) => { sysVolRef.current = v; watchProvider.setVolume(v); })
+      .catch(() => {});
+    return () => { sub.remove(); subVol.remove(); };
+  }, [meterBus]);
+
+  // ── Station logo (radio-browser, EXACT-name match only so we never show the
+  //    wrong station's logo). Use the transmitter's full station name — far
+  //    better than the truncated RDS PS. Monogram when there's no confident hit. ──
+  const logoName = st?.tx?.tx?.trim() || st?.ps?.trim() || '';
+  const logoIso = countryOf(st);
+  useEffect(() => {
+    const key = `${logoName}|${logoIso}`;
+    if (!logoName || key === lastLogoName.current) return;
+    lastLogoName.current = key;
+    setLogo(null);
+    // ★ Frequency too — RadioDNS keys on the BEARER (PI + ECC + frequency), and the FM-DX tuner
+    //   has it to hand. Same identity-first lookup the local-hardware screen uses.
+    resolveStationLogo({
+      pi: st?.pi, name: logoName, iso: logoIso || undefined, freqHz: st?.freqHz || undefined,
+    }).then((url) => {
+      if (!destroyed.current && lastLogoName.current === key) setLogo(url);
+    // ★ An UNHANDLED REJECTION here is a crash risk in RN, not a missing picture. The resolver
+    //   catches internally today, so this guards the next edit to it rather than a live fault.
+    }).catch(() => {});
+  }, [logoName, logoIso, st?.freqHz]);
+
+  // Inlay the resolved station logo on the lock-screen artwork.
+  useEffect(() => { (VibePowerModule as any)?.setStationLogo?.(logo ?? ''); }, [logo]);
+
+  // …and send the SAME image to the watch, as bytes. The phone has already resolved
+  // it to a local file, so the wrist shows exactly what the phone shows rather than
+  // fetching a URL it has no network path to. Empty = no logo, and the watch then
+  // falls back to the app icon (glass over nothing reads as a broken grey box).
+  useEffect(() => {
+    let cancelled = false;
+    if (!logo) { watchProvider.sendLogo(''); return; }
+    FileSystem.readAsStringAsync(logo, { encoding: FileSystem.EncodingType.Base64 })
+      .then((b64) => { if (!cancelled) watchProvider.sendLogo(b64); })
+      .catch(() => { if (!cancelled) watchProvider.sendLogo(''); });
+    return () => { cancelled = true; };
+  }, [logo]);
+
+  // ── Favourite this instance ────────────────────────────────────────────────
+  //    The SDR screen offers this from its menu sheet; FM-DX has no menu, so the
+  //    heart lives in the header — otherwise a good receiver you found mid-session
+  //    can only be favourited by going back and hunting for it in the picker.
+  //
+  //    serverType MUST be 'fmdx'. FM-DX isn't sniffable by detectServerType, and the
+  //    picker trusts the stored type — an untyped favourite would be re-detected and
+  //    mis-opened as an UberSDR waterfall (see InstancePickerScreen.connectFav).
+  const [isFavourite, setIsFavourite] = useState(false);
+  useEffect(() => {
+    getFavourites()
+      .then((favs) => setIsFavourite(favs.some((f) => f.url === baseUrl)))
+      .catch(() => {});
+  }, [baseUrl]);
+
+  const onToggleFavourite = useCallback(() => {
+    getFavourites()
+      .then((favs) => toggleFavourite(
+        { name: instanceName ?? baseUrl, url: baseUrl, serverType: 'fmdx' }, favs))
+      .then((next) => setIsFavourite(next.some((f) => f.url === baseUrl)))
+      .catch(() => {});
+  }, [baseUrl, instanceName]);
+
+  // The wrist draws the SAME dial, from the same memory.
+  useEffect(() => { watchProvider.sendStations(dialStations); }, [dialStations]);
+
+  // ── Apple Watch: FM-DX is its own screen on the wrist (no spectrum to show). ──
+  //    The crown is DISARMED there by default — this server has ONE receiver and
+  //    retuning it moves the frequency for EVERY listener, so tuning must be a
+  //    deliberate act, not a wrist twitch. The watch owns that latch; by the time a
+  //    tune command reaches us the user has already armed it.
+  useEffect(() => {
+    const token = watchProvider.claim('fmdx');
+    // A mounted tuner screen is a live session — see the same note in SDRScreen. Without
+    // this, a stale 'pick'/'setup' from a watch-driven boot never gets retracted when the
+    // user connects on the phone, and the wrist reports "choose a server" over a radio
+    // that is plainly playing.
+    watchProvider.setPhoneStatus('ready');
+    watchProvider.attach({
+      onTuneDelta: (delta: number, armed: boolean) => {
+        // A SHARED tuner: retuning moves the frequency for EVERY listener on this
+        // server. The watch disarms its crown by default for exactly that reason —
+        // but that gate must not live in the watch's UI alone, or any other watch
+        // screen (or a stale one, after a navigation bug) can tune the receiver out
+        // from under everyone. The phone REQUIRES the assertion.
+        if (!armed) return;
+        if (!delta) return;
+        const cur = latestStRef.current?.freqHz ?? 0;
+        const st0 = stepRef.current;
+        if (!(cur > 0) || !(st0 > 0)) return;
+        // Snap to the step grid first, like the phone's own drum: a detent should
+        // land on a channel, not offset the current fraction.
+        const base = delta > 0 ? Math.floor(cur / st0) : Math.ceil(cur / st0);
+        const f = (base + delta) * st0;
+        armTarget(f);
+        backendRef.current?.tune(f);
+      },
+      onTuneHz: (hz: number) => {
+        if (hz > 0) { armTarget(hz); backendRef.current?.tune(hz); }
+      },
+      onMode: () => {},          // FM-DX is WFM only — no demod choice to make
+      onStep: (hz: number) => { if (hz > 0) setStep(hz); },
+      onZoomDelta: () => {},     // no spectrum, nothing to zoom
+      // ── Thin-remote FM-DX server controls (the watch relayed the tap) ──
+      onFmdxEq:      (on) => (backendRef.current as any)?.setEq?.(on),
+      onFmdxIms:     (on) => (backendRef.current as any)?.setIms?.(on),
+      onFmdxAntenna: (id) => (backendRef.current as any)?.setAntenna?.(id),
+      // Volume is the SYSTEM's, not the backend's — FM-DX audio comes out of the same
+      // speaker as everything else, so the wrist controls it here exactly as it does on
+      // the SDR screen. (Unlike tuning, this disturbs nobody: a shared tuner is shared,
+      // but the loudness in YOUR ear is yours.)
+      onVolumeDelta: (delta: number) => {
+        if (!delta) return;
+        const next = Math.max(0, Math.min(1, sysVolRef.current + delta / 16));
+        sysVolRef.current = next;
+        (NativeModules.VibePowerModule as { setSystemVolume?: (v: number) => void })
+          ?.setSystemVolume?.(next);
+      },
+      onMute: (muted: boolean) => {
+        (NativeModules.VibePowerModule as { setMuted?: (m: boolean) => void })
+          ?.setMuted?.(muted);
+        watchProvider.setMuted(muted);
+      },
+      onReachableChange: () => {},
+      onHello: () => {
+        const s0 = latestStRef.current;
+        if (s0) {
+          watchProvider.sendFmdx(
+            watchFmdxPayload(s0, Math.min(1, Math.max(0, s0.sig / 70)),
+                             rxNameRef.current, serverInfoRef.current?.antennas ?? []),
+          );
+        }
+      },
+    });
+    return () => { watchProvider.release(token); watchProvider.detach(); };
+  }, [armTarget]);
+
+  // ── Drum tuning: velocity-adaptive accumulator, snapped to the step grid,
+  //    committed once on settle (shared tuner — don't spam retunes). ───────────
+  // ★ Declared here, well above the keyboard block, because the handlers it publishes are
+  // defined between the two — a ref has to exist before anything assigns to it.
+  const kbRefs = useRef({
+    openChat: (() => {}) as () => void,
+    stepTune: (() => {}) as (d: 1 | -1) => void,
+    dialZoom: (() => {}) as (px: number) => void,
+  });
+
+  const commitTune = useCallback(() => {
+    const f = dragFreqRef.current;
+    dragFreqRef.current = null;
+    if (f != null) { armTarget(f); backendRef.current?.tune(f); }
+  }, [armTarget]);
+
+  /**
+   * One tuning step from the keyboard.
+   *
+   * ★ Not routed through onVfoDelta: that converts DRAG PIXELS with a velocity curve, which a
+   * key press has none of. This snaps to the step grid and moves exactly one step, which is
+   * what a discrete press should do.
+   *
+   * ★★ It reuses the same 220ms settle-commit as the drum, and that matters here more than
+   * anywhere else in the app: FM-DX is ONE RADIO SHARED BY EVERYONE, so holding an arrow must
+   * retune the shared tuner once when you stop, not once per repeat. The debounce is the
+   * etiquette. (See the note above commitTune.)
+   */
+  const stepTune = useCallback((dir: 1 | -1) => {
+    const sHz = step;
+    const cur = dragFreqRef.current ?? displayFreq;
+    const snapped = Math.round(cur / sHz) * sHz;
+    const newHz = clampFm(snapped + dir * sHz);
+    if (newHz === cur) return;
+    dragFreqRef.current = newHz;
+    setDisplayFreq(newHz);
+    if (commitTimer.current) clearTimeout(commitTimer.current);
+    commitTimer.current = setTimeout(commitTune, 220);
+  }, [displayFreq, step, commitTune]);
+
+  const onVfoDelta = useCallback((pxDelta: number) => {
+    const s = step;
+    const now = Date.now();
+    const gap = now - vfoVel.current.t;
+    vfoVel.current.t = now;
+    if (gap > 300) vfoVel.current.v = 0;
+    else {
+      const inst = Math.abs(pxDelta) / (Math.max(8, gap) / 1000);
+      vfoVel.current.v = vfoVel.current.v * 0.7 + inst * 0.3;
+    }
+    const k = Math.max(0, Math.min(1, (vfoVel.current.v - VFO_VEL_FINE) / (VFO_VEL_FAST - VFO_VEL_FINE)));
+    const pxPerStep = DRUM_VFO_SENS * (VFO_FINE_MULT - (VFO_FINE_MULT - 1) * k);
+    vfoPendingHz.current += (pxDelta * s) / pxPerStep;
+    const steps = Math.round(vfoPendingHz.current / s);
+    if (!steps) return;
+    vfoPendingHz.current -= steps * s;
+    const cur = dragFreqRef.current ?? displayFreq;
+    const snapped = Math.round(cur / s) * s;              // lock to the step grid
+    const newHz = clampFm(snapped + steps * s);
+    if (newHz === cur) return;
+    dragFreqRef.current = newHz;
+    setDisplayFreq(newHz);
+    if (commitTimer.current) clearTimeout(commitTimer.current);
+    commitTimer.current = setTimeout(commitTune, 220);
+  }, [displayFreq, step, commitTune]);
+
+  const onConfirmFreq = useCallback((hz: number) => {
+    const f = clampFm(hz);
+    dragFreqRef.current = null;
+    setDisplayFreq(f);
+    armTarget(f);
+    backendRef.current?.tune(f);
+  }, [armTarget]);
+
+  // Stable callback so <FmdxDial> (React.memo) isn't re-rendered every parent
+  // render — the dial only needs to re-render when its own props change.
+  const onDialTune = useCallback((hz: number) => {
+    // ★★ SNAP TO THE CHOSEN STEP, not a hardcoded 100 kHz. The STEP button has offered 1 kHz
+    //    upwards for as long as it has existed, but the DIAL quantised every drag to 100 kHz — so
+    //    picking a finer step changed the buttons and did nothing to the dial, and a 50/10 kHz
+    //    country could not be tuned by dragging at all. Read through the ref so this callback
+    //    stays stable and <FmdxDial> (React.memo) doesn't re-render on every step change.
+    const s = stepRef.current || 100_000;
+    onConfirmFreq(Math.round(hz / s) * s);
+  }, [onConfirmFreq]);
+
+  // Zoom drum → zoom the dial (FM-DX has no bandwidth). Octave zoom anchored on
+  // the tuned frequency, clamped to [2 MHz, full band].
+  const onDialZoom = useCallback((px: number) => {
+    setDialView((v) => {
+      const sp0 = v.hi - v.lo;
+      const full = fmHi - fmLo;
+      const sp = Math.max(2_000_000, Math.min(full, sp0 * Math.pow(0.5, px / 90)));
+      const anchor = clampFm(displayFreq);
+      const rel = sp0 > 0 ? (anchor - v.lo) / sp0 : 0.5;
+      let lo = anchor - rel * sp, hi = lo + sp;
+      if (lo < fmLo) { lo = fmLo; hi = lo + sp; }
+      if (hi > fmHi) { hi = fmHi; lo = hi - sp; }
+      return { lo, hi };
+    });
+  }, [displayFreq, fmLo, fmHi, clampFm]);
+  // The zoom KEYS in dial terms. onDialZoom is a pixel drag (span × 0.5^(px/90)),
+  // so a tap is the 90 px that makes exactly one octave — the rung the ± buttons
+  // have always moved — and a held sweep is a third of one, small enough to ramp
+  // smoothly instead of leaping an octave per tick. Same split as SDRScreen.
+  const onZoomKeyStep  = useCallback((dir: -1 | 1) => onDialZoom(dir * 90), [onDialZoom]);
+  const onZoomKeySweep = useCallback((dir: -1 | 1) => onDialZoom(dir * 30), [onDialZoom]);
+
+  kbRefs.current.stepTune = stepTune;   // arrows — see the keyboard block above
+  kbRefs.current.dialZoom = onDialZoom;
+
+  // ── Chat handlers ───────────────────────────────────────────────────────────
+  const onJoin = useCallback((cs: string) => {
+    const clean = cs.trim().replace(/[^A-Za-z0-9\-_/]/g, '').slice(0, 20);
+    if (!clean) return;
+    setMyCallsign(clean);
+    AsyncStorage.setItem(CALLSIGN_KEY, clean).catch(() => {});
+  }, [CALLSIGN_KEY]);
+  const onSend = useCallback((text: string) => {
+    if (myCallsignRef.current) (backendRef.current as any)?.sendChat?.(text, myCallsignRef.current);
+  }, []);
+  const openChat = useCallback(() => { setChatOpen(true); setChatUnread(false); }, []);
+
+  // ── Hardware keyboard ───────────────────────────────────────────────────────
+  //
+  // ★ FM-DX runs on THIS screen rather than SDRScreen, which is why it had no keyboard
+  // support at all: every capability added to the main screen has to be added here again,
+  // deliberately (see briefs/BRIEF-fmdx-backend-adapter.md). Stuart scoped what it actually needs —
+  // Enter, C, Esc, D, S, R — rather than the whole SDRScreen scheme, because there is no
+  // waterfall to pan and no zoom to drive here.
+  //
+  // ★ The drums/keys toggle is deliberately NOT here: if you are on a keyboard you are using
+  // neither control, so a shortcut for switching between them would be answering a question
+  // nobody has asked.
+  kbRefs.current.openChat = openChat;
+  const screenFocused = useIsFocused();
+  const screenFocusedRef = useRef(screenFocused);
+  useEffect(() => { screenFocusedRef.current = screenFocused; }, [screenFocused]);
+
+  // Read through refs: the key listener is installed once.
+  const showNoticeRef = useRef(false);
+  showNoticeRef.current = showNotice;
+  const dismissNoticeRef = useRef<() => void>(() => {});
+  dismissNoticeRef.current = dismissNotice;
+
+  const kbInUse = useKeyboardMode();
+
+  // ── The demodulator sheet's own keyboard ────────────────────────────────────
+  // ★ Stereo, cEQ, iMS, each antenna, then CLOSE — built from the same conditions that render
+  // them, so the order matches what is on screen and an absent antenna row cannot leave the
+  // focus one item out. Up/down move, Enter toggles, Esc or Backspace closes: the same map as
+  // every other menu in the app.
+  const demodActions = useMemo(() => {
+    const a: Array<{ label: string; run: () => void }> = [
+      { label: 'Stereo', run: () => { const m = !forcedMono; setForcedMono(m); (backendRef.current as any)?.forceMono?.(m); } },
+      { label: 'cEQ',    run: () => (backendRef.current as any)?.setEq?.(!st?.eq) },
+      { label: 'iMS',    run: () => (backendRef.current as any)?.setIms?.(!st?.ims) },
+    ];
+    if ((serverInfo?.antennas.length ?? 0) > 1) {
+      serverInfo!.antennas.forEach((ant) => a.push({
+        label: ant.name, run: () => (backendRef.current as any)?.setAntenna?.(ant.id),
+      }));
+    }
+    a.push({ label: 'CLOSE', run: () => setDemodOpen(false) });
+    return a;
+  }, [forcedMono, st?.eq, st?.ims, serverInfo]);
+
+  const [demodIdx, setDemodIdx] = useState(0);
+  useEffect(() => { if (demodOpen) setDemodIdx(0); }, [demodOpen]);
+  const demodRef = useRef({ demodActions, demodIdx });
+  demodRef.current = { demodActions, demodIdx };
+
+  useRepeatingKeys(demodOpen, (k: string) => {
+    const { demodActions: acts, demodIdx: i } = demodRef.current;
+    if (k === 'Escape' || k === 'Backspace') { setDemodOpen(false); return; }
+    if (k === 'ArrowUp')   { setDemodIdx(Math.max(0, i - 1)); return; }
+    if (k === 'ArrowDown') { setDemodIdx(Math.min(acts.length - 1, i + 1)); return; }
+    if (k === 'Enter' || k === 'Space') acts[i]?.run();
+  }, NAV_REPEAT_KEYS);
+
+  const panelsOpenRef = useRef(false);
+  useEffect(() => {
+    panelsOpenRef.current = freqModalOpen || demodOpen || stepOpen || audioSheetOpen
+                         || chatOpen || recordingsOpen;
+  }, [freqModalOpen, demodOpen, stepOpen, audioSheetOpen, chatOpen, recordingsOpen]);
+
+  // ★ Repeating, so holding an arrow tunes continuously — the same helper the panels use. On a
+  // SHARED tuner that is safe because the settle-commit debounce in stepTune sends one retune
+  // when you stop rather than one per repeat.
+  useRepeatingKeys(true, (k: string) => {
+    {
+      if (!k) return;
+      // Not the screen on top, or a page we did not write is showing — same rules as SDRScreen.
+      if (!screenFocusedRef.current || shortcutsSuppressed()) return;
+      // ★★ THE SHARED-TUNER NOTICE COMES FIRST. It is modal and it is the ONLY thing on screen,
+      // so it takes every key and passes none through — and it had no keyboard route out at
+      // all, which on a keyboard-only setup meant the app opened into a wall. Enter, Space and
+      // Escape all dismiss it, because with one button and one action there is nothing to
+      // choose between and no reason to be fussy about which key you reach for.
+      if (showNoticeRef.current) {
+        if (k === 'Enter' || k === 'Space' || k === 'Escape') dismissNoticeRef.current();
+        return;
+      }
+      if (k === 'Escape') {
+        // One rule: something open closes, nothing open goes back to the server list.
+        if (panelsOpenRef.current) {
+          setFreqModalOpen(false); setDemodOpen(false); setStepOpen(false);
+          setAudioSheetOpen(false); setChatOpen(false); setRecordingsOpen(false);
+        } else {
+          navigation.goBack();
+        }
+        return;
+      }
+      // A panel that is open owns the rest — its own navigation is already listening.
+      if (panelsOpenRef.current) return;
+      switch (k) {
+        // ★ Tuning IS the point of this screen, and leaving the arrows out was wrong — the
+        // dial is the primary control here exactly as the drums are on the SDR screen.
+        case 'ArrowLeft':  kbRefs.current.stepTune(-1); break;
+        case 'ArrowRight': kbRefs.current.stepTune(1);  break;
+        case 'ArrowUp':    kbRefs.current.dialZoom(-40); break;
+        case 'ArrowDown':  kbRefs.current.dialZoom(40);  break;
+        case 'Enter': setFreqModalOpen(true); break;
+        case 'C': kbRefs.current.openChat(); break;
+        case 'D': setDemodOpen(true); break;
+        case 'S': setStepOpen(true); break;
+        // ★ R opens the RECORDINGS list rather than starting a recording. Stuart: it should
+        // reach the playback side too — and a key that silently begins recording, with the
+        // only feedback a small dot, is a poor thing to press by accident.
+        case 'R': setRecordingsOpen(true); break;
+        default: break;
+      }
+    }
+  }, NAV_REPEAT_KEYS);
+
+  // ── Recording (REC + Recordings live in the AUDIO sheet — control island) ────
+  const toggleRecording = useCallback(() => {
+    if (!isRecording) {
+      (VibePowerModule as any)?.startRecording(Math.round(displayFreq || 0), 'wfm')
+        .then(() => {
+          setRecSeconds(0);
+          recTimerRef.current = setInterval(() => setRecSeconds((s: number) => s + 1), 1000);
+          setIsRecording(true);
+        })
+        .catch((e: Error) => Alert.alert('Recording', `Could not start recording: ${e.message}`));
+    } else {
+      if (recTimerRef.current) { clearInterval(recTimerRef.current); recTimerRef.current = null; }
+      setRecSeconds(0);
+      setIsRecording(false);
+      VibePowerModule?.stopRecording()
+        .then(async (path: string | null) => {
+          // Present the native share sheet only once the AudioSheet Modal is gone
+          // (else it presents over the modal and wedges touch handling) — iOS
+          // defers to the sheet's onDismiss; Android has no such conflict.
+          if (!path) { setAudioSheetOpen(false); return; }
+          // ★ Which server this was made on — the Recordings list groups by it (services/recordingsIndex.ts).
+          void noteRecordingServer(path, recServerName);
+          if (Platform.OS === 'android') {
+            try {
+              const cu = await FileSystem.getContentUriAsync(path.startsWith('file://') ? path : 'file://' + path);
+              VibePowerModule?.shareRecording(cu);
+            } catch {}
+            setAudioSheetOpen(false);
+          } else {
+            pendingRecShare.current = path;
+            setAudioSheetOpen(false);
+          }
+        })
+        .catch(() => setAudioSheetOpen(false));
+    }
+  }, [isRecording, displayFreq]);
+
+  useEffect(() => () => { if (recTimerRef.current) clearInterval(recTimerRef.current); }, []);
+
+  // Playing a saved recording (expo-audio) fights the live native engine for the
+  // audio session — mute FM-DX (disconnects) while the browser is active, resume
+  // on close. Reuses the VibeMuted path (native closes/reopens its own WS).
+  const onRecordingsActive = useCallback((active: boolean) => {
+    (NativeModules.VibePowerModule as any)?.setMuted?.(active);
+  }, []);
+
+  const ps = st?.ps?.trim() || (paused ? 'Paused' : connected ? '' : 'Connecting…');
+  const resumeFromPause = useCallback(() => { (VibePowerModule as any)?.setMuted?.(false); }, []);
+  /* ★★★ THE STATION STRIP IS THE APP'S OWN VTS (Stuart, 2026-10-02: "make the bottom card part of the VTS
+   *  instead so it matches the main theme"). It replaces the FM-DX card (logo · flag · name · ST/TP/TA ·
+   *  RadioText): the VTS draws PI / name / RadioText in the faceplate's own style (a VFD strip on dot /
+   *  seg, the logo and flag on the others), and FM-DX — which knows all three — lights the car-stereo
+   *  TP · TA · AF legends on its right. ★ ST is NOT carried over: the stereo rings beside WFM on the deck
+   *  already say it (Stuart). Live data, so it HOLDS; a new key only when something drawn changes. */
+  const vtsKeyRef = useRef(0);
+  const vtsLastRef = useRef('');
+  const vtsNotif = useMemo<VtsNotifData | null>(() => {
+    const name = st?.ps?.trim() ?? '';
+    const pi = st?.pi || '';
+    const rt = st?.rt ? st.rt.replace(/\s{2,}/g, ' ').trim() : '';
+    if (!st || (!name && !pi && !rt)) return null;
+    const iso = countryOf(st);
+    const flag = isoToFlag(iso) || undefined;
+    const ann = { tp: !!st.tp, ta: !!st.ta, af: (st.af?.length ?? 0) > 0 };
+    const sig = `${pi}|${name}|${rt}|${flag ?? ''}|${logo ?? ''}|${+ann.tp}${+ann.ta}${+ann.af}`;
+    if (sig !== vtsLastRef.current) { vtsLastRef.current = sig; vtsKeyRef.current++; }
+    return { key: vtsKeyRef.current, name, rt: rt || undefined, id: pi || undefined, idLabel: 'PI',
+             kind: 'station-on', hold: true, badge: 'RDS', flag, logoUrl: logo ?? undefined, annunciators: ann };
+  }, [st, logo]);
+  const sigNorm = Math.min(1, Math.max(0, (st?.sig ?? 0) / 70));
+  const cardFlag = st ? isoToFlag(countryOf(st)) : '';
+  /* ★★★ BIG WINDOW → BIG DIAL + BIG LOGO (Stuart, 2026-10-04). Only the SPARE height of a WIDE window is handed
+   *  out; a phone-sized window gets exactly today's sizes (fmdxLayout returns COMPACT, every scale 1). */
+  const lay = useMemo(() => fmdxLayout(
+    scrollBox.w - 28 - insets.left - insets.right,
+    scrollBox.h - 14 - (14 + bottomH + (vtsH ? vtsH + 8 : 0)),
+  ), [scrollBox.w, scrollBox.h, insets.left, insets.right, bottomH, vtsH]);
+  const cs = lay.cardScale;
+  const big = lay.logoBox !== LOGO_BOX_COMPACT;
+
+  return (
+    <SafeAreaView style={styles.root} edges={['top']}>
+      {/* Header (Back lives in the control island's menu slot) */}
+      <View style={[styles.header, { paddingLeft: 16 + insets.left, paddingRight: 16 + insets.right }]}>
+        <Text style={styles.title} numberOfLines={1}>{instanceName ?? 'FM-DX'}</Text>
+        {/* Favourite this receiver. Same ♥/♡ convention as the instance picker —
+            the app has no icon library, it uses Unicode glyphs throughout. */}
+        <TouchableOpacity
+          style={styles.favBtn}
+          onPress={onToggleFavourite}
+          accessibilityLabel={isFavourite ? 'Remove from favourites' : 'Add to favourites'}
+          hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+          activeOpacity={0.7}
+        >
+          <Text style={[styles.fav, isFavourite && styles.favOn]}>
+            {isFavourite ? '♥' : '♡'}
+          </Text>
+        </TouchableOpacity>
+        {/* Drums ↔ keys. SDRScreen hides this in its menu; FM-DX has no menu (the
+            slot is Back), so it lives in the header where it is at least findable. */}
+        <TouchableOpacity
+          style={styles.ctrlModeBtn}
+          onPress={toggleKeys}
+          accessibilityLabel={vfoKeys ? 'Switch to drums' : 'Switch to keys'}
+          hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+          activeOpacity={0.7}
+        >
+          <Text style={styles.ctrlModeTxt}>{vfoKeys ? 'KEYS' : 'DRUMS'}</Text>
+        </TouchableOpacity>
+        {/* REC + recordings library moved into the AUDIO sheet (control island). */}
+        {!!st && !paused && <Text style={styles.users}>{st.users} 👤</Text>}
+      </View>
+
+      {/* Power-saving pause: FM-DX disconnects (frees the shared tuner) — mirror the
+          other backends' "PAUSED — TAP TO RECONNECT" pill (▶ or a tap resumes). */}
+      {paused && (
+        <TouchableOpacity style={[styles.pausedBanner, { top: insets.top + 46 }]}
+          onPress={resumeFromPause} activeOpacity={0.85}>
+          <Text style={styles.pausedBannerText}>⏸ PAUSED — TAP TO RECONNECT</Text>
+        </TouchableOpacity>
+      )}
+
+      <ScrollView style={{ flex: 1 }}
+        onLayout={(e) => { const { width, height } = e.nativeEvent.layout;
+          setScrollBox(b => (b.w === width && b.h === height ? b : { w: width, h: height })); }}
+        contentContainerStyle={{ paddingTop: 14, paddingBottom: 14 + bottomH + (vtsH ? vtsH + 8 : 0), paddingLeft: 14 + insets.left, paddingRight: 14 + insets.right, gap: 12 }}>
+        {error && <Text style={styles.err}>{error}</Text>}
+
+        {/* Vintage tuning dial — every RDS name we decode is pinned to its freq */}
+        <FmdxDial
+          freqHz={displayFreq}
+          loHz={fmLo}
+          hiHz={fmHi}
+          stations={dialStations}
+          onTune={onDialTune}
+          theme={theme}
+          ink={dialInk}
+          view={dialView}
+          onViewChange={setDialView}
+          height={lay.dialH}
+          scale={lay.dialScale}
+        />
+
+        {/* Band extent. Absent entirely on a normal server — the dial reads
+            87.5–108 as it always has. It appears only once the dial has GROWN,
+            to say how far it grew and to offer the way back. */}
+        {(extendedAvail || !!bandNote) && (
+          <View style={styles.bandRow}>
+            {extendedAvail && (
+              <TouchableOpacity
+                style={[styles.bandChip, styles.bandChipOn]}
+                onPress={() => { setDialCollapsed(v => !v); setBandNote(null); }}
+                activeOpacity={0.7}
+              >
+                {/* ★ The chip states where the dial IS and offers the other option — so it is
+                    never a promise it cannot keep, whichever way round it is. */}
+                <Text style={[styles.bandChipText, styles.bandChipTextOn]}>
+                  {dialCollapsed
+                    ? `87.5–108 · TAP FOR ${(fmLoFull / 1e6).toFixed(1)}`
+                    : `EXTENDED · ${(fmLoFull / 1e6).toFixed(1)}–108 · TAP FOR 87.5`}
+                </Text>
+              </TouchableOpacity>
+            )}
+            {!!bandNote && <Text style={styles.bandNote}>{bandNote}</Text>}
+          </View>
+        )}
+
+        {/* PI (signal reading lives under the mode label; station name + RDS
+            RadioText moved to the VTS strip above the island) */}
+        {/* ★★ THE STATION CARD (Stuart, 2026-10-03: "that PI Code box is rather empty and bleak"): what a phone's
+            portrait strip has no room for lives here — RDS mark, flag and PI on the left, the station's logo CENTRED,
+            TP · TA · AF on the right. The two sides are equal flex columns, so the logo sits on the card's centre
+            whatever either side holds. Shown in landscape too (the strip keeps its own icons there). */}
+        <View style={[styles.panel, styles.idRow]}>
+          <View style={[styles.idSide, big && { gap: Math.round(6 * cs) }]}>
+            <RdsMark kind="plain" height={Math.round(15 * cs)} color={fp.vts.mark} glow={fp.vts.markGlow} />
+            <View style={styles.idPiRow}>
+              {!!cardFlag && <Text style={[styles.idFlag, big && { fontSize: Math.round(20 * cs) }]}>{cardFlag}</Text>}
+              <Text style={[styles.idPi, big && { fontSize: Math.round(22 * cs) }]} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.6}>
+                <Text style={[styles.idPiLabel, big && { fontSize: Math.round(12 * cs) }]}>PI </Text>{st?.pi || '––––'}
+              </Text>
+            </View>
+          </View>
+          {/* ★ The logo box follows the window: 68 on a phone, up to 240 on a big iPad / Mac window (fmdxLayout). */}
+          <View style={[styles.idLogo, big && { width: lay.logoBox, height: lay.logoBox, borderRadius: Math.round(lay.logoBox * 0.15) }]}>
+            {logo
+              ? <Image source={{ uri: logo }} style={[styles.idLogoImg, big && { width: lay.logoBox - 4, height: lay.logoBox - 4 }]} resizeMode="contain" {...LOGO_DECODE} />
+              : <Text style={[styles.monogram, big && { fontSize: Math.round(22 * lay.logoBox / LOGO_BOX_COMPACT) }]} numberOfLines={1} adjustsFontSizeToFit>{(st?.ps?.trim() || '··').slice(0, 3).toUpperCase()}</Text>}
+          </View>
+          <View style={[styles.idSide, styles.idSideRight]}>
+            <View style={[styles.idAnn, big && { gap: Math.round(6 * cs) }]}>
+              {(['TP', 'TA', 'AF'] as const).map(nm => (
+                <AnnunciatorLegend key={nm} name={nm} height={Math.round(12 * cs)} kind="plain"
+                  color={fp.vts.core} glow={fp.vts.glow} ghost={rgba(fp.vts.rgb, 0.16)}
+                  lit={nm === 'TP' ? !!st?.tp : nm === 'TA' ? !!st?.ta : (st?.af?.length ?? 0) > 0} />
+              ))}
+            </View>
+          </View>
+        </View>
+
+        {/* Transmitter (relative to the RECEIVER's location) */}
+        {st?.tx?.tx && (
+          <View style={styles.panel}>
+            <Text style={styles.metaLabel}>TRANSMITTER</Text>
+            <Text style={styles.txName}>{st.tx.tx}{st.tx.city ? ` · ${st.tx.city}` : ''}</Text>
+            <Text style={styles.txMeta}>
+              {[st.tx.erp ? `${st.tx.erp} kW` : '', st.tx.pol ? st.tx.pol.toUpperCase() : '',
+                Number.isFinite(st.tx.dist as number) ? `${st.tx.dist} km` : '',
+                Number.isFinite(st.tx.azi as number) ? `${st.tx.azi}°` : ''].filter(Boolean).join(' · ')}
+              {'   (from receiver)'}
+            </Text>
+          </View>
+        )}
+
+        {/* Alternative frequencies — tap to tune (same station elsewhere) */}
+        {!!st?.af?.length && (
+          <View style={styles.panel}>
+            <Text style={styles.metaLabel}>AF · TAP TO TUNE</Text>
+            <View style={styles.afRow}>
+              {st.af.map((h, i) => (
+                <TouchableOpacity key={`${h}-${i}`} style={styles.afChip} onPress={() => onConfirmFreq(h)} activeOpacity={0.7}>
+                  <Text style={styles.afChipTxt}>{(h / 1e6).toFixed(1)}</Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+          </View>
+        )}
+
+        {!connected && !error && (
+          paused
+            ? <View style={{ alignItems: 'center', padding: 20, gap: 6 }}>
+                <Text style={{ fontSize: 30 }}>⏸</Text>
+                <Text style={{ color: theme.btnText, fontFamily: theme.font, fontSize: 15, opacity: 0.8 }}>Paused — press ▶ to resume</Text>
+              </View>
+            : <View style={{ alignItems: 'center', padding: 20 }}><ActivityIndicator color={theme.btnActiveText} /></View>
+        )}
+      </ScrollView>
+
+      {/* VTS + control island float absolutely over the scroll content — the SDR
+          controls were built to overlay a fixed-fill area, not sit in flex flow
+          (which was clipping the island to 59px). onLayout feeds the ScrollView's
+          bottom padding so nothing hides behind them. */}
+      {/* ★ The station strip — the app's VTS, floating just above the island exactly as on the SDR screen. */}
+      <VTSBar notif={vtsNotif} bottom={bottomH + 8} serverType="fmdx" onHeight={setVtsH}
+        freqLabel={`${(displayFreq / 1e6).toFixed(3)} MHz`} />
+      <View
+        onLayout={(e) => setBottomH(e.nativeEvent.layout.height)}
+        style={{ position: 'absolute', left: 0, right: 0, bottom: 0 }}
+      >
+      {/* The app's real control island — wrapped exactly like SDRScreen's
+          pillWrap (inset 8px each side, bottom = safe-area + 8; bar's own
+          bottomInset is 0 so the rounded corners aren't clipped). */}
+      <View style={{ marginHorizontal: 8, marginBottom: insets.bottom + 8 }}>
+      <ControlsBar
+        frequency={displayFreq}
+        mode="wfm"
+        step={step}
+        connected={connected}
+        meterBus={meterBus}
+        signalActive={connected}
+        fmStereo={!!st?.stereo && !forcedMono}
+        freqUnit="mhz"
+        bottomInset={0}
+        onVfoDelta={onVfoDelta}
+        onBwDelta={onDialZoom}
+        onMode={() => {}}
+        onStep={setStep}
+        onMenu={() => navigation.goBack()}
+        onChat={openChat}
+        onAudio={() => setAudioSheetOpen(true)}
+        audioAsRecord
+        isRecording={isRecording}
+        recSeconds={recSeconds}
+        onFreqTap={() => setFreqModalOpen(true)}
+        onModeTap={() => setDemodOpen(true)}
+        chatUnread={chatUnread}
+        instanceHost={instanceName ?? 'FM-DX'}
+        vfoNoInertia
+        menuAsBack
+        stepList={FM_STEPS}
+        vfoKeys={vfoKeys}
+        zoomKeys={zoomKeys}
+        // ★ WITHOUT THESE THE KEYS RENDER AND DO NOTHING. ControlsBar falls back to
+        // `onStep={onVfoStep ?? noStep}` — a SILENT no-op, so a screen that turns the
+        // keys on but forgets the handlers looks exactly like working hardware that
+        // ignores you. The drums were wired (onVfoDelta/onBwDelta) and the keys were
+        // not: the failure mode this screen keeps hitting, per the standing rule that
+        // anything added to SDRScreen needs a conscious decision about TunerScreen.
+        onVfoStep={stepTune}
+        onZoomStep={onZoomKeyStep}
+        onZoomSweep={onZoomKeySweep}
+        meterLabel={st ? `${Math.round(st.sig)} dBf` : ''}
+        freqFormat={(hz) => (hz / 1e6).toFixed(3)}
+        /* ★ The FM tuner screen's own fixed Nixie row: 3 tubes + bulb + 3, MHz (faceplates §7). */
+        tubeLayout="fm"
+        /* ★★ THE SHARED TUNER BANNER, FM-DX EDITION (Stuart, 2026-09-22): "Shared Tuner - Ask
+         *  Before Tuning (You+1)". The server's `users` includes us. Trusted cautiously: 0 means
+         *  the server has not said, so no banner rather than a false "free to tune". */
+        sharedDial={st && st.users > 0 && !paused
+          ? { listeners: st.users, max: 0, alone: st.users <= 1, tuning: '', youPlus: true }
+          : null}
+      />
+      </View>
+      </View>
+
+      {/* First-connect shared-tuner notice */}
+      <Modal visible={showNotice} transparent animationType="fade" onRequestClose={dismissNotice}>
+        <View style={styles.noticeBackdrop}>
+          <View style={styles.noticeCard}>
+            <Text style={styles.noticeTitle}>SHARED TUNER</Text>
+            <Text style={styles.noticeBody}>
+              This is one radio shared by everyone connected — <Text style={styles.noticeBold}>tuning changes the frequency for all listeners</Text>.
+            </Text>
+            <Text style={styles.noticeItem}>💬  Please ask in chat before you retune.</Text>
+            <Text style={styles.noticeItem}>🔒  Lock-screen / headphone skip is disabled here, so you can't retune everyone by accident.</Text>
+            <Text style={styles.noticeItem}>👤  The counter at the top shows how many people are listening.</Text>
+            {/* ★ Ringed while a keyboard is in use, so it is visibly the thing a key will
+                press — the notice is modal, so this is the only target on screen. */}
+            <TouchableOpacity
+              style={[styles.noticeBtn, kbInUse && { borderColor: focusC.ring, borderWidth: 2 }]}
+              onPress={dismissNotice}>
+              <Text style={styles.noticeBtnTxt}>
+                {kbInUse ? 'GOT IT  ·  press enter' : 'GOT IT'}
+              </Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Demodulator options sheet (mode-pill tap) — mono/stereo, cEQ, iMS, antenna */}
+      <Modal visible={demodOpen} transparent animationType="fade" onRequestClose={() => setDemodOpen(false)}>
+        <Pressable style={styles.sheetBackdrop} onPress={() => setDemodOpen(false)}>
+          <Pressable style={styles.sheet} onPress={() => {}}>
+            <Text style={styles.sheetTitle}>DEMODULATOR</Text>
+            <OptToggle label="Stereo" on={!forcedMono} styles={styles} navOn={kbInUse && demodIdx === 0}
+              onPress={() => { const m = !forcedMono; setForcedMono(m); (backendRef.current as any)?.forceMono?.(m); }} />
+            <OptToggle label="cEQ" on={!!st?.eq} styles={styles} navOn={kbInUse && demodIdx === 1}
+              onPress={() => (backendRef.current as any)?.setEq?.(!st?.eq)} />
+            <OptToggle label="iMS" on={!!st?.ims} styles={styles} navOn={kbInUse && demodIdx === 2}
+              onPress={() => (backendRef.current as any)?.setIms?.(!st?.ims)} />
+            {(serverInfo?.antennas.length ?? 0) > 1 && (
+              <View style={{ marginTop: 6 }}>
+                <Text style={styles.sheetLabel}>ANTENNA</Text>
+                <View style={styles.antRow}>
+                  {serverInfo!.antennas.map((a, i) => (
+                    <TouchableOpacity key={`ant${i}`}
+                      style={[styles.antBtn, st?.ant === a.id && styles.antBtnOn,
+                              kbInUse && demodIdx === 3 + i && { borderColor: focusC.ring, borderWidth: 2 }]}
+                      onPress={() => (backendRef.current as any)?.setAntenna?.(a.id)}>
+                      <Text style={[styles.antBtnTxt, st?.ant === a.id && styles.antBtnTxtOn]} numberOfLines={1}>{a.name}</Text>
+                    </TouchableOpacity>
+                  ))}
+                </View>
+              </View>
+            )}
+            <TouchableOpacity
+              style={[styles.sheetClose,
+                      kbInUse && demodIdx === demodActions.length - 1 && { borderColor: focusC.ring, borderWidth: 2 }]}
+              onPress={() => setDemodOpen(false)}>
+              <Text style={styles.sheetCloseTxt}>CLOSE</Text>
+            </TouchableOpacity>
+          </Pressable>
+        </Pressable>
+      </Modal>
+
+      {/* ★ The same StepPicker the rest of the app uses, so S gets arrow navigation, Enter
+          and Backspace for free rather than a bespoke path that would drift from the others. */}
+      <StepPicker
+        visible={stepOpen}
+        currentStep={step}
+        steps={FM_STEPS}
+        onSelect={setStep}
+        onClose={() => setStepOpen(false)}
+      />
+      <RecordingsOverlay visible={recordingsOpen} onClose={() => setRecordingsOpen(false)} onActiveChange={onRecordingsActive}
+                         currentServer={recServerName} />
+
+      {/* Audio sheet — FM-DX has only REC + Recordings (no client DSP / squelch) */}
+      <AudioSheet
+        visible={audioSheetOpen}
+        onClose={() => setAudioSheetOpen(false)}
+        onDismiss={() => {
+          const p = pendingRecShare.current;
+          if (p) { pendingRecShare.current = null; VibePowerModule?.shareRecording(p); }
+        }}
+        recordingOnly
+        recording={isRecording}
+        recSeconds={recSeconds}
+        onRec={toggleRecording}
+        onRecordings={() => { setAudioSheetOpen(false); setRecordingsOpen(true); }}
+      />
+
+      <FreqModal
+        visible={freqModalOpen}
+        currentHz={displayFreq}
+        onConfirm={onConfirmFreq}
+        onClose={() => setFreqModalOpen(false)}
+        unit="mhz"
+        lockUnit
+        // The numpad accepts the RECEIVER's range, not the dial's — typing 84.0
+        // on a server nobody has proved yet must be allowed to try.
+        minHz={declared ? fmLoFull : FMDX_TUNE_LO}
+        maxHz={fmHi}
+      />
+
+      <ChatDrawer
+        visible={chatOpen}
+        messages={chatMessages}
+        myCallsign={myCallsign}
+        onJoin={onJoin}
+        onSend={onSend}
+        onClose={() => setChatOpen(false)}
+        onChangeName={() => setMyCallsign(null)}
+        textOnly
+        hiddenUsers={chatHidden}
+        onHideUser={(name: string) => hideChatUser(name, myCallsign)}
+        onShowHidden={showChatHidden}
+      />
+    </SafeAreaView>
+  );
+}
+
+function OptToggle({ label, on, onPress, styles, navOn }: { label: string; on: boolean; onPress: () => void; styles: any; navOn?: boolean }) {
+  const focusC = useNavFocus();   // ★ focus ring: white on green controls (Stuart, 2026-10-12)
+  return (
+    <TouchableOpacity style={[styles.optRow, navOn && { borderColor: focusC.ring, borderWidth: 2 }]}
+                      onPress={onPress} activeOpacity={0.7}>
+      <Text style={styles.optLabel}>{label}</Text>
+      <View style={[styles.optSwitch, on && styles.optSwitchOn]}>
+        <Text style={[styles.optSwitchTxt, on && styles.optSwitchTxtOn]}>{on ? 'ON' : 'OFF'}</Text>
+      </View>
+    </TouchableOpacity>
+  );
+}
+
+
+function makeStyles(t: ThemeTokens) {
+  const F = t.font;
+  return StyleSheet.create({
+    root: { flex: 1, backgroundColor: '#080601' },
+    header: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, paddingVertical: 10, gap: 12, borderBottomWidth: 1, borderBottomColor: t.barBorder },
+    back: { paddingVertical: 2, paddingRight: 4 },
+    backTxt: { color: t.btnActiveText, fontFamily: F, fontSize: 15 },
+    title: { flex: 1, color: t.freqColor, fontFamily: F, fontSize: 18, fontWeight: 'bold', letterSpacing: 1 },
+    users: { color: t.snrColor, fontFamily: F, fontSize: 13 },
+    favBtn: { padding: 4 },
+    fav:   { color: t.sectionColor, fontSize: 20 },
+    ctrlModeBtn: { borderWidth: 1, borderColor: t.btnBorder, backgroundColor: t.btnBg, borderRadius: 6, paddingHorizontal: 8, paddingVertical: 4 },
+    ctrlModeTxt: { color: t.btnActiveText, fontFamily: F, fontSize: 10, fontWeight: 'bold', letterSpacing: 1.5 },
+    favOn: { color: '#e5484d' },
+    err: { color: '#ff8a8a', fontFamily: F, fontSize: 13, textAlign: 'center' },
+    pausedBanner: {
+      position: 'absolute', alignSelf: 'center', zIndex: 60,
+      backgroundColor: 'rgba(20,6,4,0.92)', borderWidth: 1,
+      borderColor: 'rgba(220,60,60,0.8)', borderRadius: 8,
+      paddingHorizontal: 14, paddingVertical: 8,
+    },
+    pausedBannerText: { color: '#ff7a7a', fontFamily: F, fontSize: 13, fontWeight: '700', letterSpacing: 0.5 },
+    panel: { backgroundColor: t.barBg, borderRadius: 14, borderWidth: 1, borderColor: t.barBorder, padding: 14 },
+    stationRow: { flexDirection: 'row', alignItems: 'center', gap: 14 },
+    logoBox: { width: 72, height: 72, borderRadius: 10, backgroundColor: t.pillBg, borderWidth: 1, borderColor: t.barBorder, alignItems: 'center', justifyContent: 'center', overflow: 'hidden' },
+    logo: { width: 68, height: 68 },
+    monogram: { color: t.btnActiveText, fontFamily: F, fontSize: 22, fontWeight: 'bold' },
+    station: { color: t.freqColor, fontFamily: F, fontSize: 22, fontWeight: 'bold' },
+    metaRow: { flexDirection: 'row', gap: 12 },
+    idRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+    idSide: { flex: 1, minWidth: 0, gap: 6, alignItems: 'flex-start' },
+    idSideRight: { alignItems: 'flex-end' },
+    idPiRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+    idFlag: { fontSize: 20 },
+    idPi: { color: t.freqColor, fontFamily: F, fontSize: 22, fontWeight: 'bold', flexShrink: 1 },
+    idPiLabel: { color: t.sectionColor, fontSize: 12, letterSpacing: 1 },
+    idLogo: { width: 68, height: 68, borderRadius: 10, backgroundColor: t.pillBg, borderWidth: 1, borderColor: t.barBorder,
+              alignItems: 'center', justifyContent: 'center', overflow: 'hidden' },
+    idLogoImg: { width: 64, height: 64 },
+    idAnn: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+    metaCell: { flex: 1 },
+    metaLabel: { color: t.sectionColor, fontFamily: F, fontSize: 11, fontWeight: 'bold', letterSpacing: 2, marginBottom: 4 },
+    metaVal: { color: t.freqColor, fontFamily: F, fontSize: 26, fontWeight: 'bold' },
+    metaUnit: { fontSize: 14, color: t.unitColor, fontWeight: 'normal' },
+    sigBarBg: { height: 6, backgroundColor: t.pillBg, borderRadius: 3, marginTop: 8, overflow: 'hidden' },
+    sigBarFill: { height: 6, backgroundColor: t.btnActiveText },
+    rt: { color: t.freqColor, fontFamily: F, fontSize: 15, marginTop: 4 },
+    txName: { color: t.freqColor, fontFamily: F, fontSize: 15, fontWeight: 'bold', marginTop: 2 },
+    txMeta: { color: t.unitColor, fontFamily: F, fontSize: 12, marginTop: 3 },
+    af: { color: t.freqColor, fontFamily: F, fontSize: 15, marginTop: 4, letterSpacing: 1 },
+    noticeBackdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.7)', justifyContent: 'center', padding: 26 },
+    noticeCard: { backgroundColor: '#14141f', borderRadius: 16, borderWidth: 1, borderColor: t.btnActiveBdr, padding: 22 },
+    noticeTitle: { color: t.btnActiveText, fontFamily: F, fontSize: 14, fontWeight: 'bold', letterSpacing: 2, marginBottom: 12, textAlign: 'center' },
+    noticeBody: { color: t.freqColor, fontFamily: F, fontSize: 15, lineHeight: 21, marginBottom: 14 },
+    noticeBold: { fontWeight: 'bold', color: t.btnActiveText },
+    noticeItem: { color: t.unitColor, fontFamily: F, fontSize: 14, lineHeight: 20, marginBottom: 10 },
+    noticeBtn: { marginTop: 8, alignItems: 'center', paddingVertical: 13, borderRadius: 8, backgroundColor: t.btnActiveBg, borderWidth: 1, borderColor: t.btnActiveBdr },
+    noticeBtnTxt: { color: t.btnActiveText, fontFamily: F, fontSize: 15, fontWeight: 'bold', letterSpacing: 1 },
+    sheetBackdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.55)', justifyContent: 'flex-end' },
+    sheet: { backgroundColor: '#101018', borderTopLeftRadius: 18, borderTopRightRadius: 18, borderWidth: 1, borderColor: t.barBorder, padding: 18, paddingBottom: 30, gap: 8 },
+    sheetTitle: { color: t.sectionColor, fontFamily: F, fontSize: 12, fontWeight: 'bold', letterSpacing: 2, marginBottom: 6 },
+    sheetLabel: { color: t.sectionColor, fontFamily: F, fontSize: 11, fontWeight: 'bold', letterSpacing: 1, marginBottom: 6 },
+    optRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: 'rgba(255,255,255,0.08)' },
+    optLabel: { color: t.freqColor, fontFamily: F, fontSize: 16 },
+    optSwitch: { minWidth: 52, alignItems: 'center', paddingVertical: 6, paddingHorizontal: 12, borderRadius: 6, borderWidth: 1, borderColor: t.btnBorder, backgroundColor: t.btnBg },
+    optSwitchOn: { backgroundColor: t.btnActiveBg, borderColor: t.btnActiveBdr },
+    optSwitchTxt: { color: t.unitColor, fontFamily: F, fontSize: 12, fontWeight: 'bold' },
+    optSwitchTxtOn: { color: t.btnActiveText },
+    antRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+    antBtn: { paddingVertical: 8, paddingHorizontal: 12, borderRadius: 6, borderWidth: 1, borderColor: t.btnBorder, backgroundColor: t.btnBg },
+    antBtnOn: { backgroundColor: t.btnActiveBg, borderColor: t.btnActiveBdr },
+    antBtnTxt: { color: t.unitColor, fontFamily: F, fontSize: 13 },
+    antBtnTxtOn: { color: t.btnActiveText, fontWeight: 'bold' },
+    sheetClose: { marginTop: 14, alignItems: 'center', paddingVertical: 12, borderRadius: 8, borderWidth: 1, borderColor: t.btnBorder },
+    sheetCloseTxt: { color: t.freqColor, fontFamily: F, fontSize: 14, fontWeight: 'bold', letterSpacing: 1 },
+    afRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 6 },
+    afChip: { backgroundColor: t.btnBg, borderWidth: 1, borderColor: t.btnBorder, borderRadius: 6, paddingHorizontal: 12, paddingVertical: 7 },
+    afChipTxt: { color: t.btnActiveText, fontFamily: F, fontSize: 15, fontWeight: 'bold' },
+    bandRow: { flexDirection: 'row', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginTop: -4 },
+    bandChip: { backgroundColor: t.btnBg, borderWidth: 1, borderColor: t.btnBorder, borderRadius: 6, paddingHorizontal: 10, paddingVertical: 5 },
+    bandChipOn: { borderColor: t.btnActiveText },
+    bandChipText: { color: t.unitColor, fontFamily: F, fontSize: 11, fontWeight: 'bold', letterSpacing: 1.5 },
+    bandChipTextOn: { color: t.btnActiveText },
+    bandNote: { color: t.unitColor, fontFamily: F, fontSize: 11, flexShrink: 1 },
+  });
+}

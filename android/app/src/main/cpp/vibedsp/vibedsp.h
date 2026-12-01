@@ -1,0 +1,3499 @@
+// VibeSDR V5 — clean-room, GPL-free on-device DSP.
+//
+// This module replaces the SDR++ Brown / FFTW / VOLK DSP used by
+// local_sdr_shim.cpp. It is platform-independent C++17 (Android + iOS) and
+// depends only on permissively-licensed code (KissFFT, BSD-3, vendored under
+// third_party/). Everything here is original VibeSDR code unless noted.
+//
+// Build order (see Reference/VibeSDR_v5_Clean_DSP_Brief.md):
+//   Phase 1  RealFFT (waterfall)            <-- this file starts here
+//   Phase 2  DDC (NCO + decimate) + AM/SSB/CW/NFM
+//   Phase 3  WFM mono + de-emphasis
+//   Phase 4  WFM stereo (MPX)
+//   Phase 5  RDS (redsea)
+#pragma once
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <cmath>
+#include <cstdint>
+#include <cstddef>
+#include <complex>
+#include <memory>
+#include <map>
+#include <functional>
+#include <vector>
+#include <string>
+
+namespace vibedsp {
+
+
+// Sample types. Match the layout the shim already uses (interleaved float I/Q,
+// stereo float L/R) so the swap into local_sdr_shim.cpp is mechanical.
+using cf32 = std::complex<float>;
+/** |z| for n samples, vectorised where the build allows (ddc.cpp). */
+void complexMagnitudes(const cf32* z, float* out, int n);
+struct stereo { float l, r; };
+
+// ── RealFFT ────────────────────────────────────────────────────────────────
+// Forward real-to-complex FFT for the waterfall. Wraps KissFFT's kiss_fftr.
+// `size` must be even (we always use powers of two). Not thread-safe; one
+// instance per pipeline thread.
+class RealFFT {
+public:
+    explicit RealFFT(int size);
+    ~RealFFT();
+    RealFFT(const RealFFT&) = delete;
+    RealFFT& operator=(const RealFFT&) = delete;
+
+    int size() const { return n_; }
+    int bins() const { return n_ / 2 + 1; } // unique non-negative-freq bins
+
+    // Transform `n` real input samples -> `bins()` complex outputs.
+    // Caller supplies input length == size(); out length == bins().
+    void forward(const float* in, cf32* out);
+
+    // Convenience: power spectrum in dB (10*log10(|X|^2)), length bins().
+    // `scale` normalises for FFT size + window gain (caller-computed).
+    void powerDb(const float* in, float* outDb, float scale = 1.0f);
+
+private:
+    int n_;
+    void* cfg_ = nullptr;            // kiss_fftr_cfg
+    std::vector<cf32> scratch_;      // bins() complex outputs
+};
+
+// ── ComplexFFT ───────────────────────────────────────────────────────────--
+// Forward complex-to-complex FFT for the IQ WATERFALL. Output spans the full
+// band -fs/2 .. +fs/2 (positive AND negative frequencies), so this — not RealFFT
+// — is what the spectrum display uses. `size` is the bin count (power of two).
+class ComplexFFT {
+public:
+    /** `inverse` builds an inverse transform instead — needed by the Channelizer, which
+     *  forward-transforms the wide band once and inverse-transforms each channel's slice. */
+    explicit ComplexFFT(int size, bool inverse = false);
+    ~ComplexFFT();
+    ComplexFFT(const ComplexFFT&) = delete;
+    ComplexFFT& operator=(const ComplexFFT&) = delete;
+
+    int size() const { return n_; }
+    void forward(const cf32* in, cf32* out);  // raw, DC at bin 0
+
+    // Power spectrum in dB, fftshifted so bin 0 = -fs/2 and bin n/2 = DC (the
+    // layout a waterfall expects). `win` (length size) is applied if non-null.
+    void powerDbShifted(const cf32* in, const float* win, float* outDb, float scale = 1.0f);
+
+private:
+    void freePffft();
+    int n_;
+    bool  inverse_ = false;
+    void* cfg_ = nullptr;            // kiss_fft_cfg — the reference path, and sizes pffft cannot do
+    /* ★ PFFFT: 4.3x KissFFT at N=32768 on the Pi (measured). See the note at the top of fft.cpp
+     *  for why the kiss path stays. The three buffers are 16-byte aligned because PFFFT reads and
+     *  writes through SIMD loads; alignedIn_/alignedOut_ are only touched when a CALLER hands us
+     *  an unaligned pointer, which the channelizer can. */
+    void* pf_         = nullptr;     // PFFFT_Setup*
+    void* work_       = nullptr;
+    void* alignedIn_  = nullptr;
+    void* alignedOut_ = nullptr;
+    std::vector<cf32> in_, out_;     // working buffers (length n_)
+};
+
+// ── Channelizer (fast convolution / overlap-save) ────────────────────────--
+//
+// ★★★ ONE FORWARD FFT, MANY CHANNELS. The architecture ka9q-radio uses, and the reason it runs
+// dozens of receivers on modest hardware: the expensive full-rate work — the forward FFT — is
+// done ONCE for the whole band, and every channel is then just a slice of those bins, multiplied
+// by its own frequency-domain filter and inverse-transformed at its OWN (much lower) rate.
+//
+// The alternative, one DDC per channel, puts a complex multiply per INPUT sample on every
+// channel: at 8 MSPS that is 8 million multiplies per second per listener before any filtering.
+// Here, a listener costs one small inverse FFT at the channel rate. That is the difference
+// between a handful of listeners and a lot of them — and on a single-user LOCAL session it
+// removes the full-rate mixer the audio path currently runs alongside the spectrum FFT.
+//
+// ── How overlap-save works here ──
+// Blocks of `fftSize` input samples overlap by `fftSize/OVERLAP_DIV`. Each block is transformed
+// once. For a channel of `chanBins` bins (decimation D = fftSize/chanBins) we take the bins
+// covering it, apply the transfer function, inverse-transform to `chanBins` samples, and DISCARD
+// the first `chanBins/OVERLAP_DIV` — those are the ones circular convolution corrupted. What is
+// left is genuine linear filtering, and it costs one small FFT.
+//
+// ★ THE CONSTRAINT, and it is the number to design around: the channel filter's impulse response
+// must be SHORTER than the overlap. With OVERLAP_DIV = 4 that is fftSize/4 taps, which is
+// generous — but it is why the overlap cannot simply be made tiny to save work.
+class Channelizer {
+public:
+    /** Fraction of the block kept as overlap: 1/OVERLAP_DIV. Also the fraction of each
+     *  channel's output discarded per block, so 4 means 75% of the work is useful. */
+    static constexpr int OVERLAP_DIV = 4;
+
+    explicit Channelizer(int fftSize);
+
+    int fftSize() const { return n_; }
+    /** New samples consumed per block — the rest is carried over as overlap. */
+    int hop() const { return n_ - n_ / OVERLAP_DIV; }
+
+    /** Push input; calls back once per completed block with the transformed bins (DC at 0).
+     *  Bins stay valid only for the duration of the callback. */
+    void feed(const cf32* in, int n, const std::function<void(const cf32* bins, int nbins)>& onBlock);
+
+    /** ★★★ PER-CALLER SCRATCH, so several threads can extract from the SAME block at once.
+     *  extract() used to use members for its slice buffer and its cache of inverse transforms.
+     *  That is fine for one caller and a data race for two: the slice is overwritten under the
+     *  other thread's feet, and the plan cache is a std::map being INSERTED INTO while another
+     *  thread reads it. VibeServer now runs a DSP thread per listener, all extracting channels
+     *  from one shared forward FFT, so the scratch has to belong to the caller.
+     *  ★ It failed exactly as the comment inside extract() warns a mistake here would: not a
+     *    crash, but channels tuned somewhere other than asked for. */
+    struct ExtractCtx {
+        std::vector<cf32> slice;
+        std::map<int, std::unique_ptr<ComplexFFT>> inv;
+    };
+
+    /** One channel taken from a transformed block.
+     *  @param bins       the block handed to the feed() callback
+     *  @param centreBin  channel centre as a SIGNED offset from DC (may be negative; wraps)
+     *  @param chanBins   output size, a power of two dividing fftSize — decimation = fftSize/chanBins
+     *  @param out        receives (chanBins - chanBins/OVERLAP_DIV) samples
+     *  @return number of samples written */
+    /** @param blockIndex WHICH block these bins came from — see below. */
+    int extract(const cf32* bins, int centreBin, int chanBins, cf32* out, ExtractCtx& ctx,
+                long long blockIndex) const;
+    int extract(const cf32* bins, int centreBin, int chanBins, cf32* out, ExtractCtx& ctx) const;
+    /** ★★★ THE INDEX OF THE BLOCK CURRENTLY IN THE feed() CALLBACK.
+     *  A channel's phase reference restarts every block, and extract() puts it back using this
+     *  counter. That is correct only while extraction happens INSIDE the callback. Hand a block to
+     *  another thread and the counter moves on before that thread gets to it, so it applies the
+     *  rotation for the WRONG block — a phase discontinuity at every boundary, which is a comb of
+     *  spurs and audibly broken audio.
+     *  ★★ It bites SELECTIVELY, which is what makes it so confusing: the correction is exactly
+     *  zero whenever centreBin is a multiple of OVERLAP_DIV, so roughly one frequency in four
+     *  sounds perfect and the rest are distorted. Reported from the air as "tune to 7074 and it is
+     *  broken, 7073.5 or 7074.5 is fine" (Stuart, 2026-08-05).
+     *  ★ So: capture this WITH the block, and pass it back to extract(). */
+    long long blockIndex() const { return blocks_; }
+    /** Convenience for single-threaded callers — uses the channelizer's own scratch. ★ NOT safe
+     *  to call from more than one thread; pass your own ExtractCtx if you might. */
+    int extract(const cf32* bins, int centreBin, int chanBins, cf32* out);
+
+private:
+    int n_;
+    ComplexFFT fwd_;
+    std::vector<cf32> hist_;                       // [overlap][hop] assembled block
+    int have_ = 0;                                 // samples currently in hist_ beyond the overlap
+    long long blocks_ = 0;                         // blocks transformed — the channel phase reference
+    std::vector<cf32> block_, spec_;
+    ExtractCtx own_;                               // scratch for the single-threaded extract()
+};
+
+// ── Windows ──────────────────────────────────────────────────────────────--
+// Fill `w` (length n) with the named window. Nuttall matches the current
+// IQFrontEnd::FFTWindow::NUTTALL used by the shim so waterfall look is preserved.
+void nuttallWindow(float* w, int n);
+double windowCoherentGain(const float* w, int n); // sum(w)/n, for normalisation
+
+// ── NCO / complex mixer ──────────────────────────────────────────────────--
+// Frequency translation: multiplies the input by exp(-j*2*pi*f*n), i.e. shifts
+// a signal at normalised frequency +f (cycles/sample, Hz/fs) down to 0 Hz.
+// This is the "tune" stage of the DDC. Streaming; keeps phase across calls.
+class NCO {
+public:
+    explicit NCO(double normFreq = 0.0) { setFreq(normFreq); }
+    void setFreq(double normFreq);               // cycles/sample
+    void mix(const cf32* in, cf32* out, int n);  // out[i] = in[i]*exp(-j*phase)
+    void reset() { cur_ = cf32(1.0f, 0.0f); sinceNorm_ = 0; }
+private:
+    // Recursive complex rotator: cur_ holds exp(-j*phase), advanced by a constant
+    // multiply per sample (no per-sample trig — this runs at the full input rate,
+    // so it's the hottest loop). Renormalised periodically to fight drift.
+    cf32 cur_ = cf32(1.0f, 0.0f);
+    cf32 rot_ = cf32(1.0f, 0.0f);                // exp(-j*step)
+    int  sinceNorm_ = 0;
+};
+
+// ── FIR low-pass design ──────────────────────────────────────────────────--
+// Windowed-sinc real low-pass. `cutoff` and `transition` are normalised
+// (cycles/sample). Returns unity-DC-gain taps. Used as the DDC anti-alias /
+// channel filter ahead of decimation, and reusable for audio shaping.
+// `deepStop` swaps the Hamming window (~53 dB stopband) for a Blackman (~74 dB).
+// Costs ~1.7x the taps for the same transition. Worth it for the LAST decimation
+// stage: whatever it fails to attenuate FOLDS into the audio, and on a crowded band
+// a neighbour 10 kHz away can be 60 dB louder than the signal you actually want.
+std::vector<float> designLowpass(double cutoff, double transition, bool deepStop = false);
+
+// ── FIR decimator (complex) ──────────────────────────────────────────────--
+// Applies a real-tap low-pass to a complex stream and keeps every Dth sample.
+// Streaming: state persists across process() calls. Only computes the outputs
+// it keeps (no wasted MACs on discarded samples).
+class FirDecimator {
+public:
+    FirDecimator(std::vector<float> taps, int decim);
+    int taps() const { return K_; }   // ★ for the VIBE_DSP_PLAN diagnostic
+    // Filters `n` inputs; writes up to n/D (+/-1) outputs; returns the count.
+    // `out` must hold at least n/decim + 1 samples.
+    int process(const cf32* in, int n, cf32* out);
+    int decim() const { return decim_; }
+    int maxOut(int n) const { return n / decim_ + 1; }
+    void reset();
+    /** ★★★ MOVE THE CORNER WITHOUT LOSING THE HISTORY. Replacing a FirDecimator to change its
+     *  cutoff throws buf_ away, and a filter that restarts from zeros emits its own startup
+     *  transient — a CLICK in an audio path, and a bogus reading in a measurement one (see
+     *  AdaptiveIf::setBandwidth, where exactly that made the narrowing decision chatter).
+     *  Swapping only the coefficients keeps the delay line AND the decimation phase, so the
+     *  output stays continuous across the change and nothing downstream desynchronises.
+     *  ★★ SAME LENGTH ONLY. buf_ is sized against K-1 and phase_ counts against decim_, so a
+     *  different tap count is a different filter, not a retune. Returns false and changes
+     *  NOTHING in that case — a caller that cannot guarantee the length must handle the
+     *  refusal rather than assume it worked. */
+    bool retune(const std::vector<float>& taps);
+private:
+    // Block-contiguous convolution: buf_ holds the K-1 history followed by the
+    // current block, so each output is a forward dot product over contiguous
+    // samples with the reversed taps — vectorisable (NEON). phase_ counts down to
+    // the next kept (decimated) output.
+    std::vector<float> rtaps_;   // reversed taps
+    std::vector<cf32>  buf_;     // [K-1 history][block][slack] — never shrunk (see ddc.cpp)
+    int decim_, phase_, K_;
+    // ★ x86 only (empty elsewhere): the taps PAIR-DUPLICATED and laid out in two phase-shifted banks
+    //   so every load of the delay line is ALIGNED — see FirDecimator::buildBank_ in ddc.cpp.
+    std::vector<float> bank_;
+    int Lp_ = 0, bankOff_ = 0;
+    void buildBank_();
+};
+
+// ── Zoom spectrum ────────────────────────────────────────────────────────--
+//
+// ★★★ WHY THIS EXISTS. Cropping a wide FFT cannot add resolution. At 8 MSPS a 32768-point FFT
+// has 244 Hz bins, so a 16 kHz view is ~65 real bins stretched across 1024 output ones — 16x
+// interpolation, which is the blocky zoom. The fix is NARROWER BINS, not more of them: shift the
+// view centre to DC, decimate to the view span, and FFT *that*. 1024 points of a 16 kHz stream is
+// ~16 Hz per bin. Cost barely moves with zoom depth, because the FFT never grows.
+//
+// ★★ TWO METHODS, SAME OUTPUT, DIFFERENT COST CURVE. Both hand back a narrow decimated stream, so
+// they give the SAME detail — the choice is entirely about how the cost scales with listeners:
+//
+//   Direct  — NCO + decimating FIR cascade. Cheapest for one listener (measured ~2.4x lighter
+//             than Shared on a Pi 500 at 8 MSPS), but the NCO runs at the FULL input rate, so
+//             every extra listener pays it again: +13% of a core each, out of road at ~8.
+//   Shared  — a slice of the Channelizer's shared forward FFT. High fixed cost, then ~FLAT:
+//             +0.02% per extra listener. Pays from about three listeners upward.
+//
+// ★★★ THE METHOD IS CHOSEN AT SETUP AND HELD FOR THE PROCESS (Stuart, 2026-08-02: *"never switch
+// methods live, it is in the setup"*). It is not adaptive and must not become adaptive: switching
+// mid-stream means swapping filter state under a running demodulator, which is the same
+// discontinuity that leaves RDS half-dead after an idle resume.
+class ZoomSpectrum {
+public:
+    enum class Method { Direct, Shared };
+
+    /** @param sampleRate input IQ rate  @param bins output FFT size (waterfall width) */
+    ZoomSpectrum(double sampleRate, Method m, int bins = 1024);
+    ~ZoomSpectrum();
+
+    Method method() const { return method_; }
+
+    /** Ask for a view: `offsetHz` from band centre, `spanHz` wide, at `rateHz` frames/sec.
+     *  The delivered span is the next achievable one at or above `spanHz` (decimation is a
+     *  power of two), so read it back with spanHz() — a caller that assumes it got exactly
+     *  what it asked for will draw the frequency scale wrong. */
+    void configure(double offsetHz, double spanHz, double rateHz);
+    /** Diagnostics: called on each (re)configure with what this object actually derived. */
+    using LogFn = std::function<void(double fs, double offHz, double reqSpan, double rawSpan,
+                                     int decim, int centreBin, int chanBins)>;
+    void setLog(LogFn f) { logCb_ = std::move(f); }
+    void disable();
+    bool enabled() const { return enabled_; }
+    /** ★★ PRIMED: a frame has come out since the last rebuild_() (a change of decimation empties the window and the
+     *  filters, and the new view must collect a whole window of decimated samples first — a few ms shallow, hundreds
+     *  deep). Until then the caller keeps the wide spectrum going (RxPipeline::zoomPrimed) so frames never stop. */
+    bool primed() const { return primed_; }
+
+    /** ★★★ The span the FRAME covers — exactly what configure() was asked for. Decimation is a
+     *  power of two, so the DSP works at a slightly wider span internally and the frame is
+     *  cropped back to the request. It has to be exact: the client scales the frame by the span
+     *  IT asked for, so delivering a wider one draws every signal progressively further from
+     *  centre the deeper you zoom (Stuart, 2026-08-02: "when zoomed out the spectrum is in the
+     *  correct spot, when zooming in it shifts"). 0 when disabled. */
+    double spanHz()  const { return reqSpanHz_; }
+    /** The wider span the DSP actually runs at, before the crop. Diagnostics only. */
+    double rawSpanHz() const { return spanHz_; }
+    /** View centre actually being delivered, as an offset from band centre, Hz. */
+    double offsetHz() const { return offsetHz_; }
+    int    bins() const { return bins_; }
+
+    /** Feed the same IQ the wide path sees. Calls back at ~the configured rate with a
+     *  fftshifted dB row of `bins()` entries covering `offsetHz() +/- spanHz()/2`.
+     *  Cheap and allocation-free when disabled. */
+    void feed(const cf32* iq, int n,
+              const std::function<void(const float* db, int bins)>& onFrame);
+
+private:
+    void rebuild_();
+    void push_(const cf32* x, int n, const std::function<void(const float*, int)>& cb);
+
+    double sampleRate_;
+    Method method_;
+    int    bins_;
+    bool   enabled_ = false;
+    bool   primed_  = false;   // see primed()
+    double offsetHz_ = 0.0, spanHz_ = 0.0, reqSpanHz_ = 0.0, rateHz_ = 15.0;
+    int    decim_ = 1;
+
+    // Output stage, shared by both methods: collect `bins_` decimated samples, FFT, emit.
+    // ★ The internal FFT is 2x the output width. Cropping to the requested span keeps between
+    //   bins_ and 2*bins_ of it (the ratio is always > 1/2, since decimation steps by two), so
+    //   the crop is then DOWNsampled to bins_ — never stretched. Downsampling cannot invent
+    //   detail; interpolating back up to width would have quietly undone the point of all this.
+    std::unique_ptr<ComplexFFT> fft_;
+    int fftN_ = 0;
+    std::vector<float> win_, db_, out_;
+    std::vector<float> acc2_;      // dB accumulator between emits — see push_()
+    int    avgN_ = 0;              // windows summed into acc2_
+    std::vector<cf32>  acc_;
+    int    accN_ = 0;
+    // ★ Frames leave every `winPerFrame_` windows, and each window advances by `hop_` samples.
+    //   COUNTING WINDOWS, not samples: a sample-count gate has to be compared against a stride that
+    //   integer division cannot express exactly, and the gate then waits one whole extra hop.
+    long long emitStride_ = 1;      // decimated samples per frame — the TARGET, used to derive both
+    int  hop_ = 1;                  // samples the window slides between transforms
+    int  winPerFrame_ = 1;          // windows averaged into each emitted frame
+    int  winCount_ = 0;             // windows since the last frame left
+
+    // Direct
+    NCO nco_;
+    std::vector<std::unique_ptr<FirDecimator>> decs_;
+    std::vector<cf32> mixBuf_, aBuf_, bBuf_;
+
+    // Shared
+    LogFn logCb_;
+    std::unique_ptr<Channelizer> chan_;
+    int chanBins_ = 0, centreBin_ = 0;
+    std::vector<cf32> chanOut_;
+};
+
+// ── Rational resampler (real/mono) ───────────────────────────────────────--
+// Polyphase up-by-L / down-by-M resampler giving an output rate of exactly
+// inRate*L/M, with L/M = outRate/inRate reduced. Used to land demod audio on an
+// exact 48 kHz so playback pitch is correct regardless of channel rate.
+class RationalResampler {
+public:
+    /** ★ Integer rates. Beyond kMaxL branches the RATIO is approximated (parts per million) — kept
+     *  for the raw-IQ tap, whose caller already rounds its rate to an integer. Audio uses ExactRate. */
+    RationalResampler(int inRate, int outRate);
+    /** ★★★ AN EXACT LONG-TERM RATE FROM A NON-INTEGER INPUT RATE (2026-10-07).
+     *  The demod chain's audio rate is `sampleRate / decimation` — 3 MS/s / 296 = 10135.135… Hz on
+     *  the Lenovo RSP1A in LSB. Rounding that to 10135 and then capping L at 256 picked 251/53, an
+     *  output rate 31.9 ppm SLOW; the audio fed every listener ~1.5 ms a minute short, and the
+     *  client's playout buffer ran dry and stepped. Measured −31.7 ppm on the live radio against
+     *  this prediction of −31.87. "Parts per million is inaudible" was true of the PITCH and false
+     *  of the STREAM: a buffer that never refills is not inaudible.
+     *  ★★ Here the input rate is recovered as an exact fraction (a continued fraction of the
+     *     double, so 3e6/296 comes back as 375000/37), the step between outputs is carried in exact
+     *     integer arithmetic, and only the FILTER PHASE is quantised to at most kMaxL branches
+     *     (nearest of 512, ≤ 1/1024 of an input sample) when the exact L is larger. The rate can
+     *     no longer drift; the cost of a coprime ratio is a sub-sample timing quantisation (better
+     *     than −55 dB at the top of a 3 kHz passband from a 10 kHz channel), never a lost sample.
+     *  ★ When the exact L fits in kMaxL the result is bit-identical to an integer-rate resampler
+     *    of that L/M: same table, same branches. */
+    struct ExactRate {};
+    RationalResampler(double inRateHz, int outRate, ExactRate);
+    int process(const float* in, int n, float* out);   // returns #outputs
+    int maxOut(int n) const { return (int)((double)n * (double)L_ / (double)M_) + 3; }
+    /** The exact ratio out/in = L/M (reduced). May exceed the branch count — see branches(). */
+    long long L() const { return L_; }
+    long long M() const { return M_; }
+    /** Polyphase branches actually built: == L() when the ratio is exact in the table. */
+    int branches() const { return Lt_; }
+    void reset();
+    static constexpr int kMaxL = 256;          ///< integer-rate constructor: ratio approximated beyond
+    static constexpr int kMaxBranches = 512;   ///< ExactRate: filter phase quantised beyond
+private:
+    void build_();                             // design the table for Lt_ branches at ratio L_/M_
+    long long L_ = 1, M_ = 1;
+    int Lt_ = 1, phaseLen_ = 1;
+    long long inCount_ = 0, outCount_ = 0;
+    long long outBase_ = 0;   // newest input index the next output uses (carried, not divided)
+    // ★ The output's EXACT phase between inputs is ph/L_ (ph in [0, L_)); the branch used is
+    //   round(ph·Lt_/L_), carried as quotient bq_ and remainder br_ so no output divides (see the
+    //   32-bit ARM note in process()). bq_ == Lt_ means "branch 0 of the next input".
+    long long ph_ = 0, bq_ = 0, br_ = 0;
+    long long qStep_ = 0, rStep_ = 0;          // M_ = qStep_·L_ + rStep_
+    long long sQ_ = 0, sR_ = 0;                // rStep_·Lt_ = sQ_·L_ + sR_
+    // Polyphase branches stored CONTIGUOUSLY and reversed (rBranch_[b*phaseLen+m]),
+    // so each output is a forward NEON dot over a contiguous window of buf_ =
+    // [phaseLen history][block]. (Was a strided prototype + circular history.)
+    std::vector<float> rBranch_; // L_ branches x phaseLen_ taps, reversed
+    std::vector<float> buf_;     // [phaseLen_ history][block]
+};
+
+// ── IQ cleaner: DC block + I/Q imbalance + rotation, one SIMD pass ─────────────
+/** ★ See iqclean.cpp. Applied to the RAW capture on every radio (DC and the I/Q image), and to
+ *  the full-rate raw IQ stream with `setRotation(+hwOffset)` so a consumer's centre is clean and
+ *  exact. Correction happens BEFORE rotation, at the true DC. Fail-safe: a wild estimate applies
+ *  nothing. Coefficients are one block behind the statistics. */
+class IqCleaner {
+public:
+    void configure(double rate, double dcTauSec = 1.0, double imbTauSec = 2.0);
+    void reset();
+    void setDc(bool on)        { dcOn_ = on; }
+    void setImbalance(bool on) { imbOn_ = on; }
+    /** Positive = the stream moves UP in frequency (a signal at −hz lands on 0). 0 = off. */
+    void setRotation(double hz);
+    void process(cf32* z, int n);          // in place
+    float dcI() const { return dcI_; }
+    float dcQ() const { return dcQ_; }
+    /** Applied correction q' = A·q + B·i — A ≈ 1/α, B ≈ −φ; both 1/0 when nothing is applied. */
+    float coefA() const { return A_; }
+    float coefB() const { return B_; }
+private:
+    double rate_ = 0.0, dcTau_ = 1.0, imbTau_ = 2.0;
+    bool dcOn_ = true, imbOn_ = true;
+    float dcI_ = 0.0f, dcQ_ = 0.0f; bool dcSeeded_ = false;
+    double sII_ = 0.0, sQQ_ = 0.0, sIQ_ = 0.0; bool imbSeeded_ = false;
+    double imbWarmSec_ = 0.0;               // seconds of statistics so far — nothing applied before 1 s
+    float A_ = 1.0f, B_ = 0.0f;
+    float Aprev_ = 1.0f, Bprev_ = 0.0f;     // last block's coefficients — the ramp's start
+    float dcPrevI_ = 0.0f, dcPrevQ_ = 0.0f; bool dcPrevSeeded_ = false;
+    double rotHz_ = 0.0, phase_ = 0.0;
+};
+
+// ── Wide-stream impulse blanker (owner-level, capture rate) ────────────────────
+/** ★ The classic hold blanker on the RAW capture, vectorised in two passes — see iqclean.cpp.
+ *  Distinct from NoiseBlanker, which is per listener on their own WFM channel. This one is the
+ *  owner's, for HF (sferics, power-line hash), and blanks BEFORE the FFT so every listener and
+ *  the waterfall benefit. `k` is the amplitude threshold over the running reference; a run longer
+ *  than maxRunSec is let through — that is a signal, not a click. */
+class ImpulseBlanker {
+public:
+    void configure(double rate, double tauSec = 0.020, float k = 4.0f, double maxRunSec = 20e-6);
+    void reset();
+    void process(cf32* z, int n);          // in place
+    /** Fraction of samples blanked since the last call (0..1). */
+    float rate();
+private:
+    void blankOne(cf32* z, int i, bool hit);
+    double rate_ = 0.0, tau_ = 0.020;
+    float k2_ = 16.0f, avgP_ = 0.0f; bool seeded_ = false;
+    int maxRun_ = 8, run_ = 0;
+    // ★ Stood down after a run longer than maxRun_, and re-armed only by a sample genuinely
+    //   below the threshold. Without this the escape sample reset run_ and the blanker held
+    //   8 samples in every 9 for ever — see blankOne() in iqclean.cpp.
+    bool armed_ = true;
+    cf32 last_{0.0f, 0.0f};
+    long long blanked_ = 0, seen_ = 0;
+    std::vector<float> p_;
+};
+
+// ── AM demodulator ───────────────────────────────────────────────────────--
+// Envelope detector: audio = |z| with the carrier DC removed (one-pole DC
+// blocker), then a fixed gain. Input is the DDC'd baseband channel; output is
+// mono float audio at the channel rate. Streaming.
+class AmDemod {
+public:
+    AmDemod() = default;
+    void process(const cf32* in, float* out, int n);
+    void reset() { dc_ = 0.0f; }
+private:
+    float dc_ = 0.0f;                  // DC-blocker state (running carrier level)
+    static constexpr float kPole = 0.9995f;  // DC-blocker pole (~carrier removal)
+    static constexpr float kGain = 2.0f;
+};
+
+// ── FM demodulator (NFM/quadrature discriminator) ────────────────────────--
+// out[n] = gain * arg(z[n] * conj(z[n-1])): the instantaneous frequency, which
+// is the FM audio. Used for narrowband FM; wideband FM (stereo/RDS) is a later
+// phase built on the same discriminator.
+class FmDemod {
+public:
+    explicit FmDemod(float gain = 1.0f) : gain_(gain) {}
+    void setGain(float g) { gain_ = g; }
+    void process(const cf32* in, float* out, int n);
+    void reset() { prev_ = cf32(1.0f, 0.0f); }
+private:
+    cf32 prev_ = cf32(1.0f, 0.0f);
+    float gain_;
+};
+
+// ── FM discriminator DC blocker ──────────────────────────────────────────--
+// ★★★ THE OFF-TUNE MUTE (Stuart, 2026-08-02: "100 kHz off mutes"). An FM
+// discriminator's DC output IS the tuning error — it is the very quantity a
+// receiver's centre-tune meter displays. FmDemod is scaled so 75 kHz of deviation
+// reaches full scale, which puts a CONSTANT offset of (error / 75 kHz) underneath
+// the programme. The int16 conversion clamps, the waveform pins flat against the
+// limit, and a rail is INAUDIBLE: you do not hear distortion, you hear silence.
+//
+// ★ MONO IS TWICE AS BAD AS STEREO, which is worth knowing before reading the
+// numbers: stereoMatrixBlend() applies the 0.5 matrix gain, so a stereo listener
+// sees error/150 kHz and a mono one the full error/75 kHz. 100 kHz off centre is
+// therefore 0.67 in stereo — which programme peaks (+/-0.5 at full deviation)
+// then push to 1.17, clipping hard — and a hopeless 1.33 in mono, past the rail
+// before any audio is added at all. Measured on a full-strength station: 50 kHz
+// off played with a little hiss, 100 kHz off was dead silent (Stuart).
+//
+// ★ Weak signals mute at SMALLER offsets, which is what made this look like a
+// weak-signal bug for so long: a carrier that has lost capture slews across the
+// full +/-pi, so its peaks rail once DC has eaten most of the headroom, and it
+// comes and goes as the signal fades. Weakness was never the cause; it only
+// lowers the offset that triggers it.
+//
+// Removing DC costs nothing real: FM programme audio starts around 30 Hz, the
+// pilot is at 19 kHz and RDS at 57 kHz, so nothing we want lives at DC. The
+// corner is set very low (~1 Hz) so bass is untouched — the price is that it
+// GLIDES to a new offset over a second or so rather than stepping, which is the
+// right trade: a fast blocker would thin the audio to fix a rare case.
+//
+// ★★ Do NOT "fix" this by clamping harder or by scaling the audio down. Both
+// preserve the fault — the wanted audio is still riding on an offset that has
+// consumed the dynamic range. The offset has to go.
+class DcBlocker {
+public:
+    void configure(double rate, double cornerHz = 1.0) {
+        r_ = (float)std::max(0.0, 1.0 - 2.0 * M_PI * cornerHz / std::max(1.0, rate));
+        reset();
+    }
+    void process(float* x, int n) {
+        // ★★★ THIS FILTER IS RECURSIVE, SO A NaN HERE WOULD BE FOREVER — the same trap the
+        // stereo PLL documents (stereo.cpp): one non-finite sample from anywhere upstream
+        // multiplies through every subsequent one and never leaves, and the audible result is
+        // permanent silence that only a restart clears. Checking once per BLOCK (not per sample)
+        // keeps it free, and re-seeding costs nothing: a DC blocker re-settles in ~a second.
+        for (int i = 0; i < n; ++i) {
+            const float in = x[i];
+            y_ = in - x1_ + r_ * y_;
+            x1_ = in;
+            x[i] = y_;
+        }
+        if (!std::isfinite(y_) || !std::isfinite(x1_)) reset();
+    }
+    void reset() { x1_ = 0.0f; y_ = 0.0f; }
+    /** The removed offset, in units of full-scale deviation — i.e. the tuning error. */
+    float offset() const { return x1_ - y_; }
+private:
+    float r_ = 0.99998f, x1_ = 0.0f, y_ = 0.0f;
+};
+
+// ── Adaptive IF filter (what NXP calls PACS) ─────────────────────────────--
+/**
+ * A narrower IF, applied WITHOUT rebuilding the chain.
+ *
+ * ★★★ IT CANNOT WORK BY CHANGING bwHz_. That path calls rebuildAudio(), which clears every buffer,
+ *     redesigns the filters, resets the AGC and re-locks the pilot — an audible BREAK, plus an RDS
+ *     resync, every time the bandwidth moved. A control that adapts must not cost what a retune
+ *     costs, so this is an extra filter on the complex baseband that can change its corner
+ *     smoothly and be bypassed entirely when it is not wanted.
+ *
+ * ★★ WHY NARROWING HELPS AT ALL: it admits less noise and less of the neighbour. It is what a DXer
+ *    does by hand with a 110 or 84 kHz filter, and what the TEF automates. The cost is distortion
+ *    on high deviation peaks, which is why it must be earned rather than applied by default.
+ *
+ * ★ A cascade of one-poles on the complex signal — gentle, cheap, and phase-benign. The channel
+ *   filter ahead of it already provides the sharp selectivity; this only has to take the edges in.
+ */
+class AdaptiveIf {
+public:
+    void configure(double rate) { rate_ = rate; fir_.reset(); bw_ = -1.0; rebuilds_ = 0; }
+    /** @param fullBwHz total width (both sides). <=0, or wide enough to be pointless, = bypass. */
+    void setBandwidth(double fullBwHz) {
+        // ★★★ NOTHING TO DO IF NOTHING CHANGED, and this is not a micro-optimisation. The SHADOW
+        //     filter is set from the audio path's current state on EVERY evaluation — about
+        //     fifteen times a second, forever, with the same value each time — and without this
+        //     guard each call designed a fresh windowed-sinc and heap-allocated a new FirDecimator
+        //     ON THE DSP THREAD.
+        // ★★★ THE ALLOCATION IS THE LESSER HALF. Replacing fir_ DESTROYS ITS HISTORY, so the
+        //     shadow measurement was taken, every single time, on a filter that had just been
+        //     reset — measuring its own startup transient as if it were the signal. That is what
+        //     steers the narrowing decision, so a noisy measurement makes the decision chatter,
+        //     and every chatter rebuilds the REAL filter in the audio path and is audible.
+        // ★★ The same shape as the zoom-FFT stall (see setZoomBins): a setter that does expensive
+        //    work when nothing changed is a glitch generator, and it is invisible in a profile
+        //    because no single call is slow.
+        // ★ bw_ starts at -1, not 0, so an explicit request for 0 (bypass) is still honoured once.
+        if (fullBwHz == bw_) return;
+        bw_ = fullBwHz;
+        ++rebuilds_;
+        if (rate_ <= 0.0 || fullBwHz <= 0.0 || fullBwHz >= rate_ * 0.8) { fir_.reset(); return; }
+        // ★★★ A PROPER FIR, NOT AN IIR CASCADE — and the difference is not academic. The first
+        //     version used four one-poles, which begin attenuating a decade below their corner and
+        //     smear the group delay of a signal that genuinely occupies +/-75 kHz. The shadow
+        //     measurement caught it immediately: a CLEAN station measured -31 dB "benefit",
+        //     because the filter's own distortion products landed squarely in the 15-19 kHz guard
+        //     band the meter reads. A filter that ruins the thing it is meant to clean up is worse
+        //     than no filter, and this is exactly what the benefit measurement was built to expose.
+        // ★★ Flat across the multiplex, steep outside it. The transition is a quarter of the
+        //    passband: wide enough to keep the tap count sane at this rate, narrow enough that the
+        //    skirt is doing real work by the time it reaches the neighbour.
+        const double cut = (fullBwHz * 0.5) / rate_;
+        fir_ = std::make_unique<FirDecimator>(designLowpass(cut, cut * 0.25, /*deepStop=*/false), 1);
+    }
+    void process(cf32* z, int n) {
+        if (!fir_ || n <= 0) return;
+        scratch_.resize((size_t)fir_->maxOut(n));
+        const int m = fir_->process(z, n, scratch_.data());
+        // ★ The FIR is decim-1 so it returns n samples; copy back in place. A short return would
+        //   mean a design change, and silently shortening the block would desynchronise everything
+        //   downstream — so take the min rather than trusting the count.
+        const int k = std::min(n, m);
+        for (int i = 0; i < k; ++i) z[i] = scratch_[(size_t)i];
+    }
+    bool bypassed() const { return !fir_; }
+    void reset() { if (fir_) fir_->reset(); }
+    /** How many times the filter has actually been designed. The test asserts this stays at one
+     *  while the shadow asks for the same bandwidth over and over. */
+    unsigned rebuilds() const { return rebuilds_; }
+private:
+    double rate_ = 0.0, bw_ = -1.0;
+    unsigned rebuilds_ = 0;
+    std::unique_ptr<FirDecimator> fir_;
+    std::vector<cf32> scratch_;
+};
+
+// ── Noise blanker (impulse noise) ────────────────────────────────────────--
+/**
+ * Excise impulse noise — ignition, thermostats, switch-mode supplies, electric fences.
+ *
+ * ★★★ A DIFFERENT FAULT AGAIN, AND THE FOURTH IN THIS FAMILY. Noise is continuous and cured by
+ *     throwing bandwidth away; a neighbour is cured by narrowing; a reflection is cured by
+ *     equalising. IMPULSE noise is none of those: it is brief, enormous and wideband, and the cure
+ *     is to remove the moments it occupies and leave the rest of the signal alone. Averaging it,
+ *     filtering it or equalising it all fail, because between the impulses the signal is perfect.
+ *
+ * ★★ AN FM CARRIER'S AMPLITUDE IS CONSTANT — the same property CEQ exploits — so an impulse is
+ *    trivially visible as a sample far above the running mean. No spectral analysis, no training:
+ *    if it is ten times the average envelope, the transmitter did not send it.
+ *
+ * ★★★ HOLD, DO NOT ZERO. Blanking to zero replaces an impulse with a step, and a step is itself
+ *     wideband — it trades a click for a different click, which is the classic way a blanker makes
+ *     a receiver sound worse. Holding the last good sample keeps the envelope constant and the
+ *     phase continuous, which is what an FM demodulator wants.
+ * ★★ AND A LIMIT ON CONSECUTIVE SAMPLES. If the "impulse" lasts, it is not an impulse — it is the
+ *    signal, or a fade, or the AGC moving — and blanking it would mute the station. After the
+ *    limit the blanker gives up and lets it through, which fails safe rather than silent.
+ */
+class NoiseBlanker {
+public:
+    void configure(double rate) {
+        rate_ = rate;
+        // A slow envelope average: the reference must not follow the impulses it is detecting.
+        a_ = (rate > 0.0) ? (float)(1.0 / (rate * 0.020)) : 0.0f;
+        reset();
+    }
+    void reset() { avg_ = 0.0f; run_ = 0; blanked_ = 0; seen_ = 0; last_ = cf32{0.0f, 0.0f}; }
+    std::vector<float> mag_;   // scratch for the vectorised magnitudes
+    /** @param k how far above the running mean counts as an impulse. */
+    void process(cf32* z, int n, float k) {
+        if (n <= 0 || a_ <= 0.0f) return;
+        // ★ Magnitudes four at a time first (the sqrt was this loop's cost); the hold/average
+        //   decision below is inherently serial and stays so (2026-09-16).
+        mag_.resize((size_t)n);
+        complexMagnitudes(z, mag_.data(), n);
+        for (int i = 0; i < n; ++i) {
+            const float m = mag_[i];
+            if (avg_ <= 0.0f) avg_ = m;                       // first sample: seed, do not blank
+            const bool hit = (m > k * avg_) && (run_ < kMaxRun);
+            if (hit) {
+                z[i] = last_;                                 // hold — see the note above
+                ++run_; ++blanked_;
+            } else {
+                run_ = 0;
+                last_ = z[i];
+                // ★ The average is updated ONLY on samples we kept. Feeding the impulses back into
+                //   it would raise the threshold until the loudest interference defined "normal",
+                //   and the blanker would quietly stop blanking exactly when it was needed most.
+                avg_ += a_ * (m - avg_);
+                if (!std::isfinite(avg_)) avg_ = m;
+            }
+            ++seen_;
+        }
+    }
+    /** Fraction of samples blanked since the last read, 0..1 — and the reading resets the count so
+     *  the panel shows a RATE rather than an ever-growing total. */
+    float rate() {
+        const float r = (seen_ > 0) ? (float)blanked_ / (float)seen_ : 0.0f;
+        blanked_ = 0; seen_ = 0;
+        return r;
+    }
+private:
+    static constexpr int kMaxRun = 8;   // consecutive samples; beyond this it is not an impulse
+    double rate_ = 0.0;
+    float a_ = 0.0f, avg_ = 0.0f;
+    int run_ = 0;
+    long long blanked_ = 0, seen_ = 0;
+    cf32 last_{0.0f, 0.0f};
+};
+
+// ── CEQ: a blind channel equaliser for FM ────────────────────────────────--
+/**
+ * Undo a reflection, rather than merely hide it.
+ *
+ * ★★★ FM IS A CONSTANT-MODULUS SIGNAL, AND THAT IS THE WHOLE KEY. The transmitter sends a carrier
+ *     of constant amplitude; a reflection arriving late adds to it and destroys that constancy.
+ *     So the error signal is free: however far the envelope departs from constant is how wrong the
+ *     channel is, and no training sequence, pilot or prior knowledge of the programme is needed.
+ *     That is the Constant Modulus Algorithm, and FM broadcast is close to its ideal case.
+ *
+ * ★★ IT CANNOT HELP NOISE, AND WILL HAPPILY AMPLIFY IT. Noise also makes the envelope wander, so a
+ *    CMA equaliser fed a weak signal will contort itself trying to "correct" randomness and end up
+ *    with a high-gain filter that makes things worse. It must therefore be gated on a GOOD signal
+ *    with REAL multipath — which is exactly what the two meters already distinguish. This is the
+ *    same lesson as the adaptive IF: the right treatment applied to the wrong fault is a
+ *    regression, not a feature.
+ *
+ * ★ Centre-spike initialisation (one tap = 1, the rest 0) means it starts as a pass-through: at
+ *   worst it does nothing, and it can be switched in without a step in the audio.
+ */
+class CmaEqualiser {
+public:
+    void configure(int taps = 9) {
+        n_ = std::max(3, taps | 1);              // odd, so there is a true centre
+        w_.assign((size_t)n_, cf32{0.0f, 0.0f});
+        w_[(size_t)(n_ / 2)] = cf32{1.0f, 0.0f}; // pass-through until it learns otherwise
+        /* ★★★ THE HISTORY IS STORED TWICE, SO THE TAP LOOPS NEVER TAKE A MODULO (2026-09-18).
+         *  This used to be a ring indexed `(pos_ - k + 2n) % n_` INSIDE both per-tap loops — two
+         *  integer divides per tap per channel sample. On AArch64 and x86 that is one instruction
+         *  and nobody noticed; on a 32-bit ARMv7 build (`-march=armv7-a` assumes no divider) each
+         *  one is a call into libgcc. `perf` on a Pi 2, WFM: __divsi3 + __aeabi_idivmod = 24 % of
+         *  vibe-demod the moment the CEQ engaged — "clean for a minute, then it stutters", cured
+         *  for another minute by anything that rebuilt the chain (Stuart toggling de-emphasis).
+         *  ★ Each sample is written at p and p + n with p counting DOWN, so the last n samples are
+         *    always hist_[p .. p+n-1], newest first — exactly the old u_k, read in a straight line.
+         *    Same arithmetic in the same order: the output is bit-identical (checked against the
+         *    old code on a million random samples). */
+        hist_.assign((size_t)n_ * 2, cf32{0.0f, 0.0f});
+        pos_ = 0;
+        p_ = 0.0f; pSeeded_ = false;             // the level is re-learned, never assumed
+    }
+    void reset() { configure(n_); }
+    /** Adapt and filter in place. `mu` is the step size — small, because this runs at the channel
+     *  rate and a fast equaliser on a noisy signal is precisely how CMA goes wrong. */
+    void process(cf32* z, int n, float mu) {
+        if (w_.empty() || n <= 0) return;
+        for (int i = 0; i < n; ++i) {
+            pos_ = (pos_ == 0) ? n_ - 1 : pos_ - 1;
+            hist_[(size_t)pos_] = z[i];
+            hist_[(size_t)(pos_ + n_)] = z[i];
+            const cf32* hp = hist_.data() + pos_;     // hp[k] = the sample k steps ago
+            // y = w . history (most recent first)
+            cf32 y{0.0f, 0.0f};
+            for (int k = 0; k < n_; ++k) {
+                const cf32& u = hp[k];
+                y = cf32{ y.real() + w_[(size_t)k].real() * u.real() - w_[(size_t)k].imag() * u.imag(),
+                          y.imag() + w_[(size_t)k].real() * u.imag() + w_[(size_t)k].imag() * u.real() };
+            }
+            // ★★★ THE DISPERSION CONSTANT IS THE MEASURED INPUT POWER, NOT 1.
+            //     It used to read `e = p - 1.0f`, with a comment saying that for a
+            //     constant-envelope carrier the dispersion constant IS the modulus so there is
+            //     nothing to estimate. True — and the modulus is NOT 1. Samples reach here
+            //     scaled so that ADC full scale is 1.0, and the AGC parks a station near
+            //     -26 dBFS, so the real modulus is about 0.05. Driving |y| to 1 asked the taps
+            //     for 20x of GAIN, which is not equalisation at all.
+            // ★★★ AND THE STEP MUST BE NORMALISED BY IT. The update is proportional to
+            //     e * y * conj(u), which scales as the FOURTH power of amplitude — so a step
+            //     size tuned at one level is wrong by orders of magnitude at another. Dividing
+            //     by p_^2 makes convergence amplitude-invariant, which is what mu = 2e-4 always
+            //     assumed it was.
+            // ★★★ MEASURED, 2-ray echo of 0.45 at 3 samples, envelope ripple in = 0.293:
+            //         amplitude   before this fix   after
+            //           1.000         0.016         0.017
+            //           0.250         0.041         0.017
+            //           0.050         0.854         0.017     <- THREE TIMES WORSE THAN NOTHING
+            //           0.015         0.428         0.017     <- worse than nothing
+            //     So on an RTL running near full scale it worked, and on an RSP at -26 dBFS it
+            //     AMPLIFIED the very distortion it exists to remove. "The CEQ we built and
+            //     tested on RTL-SDR's is damaging here" (Stuart, 2026-09-12) — this is the
+            //     mechanism, and it is the same fault shape as the noise blanker's k = 4.0:
+            //     a constant that was only ever true on the radio it was tuned on.
+            // ★★ IT ALSO STOPS BEING AN AGC. Targeting the input level means the output leaves
+            //    at the level it arrived, so the taps sit at pass-through (energy ~1) and the
+            //    runaway guard below is meaningful again rather than a level detector.
+            const float pin = z[i].real() * z[i].real() + z[i].imag() * z[i].imag();
+            if (!pSeeded_) { p_ = pin; pSeeded_ = true; }
+            p_ += 1.0e-4f * (pin - p_);
+            const float p = y.real() * y.real() + y.imag() * y.imag();
+            /* ★★★ THE RUNAWAY GUARD HAS TO BE PER SAMPLE, NOT PER BLOCK (2026-10-30). The block guard
+             *     below runs after the whole block has been written — and a CMA that diverges does it
+             *     exponentially, inside one block: on the Lenovo RSP1A's 6 MS/s capture of 96.1 the
+             *     output went from a sane level to Inf to NaN 1081 samples into a 2730-sample block
+             *     (p_ 7e-6, i.e. the station at -51 dBFS). The NaN went on into the discriminator and
+             *     killed the pilot PLL for good (see StereoPLL's guard). So: an output more than 40 dB
+             *     above the running input power — far past anything taps of energy ≤ 16 can make
+             *     (≤ 16 × 9 = 22 dB) — or a non-finite one, is a diverged equaliser. Back to
+             *     pass-through on the spot, THIS sample passed through unchanged (the history is kept,
+             *     so there is no hole), and the level estimate kept: it is the input's, still true.
+             *  ★ One compare per sample, on a path that only runs while the CEQ is engaged. */
+            if (!(p <= 1.0e4f * p_ + 1.0e-20f)) {
+                w_.assign((size_t)n_, cf32{0.0f, 0.0f});
+                w_[(size_t)(n_ / 2)] = cf32{1.0f, 0.0f};
+                z[i] = hp[n_ / 2];
+                ++runaways_;
+                continue;
+            }
+            const float e = p - p_;
+            const float g = mu * e / (p_ * p_ + 1.0e-20f);
+            for (int k = 0; k < n_; ++k) {
+                const cf32& u = hp[k];
+                // w -= mu * e * y * conj(u)
+                const cf32 yu{ y.real() * u.real() + y.imag() * u.imag(),
+                               y.imag() * u.real() - y.real() * u.imag() };
+                w_[(size_t)k] = cf32{ w_[(size_t)k].real() - g * yu.real(),
+                                      w_[(size_t)k].imag() - g * yu.imag() };
+            }
+            z[i] = y;
+        }
+        // ★★★ RUNAWAY GUARD. CMA is an unconstrained gradient descent: on a signal it cannot fix
+        //     it will keep growing the taps, and a diverged equaliser is far worse than none —
+        //     loud, distorted, and self-sustaining because its own output feeds the next update.
+        float energy = 0.0f;
+        for (const auto& c : w_) energy += c.real() * c.real() + c.imag() * c.imag();
+        if (!std::isfinite(energy) || energy > 16.0f) reset();
+    }
+    /** How far from pass-through the equaliser has moved — 0 means it is doing nothing. */
+    float effort() const {
+        float e = 0.0f;
+        for (int k = 0; k < n_; ++k) {
+            const float re = w_[(size_t)k].real() - (k == n_ / 2 ? 1.0f : 0.0f);
+            const float im = w_[(size_t)k].imag();
+            e += re * re + im * im;
+        }
+        return std::sqrt(e);
+    }
+    /** How many times the per-sample guard has put the taps back to pass-through (a diverged equaliser). */
+    long runaways() const { return runaways_; }
+private:
+    int n_ = 9, pos_ = 0;
+    long runaways_ = 0;
+    float p_ = 0.0f;                 // running input power — the dispersion constant
+    bool  pSeeded_ = false;
+    std::vector<cf32> w_, hist_;
+};
+
+// ── Multipath meter (the detector an "IMS" needs) ────────────────────────--
+/**
+ * How much of what is wrong with this signal is MULTIPATH, as distinct from noise.
+ *
+ * ★★★ WHY A SEPARATE METER AT ALL — THEY WANT OPPOSITE RESPONSES. Noise is cured by throwing
+ *     bandwidth away: blend the stereo, cut the top, narrow the IF. Multipath is a DISTORTION, and
+ *     narrowing the IF can make it worse rather than better while also dulling a signal that may be
+ *     perfectly strong. A receiver that cannot tell them apart must treat every bad signal as a
+ *     weak one, which is exactly the compromise that makes ordinary SDRs sound worse than a TEF.
+ *
+ * ★★★ ON A FIXED AERIAL THE MULTIPATH IS STATIC, SO THERE IS NO FLUTTER TO LOOK FOR. Car radios
+ *     detect the picket-fencing of a moving antenna; a rooftop aerial sees a reflection that does
+ *     not move. What it does instead is make the channel FREQUENCY-SELECTIVE — a notch at some
+ *     offset — and FM's instantaneous frequency sweeps +/-75 kHz straight through that notch many
+ *     times a second. The notch is therefore converted into AMPLITUDE modulation of the received
+ *     envelope, at MODULATION rates, correlated with the programme. That is why static multipath
+ *     sounds like distortion rather than fading, and it is what makes it measurable here.
+ *
+ * ★★ AN FM CARRIER HAS CONSTANT AMPLITUDE. That is the whole basis of this: whatever amplitude
+ *    variation arrives did not come from the transmitter. It came from the channel.
+ *
+ * ★★ NOISE ALSO SHAKES THE ENVELOPE, which is the trap. The discrimination is bandwidth: additive
+ *    noise spreads its envelope disturbance across the WHOLE channel (hundreds of kHz), while
+ *    multipath AM is concentrated down at audio rates. Measuring the envelope's wobble only in a
+ *    low band therefore keeps most of the multipath and rejects most of the noise. The test proves
+ *    this rather than assuming it — a noise-only signal must NOT read as multipath.
+ *
+ * ★ Scale-invariant by construction: the wobble is divided by the mean power, so gain, AGC drift
+ *   and signal strength all cancel. A strong multipath signal and a weak one read the same.
+ */
+class MultipathMeter {
+public:
+    void configure(double rate) {
+        rate_ = rate;
+        ready_ = (rate > 100000.0);       // needs a real channel rate to mean anything
+        if (!ready_) { reset(); return; }
+        // ★ The mean must be slow enough to be a DC reference and not follow the very wobble we
+        //   are trying to measure — a few tens of ms, i.e. well below audio rates.
+        aMean_ = (float)(1.0 / (rate * 0.030));
+        // ★★★ AND THE WOBBLE IS KEPT BELOW 5 kHz — THIS IS THE DISCRIMINATION. Multipath AM is
+        //     driven by the modulation, so it sits at audio rates; additive noise spreads its
+        //     envelope disturbance across the WHOLE 250 kHz channel. Listening in a narrow low
+        //     band therefore keeps nearly all the multipath and throws away most of the noise.
+        //     Measured (test-multipath-meter): at 20 kHz a noise-only signal read 0.134 against a
+        //     -6 dB reflection's 0.231 — a margin of only 1.7x; at 5 kHz it reads 0.074 against
+        //     0.216, i.e. 2.9x, with the reflection barely affected.
+        // ★★ NOT NARROWED FURTHER ON PURPOSE. The test signal is a single 1 kHz tone, and real
+        //    programme material spreads its modulation — and therefore its multipath AM — much
+        //    wider. Squeezing this band until the synthetic numbers look their best would be
+        //    tuning to the test rather than to the air, which is the exact trap that let the MSF
+        //    and WWV decoders ship agreeing with their own bugs.
+        const double dt = 1.0 / rate, rc = 1.0 / (2.0 * M_PI * 5000.0);
+        aLp_ = (float)(dt / (rc + dt));
+        reset();
+    }
+    /** Feed channelised complex samples. Read-only. */
+    /** ★ `measure` false = run the envelope filters (so their state stays current) but leave the
+     *  published depth alone — MpxMeasure's hold after a hole in the input. Default: as ever. */
+    void process(const cf32* z, int n, bool measure = true) {
+        if (!ready_ || n <= 0) return;
+        double acc = 0.0;
+        double meanAcc = 0.0;
+        for (int i = 0; i < n; ++i) {
+            const float p = z[i].real() * z[i].real() + z[i].imag() * z[i].imag();
+            mean_ += aMean_ * (p - mean_);
+            lp_   += aLp_   * ((p - mean_) - lp_);     // the audio-rate part of the wobble
+            acc     += (double)lp_ * lp_;
+            meanAcc += (double)mean_;
+        }
+        if (!std::isfinite(mean_) || !std::isfinite(lp_)) { reset(); return; }
+        if (!measure) return;
+        const double m = meanAcc / (double)n;
+        if (!(m > 1e-20)) return;
+        // Depth = RMS wobble / mean power. Dimensionless, and 0 for a perfect constant-envelope
+        // carrier however loud or quiet it is.
+        const float depth = (float)(std::sqrt(acc / (double)n) / m);
+        if (!std::isfinite(depth)) return;
+        // ★ Slow, and asymmetric the same way the noise meter is: react to a problem appearing,
+        //   but do not let a momentary clean patch declare the multipath solved.
+        // ★★★ A DEPTH ABOVE 1 IS NOT A MEASUREMENT, IT IS A COLLAPSED DENOMINATOR. This is RMS
+        //     wobble over MEAN POWER, so a physical signal sits well under 1 — a -2 dB reflection,
+        //     about as bad as multipath gets, reads 0.25. On air it once showed 580.9% "severe",
+        //     on a station whose pilot had fallen to 1.0 kHz and whose encoder was unlocked
+        //     (Stuart, 2026-08-14, BBC R1 at 98.5): with almost no carrier the mean goes to
+        //     nothing and the ratio explodes. Reporting that as multipath is worse than reporting
+        //     nothing, because it is a confident number about a signal we cannot measure.
+        if (!(depth < 1.0f)) { valid_ = false; return; }
+        valid_ = true;
+        const float k = (depth > depth_) ? 0.20f : 0.02f;
+        depth_ += k * (depth - depth_);
+    }
+    /** 0 = constant envelope (no multipath), rising with the depth of the reflection. */
+    float depth() const { return depth_; }
+    /** False when the last block produced a figure that cannot be physical — see process(). */
+    bool  plausible() const { return valid_; }
+    bool  ready() const { return ready_; }
+    void reset() { mean_ = 0.0f; lp_ = 0.0f; depth_ = 0.0f; valid_ = true; }
+private:
+    double rate_ = 0.0;
+    bool ready_ = false;
+    float aMean_ = 0.0f, aLp_ = 0.0f;
+    float mean_ = 0.0f, lp_ = 0.0f, depth_ = 0.0f;
+    bool  valid_ = true;
+};
+
+// ── MPX guard-band noise meter ───────────────────────────────────────────--
+/**
+ * How noisy is this signal, measured where nothing is transmitted.
+ *
+ * ★★★ THE PILOT CANNOT ANSWER THIS. The obvious candidate — pilot amplitude — measures the
+ *     SIGNAL, not the noise on it: a hissy S8 station reads "PILOT DEV 6.7 kHz · nominal", the
+ *     same as a clean one, because the pilot is transmitted at a fixed injection and the PLL
+ *     correlates it out of the noise perfectly well (Stuart, 2026-08-14, 107.4 MHz). Anything
+ *     blended on pilot level alone would therefore do nothing on exactly the stations that hiss.
+ *
+ * ★★★ SO MEASURE THE GAP. The MPX carries audio to 15 kHz and the pilot at 19 kHz, and BETWEEN
+ *     them nothing is transmitted at all. Whatever we find in that 1.5 kHz-wide slot is noise, by
+ *     construction — no program material, no subcarrier, no assumptions. Referring it to the pilot
+ *     gives a ratio that means the same thing on a loud station and a quiet one.
+ *
+ * ★★ AND FM NOISE IS TRIANGULAR — its power rises with the square of frequency — which is the
+ *    whole reason stereo hisses and mono does not: L-R is recovered from a subcarrier at 38 kHz,
+ *    up where the noise is worst, while L+R sits at baseband where it is least. A slot at 17 kHz
+ *    is close enough to the L-R band to track what is happening up there.
+ *
+ * ★ It only ever MEASURES. Nothing downstream is filtered by this — it reads a copy.
+ */
+class MpxNoiseMeter {
+public:
+    /** A band-pass at 17 kHz, in THREE cascaded sections.
+     *
+     * ★★★ ONE SECTION IS NOT REMOTELY ENOUGH, AND THE TEST IS WHAT PROVED IT. A single 2-pole
+     *     band-pass at Q=6 spans roughly 15.6-18.4 kHz, which puts the 19 kHz PILOT — a
+     *     fixed 10% -injection tone, one of the largest things in the MPX — barely outside the
+     *     skirt. Leakage from it then dominated the reading, so a PERFECT synthetic signal
+     *     measured 6.5 dB and the blend clamped every station to its narrowest setting. The
+     *     feature would have shipped as a permanent treble cut on the stereo image.
+     * ★★ Selectivity here is about FRACTIONAL offset, not absolute: the pilot is only 12% above
+     *    the centre, so no realistic single section will do. Three identical sections triple the
+     *    stop-band rejection in dB for three multiply-adds a sample, which is nothing beside the
+     *    filters either side of it.
+     * ★ Q stays moderate per section. Very high Q would ring on impulses and read a click as
+     *   noise; the selectivity is bought with ORDER instead, which does not ring the same way.
+     */
+    /** @param centreHz what to measure. 17 kHz = the transmitted-silence gap (noise); 19 kHz =
+     *   the PILOT itself, which the shadow path needs as its own reference — the running PLL's
+     *   lockAmp belongs to the WIDE signal and would not describe a narrowed copy. */
+    void configure(double rate, double centreHz = 17000.0) {
+        rate_ = rate;
+        ready_ = (rate > 44000.0);         // needs room for 17 kHz well inside Nyquist
+        if (!ready_) { reset(); return; }
+        const double f0 = centreHz, q = 8.0;
+        const double w = 2.0 * M_PI * f0 / rate, a = std::sin(w) / (2.0 * q), c = std::cos(w);
+        const double b0 = a, b1 = 0.0, b2 = -a, a0 = 1.0 + a, a1 = -2.0 * c, a2 = 1.0 - a;
+        b0_ = (float)(b0 / a0); b1_ = (float)(b1 / a0); b2_ = (float)(b2 / a0);
+        a1_ = (float)(a1 / a0); a2_ = (float)(a2 / a0);
+        reset();
+    }
+    /** Feed one block of MPX. Read-only: `x` is not modified. */
+    /** ★ `measure` false = run the band-pass (state current) but leave level() alone — see
+     *  MultipathMeter::process. Default: as ever. */
+    void process(const float* x, int n, bool measure = true) {
+        if (!ready_ || n <= 0) return;
+        double acc = 0.0;
+        /* ★★ b1 = 0 AND b2 = −b0, ALWAYS — the constant-skirt band-pass configure() builds. Written
+         *  as the general biquad it spent five multiplies and four adds per section per sample, and
+         *  this is FIVE sections at the MPX rate: 7.8 % of the whole server's CPU in the Lenovo's
+         *  WFM profile (2026-10-18), the biggest single line in the demod thread. b0·(in − x2) is
+         *  three multiplies and three adds, and a shorter dependency chain per section, which is
+         *  what an in-order Atom actually waits on. Same filter; the rounding differs in the last
+         *  bit, on a level meter. */
+        for (int i = 0; i < n; ++i) {
+            float v = x[i];
+            for (int s = 0; s < kSections; ++s) {
+                const float in = v;
+                const float y = b0_ * (in - x2_[s]) - a1_ * y1_[s] - a2_ * y2_[s];
+                x2_[s] = x1_[s]; x1_[s] = in; y2_[s] = y1_[s]; y1_[s] = y;
+                v = y;
+            }
+            acc += (double)v * v;
+        }
+        // ★★★ RECURSIVE STATE — the same trap as Deemphasis and DcBlocker. A single non-finite
+        //     sample would otherwise poison this filter for ever, and because the blend reads it,
+        //     a permanently NaN noise figure would collapse every station to mono with no way back
+        //     but a retune.
+        for (int s = 0; s < kSections; ++s)
+            if (!std::isfinite(y1_[s]) || !std::isfinite(y2_[s])) { reset(); break; }
+        if (!measure) return;
+        const float rms = (float)std::sqrt(acc / (double)n);
+        if (!std::isfinite(rms)) return;
+        // ★ Slow, and deliberately ASYMMETRIC: rise quickly when noise appears (the hiss is
+        //   already audible, so act), fall slowly when it clears (so a momentary lull does not
+        //   snap the stereo image wide open and back again — that pumping is more objectionable
+        //   than the hiss itself).
+        const float k = (rms > level_) ? 0.25f : 0.02f;
+        level_ += k * (rms - level_);
+    }
+    float level() const { return level_; }
+    bool  ready() const { return ready_; }
+    void reset() {
+        for (int s = 0; s < kSections; ++s) x1_[s] = x2_[s] = y1_[s] = y2_[s] = 0.0f;
+        level_ = 0.0f;
+    }
+private:
+    static constexpr int kSections = 5;
+    double rate_ = 0.0;
+    bool ready_ = false;
+    float b0_ = 0, b1_ = 0, b2_ = 0, a1_ = 0, a2_ = 0;
+    float x1_[kSections] = {0}, x2_[kSections] = {0}, y1_[kSections] = {0}, y2_[kSections] = {0};
+    float level_ = 0.0f;
+};
+
+// ── De-emphasis (one-pole, real) ─────────────────────────────────────────--
+// FM de-emphasis: y[n] = y[n-1] + a*(x[n]-y[n-1]), a = dt/(tau+dt). 50 us (EU)
+// or 75 us (US). Reconstructs the audio's HF balance after FM and helps reject
+// the 19 kHz pilot in mono.
+class Deemphasis {
+public:
+    void configure(double tauSec, double rate) {
+        const double dt = 1.0 / rate;
+        a_ = (tauSec > 0.0) ? (float)(dt / (tauSec + dt)) : 1.0f;
+    }
+    void process(float* x, int n) {
+        for (int i = 0; i < n; ++i) { y_ += a_ * (x[i] - y_); x[i] = y_; }
+        // ★★★ RECURSIVE — a NaN here is FOREVER (see DcBlocker / stereo.cpp). This is one of
+        // the two states that latched the FM mute: y_ feeds itself every sample, so a single
+        // non-finite input silences the channel permanently and only a retune (which calls
+        // configure() -> reset()) clears it. One check per block; re-settling is inaudible.
+        if (!std::isfinite(y_)) y_ = 0.0f;
+    }
+    void reset() { y_ = 0.0f; }
+private:
+    float a_ = 1.0f, y_ = 0.0f;
+};
+
+// ── Real FIR (low-pass / optional decimate) ──────────────────────────────--
+// Real-input FIR for audio shaping (e.g. the 15 kHz mono low-pass that removes
+// the 19 kHz pilot). decim=1 = plain filter. Streaming.
+class RealFir {
+public:
+    RealFir(std::vector<float> taps, int decim = 1);
+    int process(const float* in, int n, float* out);  // returns #outputs
+    int maxOut(int n) const { return n / decim_ + 1; }
+    void reset();
+    /** Swap the coefficients, keep the history — see FirDecimator::retune for why that matters
+     *  and why a different tap count is refused rather than accommodated. */
+    bool retune(const std::vector<float>& taps);
+    int taps() const { return K_; }   // ★ diagnostics (RxPipeline::chainShape)
+private:
+    // Same block-contiguous + NEON scheme as FirDecimator, real samples.
+    std::vector<float> rtaps_;   // reversed taps
+    std::vector<float> buf_;     // [K-1 history][block][slack] — never shrunk (see ddc.cpp)
+    int decim_, phase_, K_;
+    // ★ x86 only (empty elsewhere): four phase-shifted tap banks so every load is ALIGNED — see
+    //   RealFir::buildBank_ in ddc.cpp.
+    std::vector<float> bank_;
+    int Lp_ = 0, bankOff_ = 0;
+    void buildBank_();
+};
+
+/** ★★★ A REAL FIR IN TWO STAGES — a cheap anti-alias decimate-by-2 in front of the deep one.
+ *  The 15 kHz audio low-pass with its 6 kHz transition is 275 Blackman taps when designed at a
+ *  300 kHz channel rate, and it runs twice (L+R and L−R). On the XCover that was 14 % of the
+ *  app's core (simpleperf, 2026-09-14) with the NEON dot product already in place. A 9-tap
+ *  Hamming half-band decimator first, then the same deep filter designed at half the rate
+ *  (138 taps) and decimating the rest of the way, is ~11.7M MACs/s per filter against 20.6M —
+ *  the same shape of win as the channel cascade. Same API as RealFir so call sites do not change.
+ *  ★ Only used when the audio decimation is even; otherwise it degrades to one stage. */
+class RealFir2 {
+public:
+    RealFir2(std::unique_ptr<RealFir> pre, std::unique_ptr<RealFir> main)
+        : pre_(std::move(pre)), main_(std::move(main)) {}
+    int maxOut(int n) const { return main_->maxOut(pre_ ? pre_->maxOut(n) : n); }
+    int process(const float* in, int n, float* out) {
+        if (!pre_) return main_->process(in, n, out);
+        tmp_.resize((size_t)pre_->maxOut(n));
+        const int m = pre_->process(in, n, tmp_.data());
+        return main_->process(tmp_.data(), m, out);
+    }
+    void reset() { if (pre_) pre_->reset(); main_->reset(); }
+private:
+    std::unique_ptr<RealFir> pre_, main_;
+    std::vector<float> tmp_;
+};
+
+// ── Stereo pilot PLL ─────────────────────────────────────────────────────--
+// Locks to the 19 kHz FM stereo pilot in the MPX and generates phase-coherent
+// 38 kHz (for L-R coherent detection) and 57 kHz (for RDS) references. Reports
+// lock via a smoothed in-phase pilot amplitude.
+class StereoPLL {
+public:
+    /** `loopFrac`: the loop bandwidth as a fraction of the pilot frequency. 0.01 (~190 Hz) is the LISTENER's loop —
+     *  quick to acquire, and what stereo decoding has always used. ★ The measurement path (MpxMeasure) asks for a much
+     *  narrower one: a wide loop is pulled by programme audio, which biased the RDS-to-pilot phase in proportion to
+     *  programme POWER (+1.2° at full mono level, +2.2° at 1.4×; ≈0 with pilot + RDS alone — 2026-10-10). */
+    void configure(double pilotHz, double rate, double loopFrac = 0.01);
+    /** ★ Change the loop bandwidth WITHOUT disturbing the lock (phase, frequency and lock state kept) — the
+     *  measurement path's gear shift: acquire wide, then narrow (MpxMeasure). */
+    void setLoopFrac(double loopFrac);
+    // Advance one MPX sample; outputs coherent references (any may be null):
+    // ref38 (L-R detection), ref57 (RDS carrier), bitClk (RDS 1187.5 Hz data
+    // clock = pilot/16, phase in [0,2*pi)).
+    void step(float mpx, float* ref38, float* ref57, float* bitClk = nullptr);
+    // Block form — what the pipeline actually calls. Advances n MPX samples and
+    // writes the coherently-detected L-R (mpx * ref38 * 2), plus the RDS 57 kHz
+    // reference and bit clock (both may be null to skip the RDS work entirely).
+    // Same maths as step(), just without the per-sample call and null checks.
+    // ref57/ref57q are the IN-PHASE and QUADRATURE 57 kHz references. RDS detection
+    // needs both: with only the in-phase term, any phase error between our pilot-derived
+    // carrier and the station's subcarrier scales the recovered data by cos(theta) — and
+    // kills it outright at 90 degrees. All four may be null to skip that work.
+    void processBlock(const float* mpx, int n, float* lmr,
+                      float* ref57, float* ref57q, float* bitClk, float* lmrQ = nullptr);
+    /** ★★★ A KNOWN HOLE IN THE INPUT: the pilot's phase has jumped by whatever the hole cost, and
+     *  the loop re-acquires it in a few milliseconds. What does NOT recover quickly is lockAmp_ —
+     *  the 110 ms average of mpx x cos that IS the pilot deviation reading and gates stereo and RDS:
+     *  it integrates the few mis-phased milliseconds as a dent that takes ~a quarter second to fill
+     *  (measured: 6.72 -> 6.64 kHz with one 2 ms hole a second). So for `holdSec` the LOOP runs as
+     *  ever and the metric and the two hysteretic states are held where they were. Only processBlock
+     *  honours it. */
+    void noteGap(double holdSec = 0.04) { lockHold_ = (rate_ > 0.0) ? (long)(holdSec * rate_) : 0; }
+private:
+    void processBlock_(const float* mpx, int n, float* lmr,
+                       float* ref57, float* ref57q, float* bitClk, float* lmrQ);
+    double rate_ = 0.0;
+    long   lockHold_ = 0;                    // samples left in the hold — see noteGap()
+    inline void advance(float mpx);          // one loop iteration (no trig)
+public:
+    // Hysteretic lock: engages only on a sustained pilot, releases on loss — so
+    // static noise (whose smoothed correlation occasionally spikes) can't toggle
+    // stereo on/off. lockAmp() is the raw smoothed metric (for blend/diagnostics).
+    bool locked() const { return lockState_; }
+    // ★★ A SEPARATE, MUCH LOWER BAR FOR RDS — because it is a different question.
+    // locked() answers "is the pilot strong enough for stereo AUDIO", where the noisy
+    // L-R sideband is added straight into what you hear, so the threshold is deliberately
+    // cautious. RDS asks only "is the PLL TRACKING well enough to give a coherent
+    // reference", and its differential detector cancels carrier phase algebraically, so
+    // it tolerates far more phase noise than a stereo decoder ever could.
+    // Gating RDS on the stereo threshold switched it OFF ENTIRELY on any station too weak
+    // for clean stereo — not degraded, off — and on a marginal pilot the state flickers,
+    // so RDS arrived in bursts with block sync discarded in between. That is why a strong
+    // station was instant and everything else struggled (Stuart, on air, 2026-07-26).
+    bool trackable() const { return trackState_; }
+    float lockAmp() const { return lockAmp_; }
+    /** ★★ PILOT DEVIATION IN kHz — the number a broadcast analyser shows, and the one an
+     *  FM-DXer already reads fluently. The MPX is scaled so ±1 is ±75 kHz (see the FmDemod
+     *  gain in pipeline.cpp), so this is simply the pilot's amplitude in those units.
+     *  Spec is 8-10% of 75 kHz, i.e. 6.0-7.5 kHz — and the lock threshold's own comment,
+     *  written long before this, notes a real pilot measures ~0.08, which is 6 kHz. The
+     *  calibration was already right; we had just never expressed it in the units the
+     *  industry uses (2026-07-26, prompted by a Pira reading 6.8 kHz). */
+    float pilotDeviationKHz() const { return std::fabs(lockAmp_) * 75.0f; }
+    /**
+     * Re-time the RDS BIT CLOCK without disturbing the stereo lock.
+     *
+     * ★★★ AN RDS RESYNC USED TO CALL configure(), WHICH RESETS EVERYTHING — phase, the loop
+     *     integrator, lockAmp, lockState. So every resync DESTROYED a perfectly good pilot lock and
+     *     forced a full re-acquisition, and the listener heard stereo drop and come back with the
+     *     RDS data. Stuart, 2026-08-14: "a load of the RDS data drops and the stereo drops for a
+     *     second with it then it all comes back" — and, decisively, "stereo always dropped when
+     *     switching between standard and advanced RDS too". Longstanding, and nothing to do with
+     *     the weak-signal work it was reported against.
+     * ★★ THE BIT CLOCK IS ALL RDS NEEDED. It is derived from the pilot phase as
+     *    (cycle*2pi + phase)/16, so re-timing it means restarting the CYCLE COUNTER — not tearing
+     *    down the loop that is tracking the pilot perfectly well. The RDS decoder re-acquires its
+     *    own symbol timing regardless; it scores competing hypotheses and rdsDemod_.reset() is what
+     *    clears those.
+     * ★ A resync is asked for on retune and whenever a decoder is attached or detached. Those are
+     *   exactly the moments a listener is most likely to be listening to the audio.
+     */
+    void resyncBitClock() { cycle_ = 0; }
+    /** TEST ONLY: push the loop's frequency integrator (and its phase) somewhere, to prove recovery
+     *  from it. Never called by the receiver. */
+    void debugKick(double offsetHz, double phaseRad) { df_ = w0_ * (offsetHz / 19000.0); phase_ += phaseRad;
+        const float c = std::cos((float)phaseRad), s = std::sin((float)phaseRad);
+        const float oc = oscC_ * c - oscS_ * s, os = oscS_ * c + oscC_ * s; oscC_ = oc; oscS_ = os; }
+    void reset() { phase_ = 0.0; df_ = 0.0; lockAmp_ = 0.0f; cycle_ = 0; lockState_ = false; trackState_ = false;
+                   oscC_ = 1.0f; oscS_ = 0.0f; sinceNorm_ = 0; }
+private:
+    // The oscillator is a RECURSIVE ROTATOR (same trick as Nco/SsbDemod), not a
+    // sin/cos pair: it used to call std::sin AND std::cos in double precision on
+    // every MPX sample at the channel rate, which was the single most expensive
+    // thing in WFM. Now each sample is a complex multiply by exp(j*w0) times a
+    // small-angle correction, renormalised periodically to fight float drift.
+    double w0_ = 0.0, phase_ = 0.0, df_ = 0.0;   // df_ = VCO deviation from w0_
+    double alpha_ = 0.0, beta_ = 0.0;
+    float rotC_ = 1.0f, rotS_ = 0.0f;   // exp(j*w0), the nominal per-sample step
+    float oscC_ = 1.0f, oscS_ = 0.0f;   // cos(phase_), sin(phase_) — running state
+    // The oscillator AT the sample just processed, i.e. before advance() rotated
+    // it on. The coherent references must be taken at the phase the MPX sample was
+    // observed at; using the post-advance phase lags the 38 kHz subcarrier by a
+    // whole channel sample (~43 degrees at 320 kHz) and wrecks stereo separation.
+    float outC_ = 1.0f, outS_ = 0.0f;
+    int   sinceNorm_ = 0;
+    int cycle_ = 0;            // pilot-cycle counter within a bit (0..15)
+    float lockAmp_ = 0.0f;
+    /** ★★★ A RELEASE HOLD-OFF: how many samples the metric has been UNDER the release level.
+     *  Stereo only drops once it has stayed there — a brief dip on a fade is not a lost pilot, and
+     *  dropping on one is audible as a stutter between stereo and mono. It CANNOT cause
+     *  stereo-on-static, because engaging still needs the full threshold and the full averaging;
+     *  this only ever makes UNLOCKING slower, and something that never locked cannot be held. */
+    int   belowRelease_ = 0;
+    int   releaseHold_ = 0;      // samples ~= 1 s, set in configure()
+    float lockSmooth_ = 0.0005f;     // lock-metric 1-pole coeff (set by rate ~50ms)
+    bool  lockState_ = false;        // hysteretic lock state (stereo audio)
+    bool  trackState_ = false;       // hysteretic PLL-is-tracking state (RDS)
+    // ★★★ LOWERED FOR UNDER-INJECTED PILOTS — AND PAID FOR WITH LONGER AVERAGING, NOT WITH RISK.
+    //     lockAmp is deviation/75 kHz, so the old 0.060 engage meant 4.5 kHz of pilot. The spec is
+    //     6.0-7.5, but stations do not always comply: H F M on 102.3 transmits 4.7 kHz (Stuart,
+    //     2026-08-14) — a whisker above the threshold — so its stereo dropped in and out on an
+    //     otherwise clean 26 dB signal. The pilot was the fault, and no amount of processing adds
+    //     pilot that was never sent.
+    // ★★★ THE ONE THING THIS MUST NOT DO IS GIVE STEREO ON STATIC ("we must not risk it going back
+    //     to how it was in the early days" — Stuart). So the threshold is NOT simply lowered. A
+    //     real pilot is COHERENT: correlated against the VCO it accumulates in proportion to N,
+    //     while noise accumulates only as sqrt(N). Averaging for longer therefore lowers the
+    //     metric's noise floor faster than it lowers a real pilot's reading — the margin, measured
+    //     in standard deviations of the noise, is what actually decides false locks.
+    //     Threshold x0.70 (0.060 -> 0.042, i.e. 3.1 kHz) against averaging x2.2 (50 -> 110 ms),
+    //     which shrinks the noise sigma by x0.674. Margin: 0.70/0.674 = 1.04 — very slightly
+    //     BETTER than before, not worse. The cost is 60 ms more to acquire, which is inaudible.
+    static constexpr float kLockEngage = 0.042f;   // ~3.1 kHz of pilot; spec is 6.0-7.5
+    static constexpr float kLockRelease = 0.025f;  // pilot lost (~1.9 kHz)
+    // Tracking-only thresholds: well below the stereo bar, with wide hysteresis so a
+    // fade cannot chatter the gate and cost RDS its block sync.
+    static constexpr float kTrackEngage = 0.015f;
+    static constexpr float kTrackRelease = 0.007f;
+};
+
+// ── SSB / CW demodulator (Weaver / third method — true single-sideband) ────--
+// Taking just Re{baseband} folds BOTH sidebands together (= DSB). The Weaver
+// method gives real image rejection without a near-DC Hilbert: mix the complex
+// baseband DOWN by bw/2 so the wanted sideband centres on 0, low-pass at bw/2
+// (the unwanted sideband moves out of the passband and is rejected), then mix
+// back UP by bw/2 and take the real part. USB up-mixes by +bw/2, LSB by -bw/2.
+// CW is treated as USB (a BFO offset upstream gives the audible beat).
+class SsbDemod {
+public:
+    enum class Side { USB, LSB };
+    /** @param designBwHz when >0, the width the Weaver filters' LENGTH is designed for, so that
+     *  retune() can move the corner in place across a whole band. Pass the NARROWEST width in
+     *  that band; 0 means "design for bwHz" (the old exact behaviour). */
+    void configure(Side side, double bwHz, double rate, double designBwHz = 0.0);
+    /** ★★★ CHANGE THE WIDTH WITHOUT REBUILDING. Weaver is the expensive mode to rebuild — two
+     *  ~2000-tap FIRs designed on the DSP thread — so a width change here was the worst stall of
+     *  the three. Moves the sub-carrier and redesigns the two filters in place; the rotator keeps
+     *  cur_, so its PHASE is continuous across the change and only its frequency steps.
+     *  False = the design came out a different length; the caller must rebuild. */
+    bool retune(Side side, double bwHz);
+    void process(const cf32* in, float* out, int n);
+    void reset();
+    int taps() const { return lpfI_ ? lpfI_->taps() : 0; }   // each of the pair; diagnostics
+private:
+    Side side_ = Side::USB;
+    double rate_ = 0.0, trans_ = 0.0;   // remembered so retune() can hold the tap count
+    // Fixed-frequency bw/2 mix via a recursive rotator (no per-sample trig).
+    cf32 rot_ = cf32(1.0f, 0.0f), cur_ = cf32(1.0f, 0.0f);
+    int  sinceNorm_ = 0;
+    std::unique_ptr<RealFir> lpfI_, lpfQ_; // matched complex low-pass at bw/2
+    std::vector<float> aI_, aQ_, cbuf_, sbuf_, fI_, fQ_;
+};
+
+// ── Audio AGC (AM/SSB/CW) ──────────────────────────────────────────────────--
+// Feed-forward envelope AGC on the demodulated audio. FAST attack catches peaks
+// (no clipping/crackle) while SLOW release avoids pumping, and a max-gain cap
+// stops it blowing up noise in the gaps. Without it SSB/CW fade up and down with
+// the signal and crackle on peaks (FM modes don't need it — they're amplitude
+// limited). Operates in place on real mono audio at the channel rate.
+class Agc {
+public:
+    void configure(double rate) {
+        atk_ = (float)(1.0 - std::exp(-1.0 / (rate * 0.002)));   // ~2 ms attack
+        rel_ = (float)(1.0 - std::exp(-1.0 / (rate * 0.400)));   // ~400 ms release
+    }
+    void process(float* x, int n) {
+        for (int i = 0; i < n; ++i) {
+            const float a = std::fabs(x[i]);
+            env_ += (a > env_ ? atk_ : rel_) * (a - env_);
+            float g = kTarget / (env_ + 1e-6f);
+            if (g > kMaxGain) g = kMaxGain;
+            x[i] *= g;
+        }
+    }
+    void reset() { env_ = kTarget; }
+    /** Same latch risk as Deemphasis/DcBlocker: env_ is recursive. Checked per block. */
+    void guard() { if (!std::isfinite(env_)) env_ = kTarget; }
+private:
+    float env_ = kTarget, atk_ = 0.05f, rel_ = 1e-4f;
+    static constexpr float kTarget  = 0.25f;   // output setpoint
+    static constexpr float kMaxGain = 256.0f;  // ceiling (don't amplify silence)
+};
+
+// ── RDS data-link decoder ────────────────────────────────────────────────--
+// Recovered RDS data bits -> block sync (syndrome + offset words) -> group
+// parsing (PI, PS name, RadioText). Clean-room implementation of EN 50067 /
+// IEC 62106; no GPL. The DSP front-end (57 kHz coherent demod + biphase symbol
+// recovery) feeds pushBit().
+class RdsDecoder {
+public:
+    struct Callbacks {
+        void* ctx = nullptr;
+        void (*ps)(void* ctx, uint16_t pi, const char* ps8) = nullptr;        // 8-char station name
+        void (*radiotext)(void* ctx, const char* rt64) = nullptr;             // up to 64 chars
+        void (*ecc)(void* ctx, uint16_t pi, uint8_t ecc) = nullptr;           // Extended Country Code (group 1A)
+        // ★ PI FIRST. PI rides in block A of EVERY group (~11 times a second) and is a
+        // fixed 16-bit value, so it is confirmable by simple repetition — no assembly
+        // across groups, no addressing, nothing to corrupt. It is therefore the FIRST
+        // thing that becomes trustworthy on a weak signal, often long before a name can
+        // be assembled, and on its own it identifies the station to a database lookup.
+        // Reporting it separately means a DXer sees an identification where the old
+        // all-or-nothing path showed an empty box (Stuart, 2026-07-26).
+        void (*pi)(void* ctx, uint16_t pi) = nullptr;
+    };
+    void setCallbacks(const Callbacks& c) { cb_ = c; }
+    void reset();
+    /** ★★★ THE STREAM HAS A HOLE IN IT — forget WHERE THE BLOCKS ARE, and nothing else.
+     *  A gap upstream (a USB buffer the radio library dropped, a block a listener's thread had to
+     *  throw away) removes a number of bits that is almost never a multiple of 26. The decoder does
+     *  not know, stays "synced" on the old grid, and every block after it fails its checkword —
+     *  counted as a LINK error — until kRateDrop of the last kRateWindow have failed: about 25
+     *  blocks, half a second of 100 % errors, per hole. On a loaded Pi that was a hole every few
+     *  seconds and the panel's ERRORS read ~25 % on a clean signal.
+     *  ★ So a hole the caller KNOWS about drops block sync at once and lets acquisition find the
+     *    new grid (three agreeing offsets, ~3 blocks). Unlike reset() it keeps everything decoded —
+     *    PS, RT, PI, AF, the counts — and the BER history, which is a property of the link. */
+    void dropSync();
+    // Arbitration support: RdsDemod runs NPH timing hypotheses, and a MISALIGNED one can
+    // still stumble into block sync and emit rubbish through the shared callbacks — which
+    // is how a good station ends up reporting a two-character name. So only the best
+    // hypothesis is allowed to speak, judged on these.
+    bool synced() const { return synced_; }
+    int  recentGood() const;          // good blocks within the last kRateWindow
+    void pushBit(int bit);            // one recovered data bit (post differential)
+
+    // ── Reporting (the DX numbers) ───────────────────────────────────────────
+    // ★ BLOCK ERROR RATE, defined as redsea defines it: the percentage of blocks that
+    // arrived with a non-zero syndrome BEFORE correction, over the last kBerGroups
+    // groups. Errors before correction — not after — is the honest measure, because it
+    // describes the LINK rather than how hard we worked on it, and it stays meaningful
+    // as the correction table widens. -1 until a full window has been seen.
+    // This is the instrument this decoder has always lacked: it separates "the blocks
+    // are damaged" from "we are throwing good blocks away", which are opposite faults
+    // with opposite fixes.
+    int blockErrorPercent() const;
+    /** Last CONFIRMED PI (two agreeing receptions), or 0 if none yet. */
+    uint16_t confirmedPi() const { return piConfirmedVal_; }
+
+    // ── ★★ FIELDS THAT COST NOTHING ──────────────────────────────────────────
+    // PTY and TP ride in BLOCK B, which every group we parse already requires and has
+    // already error-checked — we were reading four of its sixteen bits and discarding the
+    // rest. TA/MS/DI likewise, in type 0 groups. Same shape as the PI bug: recovered,
+    // validated, then thrown away at the door (2026-07-26).
+    int  pty() const { return pty_; }        // -1 = not yet seen
+    int  tp()  const { return tp_; }         // traffic programme, -1 unknown
+    int  ta()  const { return ta_; }         // traffic announcement now, -1 unknown
+    int  ms()  const { return ms_; }         // 1 = music, 0 = speech, -1 unknown
+    /** Alternative frequencies, kHz, de-duplicated. Rides in 0A block C, which we already
+     *  receive. More than a display field: a list of where else the same PI can be found
+     *  feeds the FM-DX dial and learned stations directly (Stuart). */
+    /** DI — decoder identification: bit0 stereo, bit1 artificial head, bit2 compressed,
+     *  bit3 dynamic PTY. Assembled across the four type-0 addresses. -1 = none yet. */
+    int  di() const { return diSeen_ == 0xF ? di_ : -1; }
+    /** ★ THE SAME FIELDS BEFORE CONFIRMATION — what was last seen on air, accepted or not.
+     *  For the client's RAW view: the flicker is evidence about the signal path, so it is
+     *  offered rather than hidden. Never mix these into the sticky aggregate. */
+    int  ptyRaw() const { return ptyRaw_; }
+    int  tpRaw()  const { return tpRaw_; }
+    int  taRaw()  const { return taRaw_; }
+    int  msRaw()  const { return msRaw_; }
+    int  diRaw()  const { return diSeenRaw_ == 0xF ? diRaw_ : -1; }
+    /** Clock time from group 4A: minutes since UTC midnight, and the local offset in
+     *  half-hours. -1 = not received. ★ A DXer's favourite: CT is transmitted once a
+     *  minute, so receiving one at all proves the link is carrying whole groups intact,
+     *  and its VALUE identifies the network's timezone. */
+    int  ctMinutes() const { return ctMin_; }
+    int  ctOffsetHalfHours() const { return ctOff_; }
+    /** How many groups of each type/version (0A=0, 0B=1, 1A=2 ... ) have been decoded.
+     *  ★ Identifies a transmitter's configuration at a glance, and shows whether a weak
+     *  signal is delivering a representative mix or only the easy groups. */
+    int  groupCount(int idx) const { return (idx >= 0 && idx < 32) ? grpCount_[idx] : 0; }
+    int  groupTotal() const { return grpTotal_; }
+    // ── ★★ RT+ and LONG PS — asked for directly by the FM-DX community ────────
+    // Both ride on the 57 kHz subcarrier; neither needs any network access.
+    /** RT+ tagging (ODA 4BD7, announced in group 3A): the artist and title carved out of
+     *  RadioText by start/length pointers. This is what turns a scrolling message into
+     *  now-playing metadata — and it feeds the OS media card we already publish. */
+    const char* rtPlusTitle()  const { return rtpTitle_; }
+    const char* rtPlusArtist() const { return rtpArtist_; }
+    /** Long PS — 32 UTF-8 characters in group 15A, where ordinary PS is 8. Stations use it
+     *  to send a full name instead of an abbreviation squeezed into eight slots. */
+    const char* longPs() const { return lpsSeen_ ? longPs_ : ""; }
+    // ── ★ The rest of the standard, so nothing a station transmits is thrown away ──
+    /** PTYN (10A) — the station's OWN words for its programme type ("Rock Show" rather
+     *  than the generic "Pop Music"), 8 characters. */
+    const char* ptyn() const { return ptynSeen_ == 0x3 ? ptyn_ : ""; }
+    /** Language code (1A, slow labelling variant 3). 0 = not received. */
+    int  languageCode() const { return lang_; }
+    /** PIN (1A block D) — programme item number: day of month, hour, minute. */
+    int  pinDay() const { return pinDay_; }
+    int  pinHour() const { return pinHour_; }
+    int  pinMinute() const { return pinMin_; }
+    /** ★★ EON (14A) — OTHER NETWORKS: what the sister stations are called, where they are,
+     *  and whether one of them has a traffic announcement running. BBC Northampton spends
+     *  30% of its groups on this and we were binning every one. */
+    struct Eon { uint16_t pi; char ps[9]; int afKhz; int ta; };
+    /** ★ Which ODAs (Open Data Applications) this station announces in 3A, and in which
+     *  group each rides. RT+ is only ONE of these — a station can announce eRT, TMC or an
+     *  in-house application instead, so "3A present" does NOT mean "RT+ present". Listing
+     *  them turns "why is Now Playing empty?" from a guess into a reading (2026-07-26). */
+    struct Oda { uint16_t aid; uint8_t group; };
+    int  odaCount() const { return odaN_; }
+    const Oda& oda(int i) const { return oda_[i]; }
+    static constexpr int kMaxOda = 8;
+    int  eonCount() const { return eonN_; }
+    const Eon& eon(int i) const { return eon_[i]; }
+    static constexpr int kMaxEon = 8;
+    int  afCount() const { return afN_; }
+    int  afKhz(int i) const { return (i >= 0 && i < afN_) ? afKhz_[i] : 0; }
+    int  afHits(int i) const { return (i >= 0 && i < afN_) ? afHits_[i] : 0; }
+    /** Sightings before an AF is believed. The list repeats endlessly, so a genuine entry
+     *  returns within seconds while a mis-corrected block's invention does not. */
+    static constexpr int kAfConfirm = 2;
+    static constexpr int kMaxAf = 25;
+
+    // ── Correction strength (the "advanced RDS" lever) ───────────────────────
+    // Longest burst, in bits, the correction table will attempt to repair. The standard
+    // permits 5. Wider means more blocks recovered on a weak signal AND more chances to
+    // "repair" noise into something that looks valid, so it is a genuine trade rather
+    // than a free win — which is exactly why it belongs to the user on a DX receiver and
+    // not to us. Downstream trust is weighted by how many bits a block needed, so a wide
+    // setting degrades confidence rather than silently corrupting the display.
+    static void setMaxBurstBits(int bits);   // clamped to 1..5; default kDefaultBurst
+    // ★★ DEFAULT 2, NOT 5 — measured on air 2026-07-26. Widening to the standard's full
+    // 5-bit burst was tried and REGRESSED badly: BBC Radio 4, in solid stereo, produced no
+    // RDS whatsoever. A false correction on block A yields a WRONG PI; the parser compares
+    // it with the previous PI, they disagree, and because piLast_ is overwritten with each
+    // invention, two readings never agree — so PI never confirms and, with PI gating
+    // repaired groups, NOTHING gets through. A strong station needing no corrections was
+    // unaffected, which is exactly the pattern observed.
+    // ★ The old 2-bit cap was not timidity; the file said why, and it was right. The
+    // synthetic probe could not see this at all — Gaussian noise does not produce the
+    // burst patterns that make a wide table dangerous. Keep the lever for the FM-DX
+    // toggle, where a user can accept the trade knowingly and watch the BER.
+    static constexpr int kDefaultBurst = 2;
+
+    // Exposed for the DSP layer / tests (encoder round-trip).
+    static uint16_t checkword(uint16_t data);           // 10-bit, no offset
+    static const uint16_t OFFSET[5];                    // A, B, C, C', D
+    static uint16_t syndrome(uint32_t block26);
+
+private:
+    void parseGroup();
+    /** TA/MS/DI out of block B, confirmed by the same rule as PTY and TP. `addr` is the
+     *  segment address, which selects WHICH DI bit this group carries. */
+    void acceptBlockBFlags(int addr);
+    void applyRtPlus(int type, int start, int len);
+    void endRadioTextAtCr();
+    // ── Weak-signal block recovery ───────────────────────────────────────────
+    // Sync used to LATCH on a single block-A syndrome, and any one bad bit threw a
+    // block away. Both are costly on a marginal signal, and both have standard
+    // answers (EN 50067 / IEC 62106); the shape of the fix here follows the approach
+    // taken by redsea (Oona Räisänen, MIT) — see the notes in rds.cpp. Our own code.
+    //
+    // 1. Burst-error correction. The 10-bit checkword is a shortened cyclic code, so
+    //    a syndrome identifies a correctable error PATTERN, not merely "bad". We
+    //    precompute syndrome -> error-vector for 1- and 2-bit bursts at every offset.
+    // 2. Rhythm sync. A real block stream arrives on a 26-bit grid in the cyclic
+    //    order A,B,C/C',D — so require several pulses that agree on that grid before
+    //    declaring sync, instead of trusting one match that noise can fake.
+    struct SyncPulse { uint8_t seq; uint64_t bitPos; };
+    static const uint32_t* errorTable();     // 1024 syndromes -> error vector (0 = none)
+    static int seqOfOffset(uint16_t offsetIdx);
+    // Returns whether the block is trustworthy. `repairBits` reports HOW MANY bits had
+    // to be flipped — 0 for a clean checkword match.
+    // ★★ It used to report a bare bool, and that single bit of lost information is why
+    // the group parser had to be so blunt: unable to tell a pristine block from one
+    // rebuilt out of a 2-bit patch, its only safe policy was to distrust the WHOLE group
+    // if anything anywhere had been touched. A count lets the parser WEIGH evidence
+    // instead of VETOING it — the same thing a hardware RDS decoder gives its host,
+    // which is how those parsers afford to be decisive (2026-07-26).
+    bool tryCorrect(uint16_t offsetIdx, uint32_t& block26, int& repairBits) const;
+    void notePulse(int seq);                 // candidate block boundary while unsynced
+    static constexpr int kSyncPulses = 6;    // ring of recent candidates
+    static constexpr int kSyncNeeded = 3;    // agreeing pulses required to declare sync
+    static constexpr int kRateWindow = 50;   // blocks considered when dropping sync
+    static constexpr int kRateDrop   = 25;   // ...and how many may be bad
+    SyncPulse pulses_[kSyncPulses] = {};
+    int pulseCount_ = 0;
+    uint64_t bitPos_ = 0;                    // bits pushed since reset (the grid)
+    uint64_t badHist_ = 0;                   // 1 = block failed, newest in bit 0
+    int blocksSeen_ = 0;
+    uint32_t reg_ = 0;
+    bool synced_ = false;
+    int bitsLeft_ = 0, nextBlk_ = 0;
+    uint16_t blk_[4] = {0, 0, 0, 0};
+    bool blkOk_[4] = {false, false, false, false};
+    char ps_[9] = {0};
+    /* ★★★ A PS IS COMMITTED WHOLE (2026-10-08, Stuart: a US station's display read "LAZER WLZX-FM NIR FM NNIRV M
+     *  NIRVANA IIN IN BBLOO FMM …"). PS arrives two characters per group, and stations that flip it word by word
+     *  ("LAZER", "NIRVANA", "IN", "BLOOM") leave the 8-character buffer HALF OLD, HALF NEW for most of a cycle — and the
+     *  server samples the buffer once a second, so those mixtures reached every client and every bookmark. The
+     *  segments go into psPend_; ps_ takes it only once all four have arrived UNCHANGED since the last change (one
+     *  clean pass). Before the first commit on a station, ps_ still fills segment by segment (the name appears
+     *  as it is heard, as before). */
+    char psPend_[8] = {0};
+    uint8_t psStable_ = 0;      // segments received unchanged since psPend_ last changed
+    bool psCommitted_ = false;  // a whole PS has been committed on this station
+    int8_t psPassNext_ = -1;    // the next segment of an in-order pass 0,1,2,3 (-1 = none running)
+    bool psPassAllNew_ = false; // …and every segment so far in it CHANGED (a whole new frame, e.g. a fast scroller)
+    void psSegment(int addr, uint16_t v, uint16_t pi);
+    char rt_[65] = {0};
+    uint8_t ecc_ = 0;                 // last decoded Extended Country Code (0 = none)
+    int pty_ = -1, tp_ = -1, ta_ = -1, ms_ = -1;
+    // Confirmation state for the block-B fields — see the note in parseGroup.
+    // ★★ TA, MS and DI ride in the SAME block B and were accepted unconditionally long after
+    // PTY and TP were fixed. That is where "Artificial head · Compressed" came from on a
+    // station at 87% block errors (Hans/Stuart, 2026-07-27) — DI is four single bits, so one
+    // bad group flips a flag and the sticky aggregate keeps it forever.
+    int ptyCand_ = -1, tpCand_ = -1, taCand_ = -1, msCand_ = -1;
+    int diCandBit_[4] = { -1, -1, -1, -1 };   // per SEGMENT ADDRESS, not per DI bit number
+    bool ptySeen_ = false, trustedB_ = false;
+    // ★★ THE UNCONFIRMED READING, KEPT DELIBERATELY. Confirmation happens here in the decoder,
+    // so a rejected value is normally discarded and no amount of UI could show it. A DXer
+    // working a marginal signal wants to SEE that flicker — it is evidence about the path, not
+    // noise to be hidden — so every confirmed field keeps its last raw sighting alongside.
+    // ★ These are LIVE, not sticky: raw is "what just arrived", and its coming and going is
+    // the whole point. The confirmed values remain the sticky ones.
+    // ★ Both are always published; choosing between them is entirely the CLIENT's business, so
+    // one listener switching to raw cannot affect what anyone else on a shared receiver sees.
+    int ptyRaw_ = -1, tpRaw_ = -1, taRaw_ = -1, msRaw_ = -1;
+    int diRaw_ = 0, diSeenRaw_ = 0;
+    // ★ CONFIRMATION BY REPETITION, as everything else here uses. An AF that arrived once
+    // could be a mis-corrected block; the list repeats endlessly, so a real one comes back
+    // within seconds. Nothing is published until it has been seen kAfConfirm times.
+    int afKhz_[kMaxAf] = {0};
+    int afHits_[kMaxAf] = {0};
+    int afN_ = 0;
+    int di_ = 0, diSeen_ = 0;
+    // ★ The local-time OFFSET is constant for a station, so unlike the time itself it can
+    // be confirmed by repetition. See the note in parseGroup's 4A branch.
+    int ctOffCand_ = 0; bool ctOffSeen_ = false;
+    // RT+ : group 3A names which group type carries the tags (commonly 11A), so we cannot
+    // parse them until that announcement arrives. -1 = not yet announced.
+    int  rtpGroup_ = -1;
+    int  rtAb_ = 0; bool rtAbSeen_ = false;   // RadioText A/B flag — see parseGroup
+    // ★ A REPAIRED block B may carry a WRONG A/B bit, and acting on it wipes the whole
+    //   RadioText buffer. Confirmation state, so a flipped bit has to be seen twice.
+    int  rtAbCand_ = -1;
+    // UTF-8 renderings handed to callers — RDS G0 never escapes this class.
+    std::string psU8_, rtU8_;
+    char ptyn_[9] = {0};
+    int  ptynSeen_ = 0;
+    int  lang_ = 0;
+    int  pinDay_ = 0, pinHour_ = -1, pinMin_ = 0;
+    Oda  oda_[kMaxOda] = {};
+    int  odaN_ = 0;
+    Eon  eon_[kMaxEon] = {};
+    int  eonN_ = 0;
+    Eon* eonFor(uint16_t pi);
+    char rtpTitle_[65] = {0};
+    char rtpArtist_[65] = {0};
+    char longPs_[33] = {0};
+    int  lpsSeen_ = 0;          // bitmask of the 8 segments received
+    int ctMin_ = -1, ctOff_ = 0;
+    int grpCount_[32] = {0};
+    int grpTotal_ = 0;
+    // ── Confirmation by repetition ────────────────────────────────────────────
+    // Burst correction buys extra blocks, but a MIS-correction produces a block that
+    // looks valid and isn't — and a wrong station name on screen is worse than no name
+    // at all. RDS repeats everything continuously, so nothing is committed until the
+    // same value arrives twice: PI (present in every group) gates the whole group, and
+    // each PS/RadioText segment gates itself. Costs one extra group (~87 ms) on first
+    // lock and makes a single bad block invisible instead of visible.
+    // ★ Confirmation is only charged where it is EARNED. A block whose checkword
+    // matches exactly is already strongly verified, so it commits at once; only a block
+    // that needed burst correction has to wait for a repeat. Taxing every update made
+    // strong stations visibly sluggish to refresh RadioText for no safety gain, because
+    // on a strong station nothing is being corrected in the first place.
+    int  grpRepairBits_ = 0;          // bits repaired across the current group
+    int  blkRepair_[4] = {0, 0, 0, 0};// ...and per block, so the parser can weigh
+    uint16_t piLast_ = 0;   bool piSeen_ = false;
+    uint16_t piConfirmedVal_ = 0;     // last PI seen twice running (0 = none)
+    // BER window: one bit per block, 1 = arrived with a non-zero syndrome (pre-correction).
+    static constexpr int kBerGroups = 12;                 // redsea's averaging window
+    static constexpr int kBerBlocks = kBerGroups * 4;
+    uint64_t errHist_ = 0;
+    int errSeen_ = 0;
+    uint16_t psCand_[4] = {0, 0, 0, 0};       bool psSeen_[4] = {false, false, false, false};
+    uint32_t rtCand_[16] = {0};               bool rtSeen_[16] = {false};
+    uint8_t  eccCand_ = 0;  bool eccSeen_ = false;
+    Callbacks cb_{};
+};
+
+// ── RDS DSP front-end ────────────────────────────────────────────────────--
+// Coherent 57 kHz demod of the MPX -> biphase symbol recovery -> differential
+// decode -> data bits into an RdsDecoder. Uses the StereoPLL's coherent 57 kHz
+// reference and pilot-locked bit clock (no separate timing loop). Original code.
+class RdsDemod {
+public:
+    // Complex (I/Q) coherent downconvert of the 57 kHz subcarrier, a decimating
+    // baseband filter, an early/late timing loop that tracks the symbol phase, and
+    // differential detection — feeding ONE RdsDecoder.
+    void configure(double mpxRate, const RdsDecoder::Callbacks& cb);
+    void reset();
+    using Callbacks = RdsDecoder::Callbacks;
+    // Per-block: mpx samples + the PLL's coherent 57 kHz references (in-phase AND
+    // quadrature) and the bit clock.
+    void process(const float* mpx, const float* ref57, const float* ref57q,
+                 const float* bitClk, int n);
+    /** Block error rate of whichever hypothesis is currently winning; -1 = none synced.
+     *  ★ -1 is itself the answer that matters: it means NOTHING is in block sync, which is
+     *  a completely different fault from a high error rate, and the two were indistinguishable
+     *  from outside until this existed. */
+    int blockErrorPercent() const;
+    /** ★★★ A KNOWN HOLE IN THE INPUT — see RdsDecoder::dropSync for why this matters so much.
+     *  Every hypothesis drops block sync and its differential detector forgets the symbol before
+     *  the hole, and for `holdSec` of input the MEASUREMENTS (level, deviation, phase, the
+     *  constellation) stop accumulating while the filters flush the splice and the pilot loop
+     *  re-settles: a hole must make a figure late, never wrong. Decoding carries on throughout.
+     *  ★ The block error rate the winner last reported is held (blockErrorPercent) until a
+     *    hypothesis has a full window again, so a re-sync reads as the link it is, not as "-1, no
+     *    RDS". Called on the thread that runs process(). */
+    void noteGap(double holdSec = 0.25);
+    /** ★★ OUR OWN GAIN STEP — not a hole (11.0.9). The signal never stopped and the bit stream is continuous, so
+     *  sync, the symbol reference and decoding all carry on; only the MEASUREMENTS (level, deviation, phase, the
+     *  constellation) stop accumulating for `holdSec`, so the step's wake is never counted as the station. */
+    void holdMeasurements(double holdSec) {
+        const long hold = (mpxRate_ > 0.0) ? (long)(holdSec * mpxRate_) : 0;
+        measHold_ = std::max(measHold_, hold);
+    }
+    /** How many holes noteGap() has been told about since configure(). Diagnostics. */
+    unsigned gapsNoted() const { return gaps_; }
+    /** ★★ RMS of the recovered 57 kHz baseband, relative to the pilot's own lock
+     *  amplitude, in dB. THE decisive measurement: it separates "the subcarrier is not
+     *  reaching us" from "it is reaching us and we are wasting it" — opposite faults with
+     *  opposite fixes, and every other reading we have looks identical for both.
+     *  RDS is injected at ~2-4% of MPX deviation against the pilot's ~8-10%, so a healthy
+     *  station should land very roughly -6 to -12 dB below the pilot. Far below that means
+     *  the subcarrier is being lost UPSTREAM — channel filter, deviation, or the 8-bit
+     *  dongle's quantisation floor, which is a real candidate: at 2-4% injection the RDS
+     *  subcarrier sits ~30 dB down, and an 8-bit ADC only gives ~48 dB of range, so the
+     *  audio can sound perfect while RDS drowns in quantisation noise (2026-07-26). */
+    float subcarrierRelDb() const;
+    /** ★ RDS DEVIATION IN kHz, on the same ±1 = ±75 kHz scale as the pilot. Typical is
+     *  2-4 kHz with 7.5% (5.6 kHz) the ceiling — a station pushing 4.9 is being generous,
+     *  which is good for reception and worth being able to see.
+     *  ★ Derived from the mean envelope of the recovered baseband and scaled to a peak by a
+     *  SIMULATED crest factor, so treat it as indicative rather than calibrated: an analyser
+     *  measures the deviation directly, we infer it after filtering.
+     *
+     *  ★★★ THE ~1.3 dB IT READS LOW AGAINST A PIRA IS **NOT** A SIGNAL-PATH LOSS. This comment
+     *  used to say the residual was "believed to be a real signal-path loss rather than a scaling
+     *  error", and that belief was wrong. 1.3 dB is x1.162, and Hans's own table implies the true
+     *  crest factor is **1.770 +/- 0.048** where this uses **1.520** — a 16.4 % under-read, which
+     *  is the same 1.3 dB. The residual was the ASSUMED CONSTANT all along, and calling it a path
+     *  loss is what stopped anyone looking at the constant again.
+     *  ★★ Confirmed from a second direction on 2026-09-26: Onfliner measured the same deficit
+     *  against MpxTool across eleven stations, and Stuart named the pattern — an average being
+     *  published where the instrument publishes a peak, exactly as the MPX deviation meter did.
+     *  ★ THIS FUNCTION IS DELIBERATELY UNCHANGED so nothing validated against Hans's analyser
+     *  regresses. The measured answer is rdsDeviationPeakKHz(), published beside it.
+     *  ★★★ 2026-09-29 — THE PATH LOSS WAS REAL AFTER ALL, AND IT MOVED. A synthetic subcarrier of
+     *  known level through the LISTENER's chain read 0.75-0.90 of what an ideal demodulator reads,
+     *  depending on the passband and the capture rate (test-mpx-measure). So both halves of the old
+     *  argument were partly right, and the constant that absorbed the loss (kRdsChainGain) could only
+     *  ever be right at one configuration. Every deviation figure is now taken on MpxMeasure's fixed
+     *  path, whose measured transfer is 1.000 — see the calibration note in rds.cpp. */
+    float rdsDeviationKHz() const;
+    /** ★★★ RDS DEVIATION, MEASURED AS A PEAK — no crest factor, nothing assumed. The envelope of
+     *  the recovered baseband IS the deviation the subcarrier contributes (1.0 = 75 kHz), so its
+     *  peak is the figure an analyser shows. Instant attack, then a 3 s DWELL so the number can
+     *  be read (see rdsEnvPk_). Expected to land on the PIRA column where rdsDeviationKHz() sits
+     *  ~16 % under it — that agreement is the test of this whole change. 0 = nothing measured. */
+    float rdsDeviationPeakKHz() const;
+    /** ★★★ THE UNCORRECTED AVERAGE — A DIAGNOSTIC, NOT A THIRD READING. `rdsDeviationKHz()`
+     *  does two separable things: it applies the 1.520 crest factor, and (when the guard band is
+     *  on) it subtracts a noise floor in power. Both are suspects for the ~16 % deficit against
+     *  MpxTool, and while they are bundled together NEITHER can be tested. This returns the same
+     *  estimate with the noise subtraction SKIPPED — identical maths otherwise, identical gate.
+     *  ★★ So the reading is a one-line experiment on a live station: if `raw` matches MpxTool and
+     *  the corrected figure does not, the guard band is eating signal (which the four-radio
+     *  wide/narrow result in rds.cpp already hints at) and the crest factor is innocent. If both
+     *  sit ~16 % low together, the subtraction is fine and the constant is wrong — and THAT case
+     *  needs a known MPX input, not a curve fit against six of Hans's stations.
+     *  ★ Equals rdsDeviationKHz() exactly when the guard is off. -1 = no station, as with both
+     *  of the above. ✗ Do NOT surface this as a user-facing deviation: it is the control arm. */
+    float rdsDeviationRawKHz() const;
+    /** ★ Turn on the guard-band noise measurement. Costs a second decimating filter pair on the
+     *  RDS front end, so it is the operator's call — see the note on guardPow_. Without it the
+     *  deviation figure is reported uncorrected and can read high on a weak signal. */
+    void setNoiseCorrection(bool on);
+    bool noiseCorrection() const { return guardOn_; }
+    /** ★★★ RDS-TO-PILOT PHASE, in degrees — the measurement HansVanEijsden (FMDX.org,
+     *  2026-07-26) called "one verrrrry much requested thing… as far as I know, no software
+     *  solution yet", and carries a Pira broadcast analyser to get. A correctly encoded
+     *  station sits near 0 degrees, or near 90 for quadrature encoding; anything between is
+     *  a transmitter fault worth knowing about.
+     *  ★ We were already measuring it and throwing it away. Our 57 kHz reference is the
+     *  PILOT tripled, so the angle the constellation sits at IS the phase between the
+     *  station's subcarrier and its own pilot. It was removed an hour earlier purely to make
+     *  the plot look conventional.
+     *  ★ BPSK is 180-degree ambiguous, so the raw estimate is modulo 180 — but this returns
+     *  it folded into [0,90], an unsigned angular DISTANCE, which is what an analyser reports
+     *  and what "8 degrees out" means. ★★ It used to return the raw [0,180) value, so every
+     *  station read as its own reflection (8->172, 45->131); it looked right only because the
+     *  0 and 90 cases are the two the error cannot affect. See pilotPhaseDeg() in rds.cpp.
+     *  Heavily smoothed: it is a transmitter characteristic, not something that should
+     *  flicker. -1 = no lock. */
+    float pilotPhaseDeg() const;
+    /** ★ The same, SIGNED: (−90, +90], −999 = no lock. See pilotPhaseSignedDeg() in rds.cpp. */
+    float pilotPhaseSignedDeg() const;
+    /** ★ Degrees per second the RDS-to-pilot phase is turning. Our 57 kHz reference IS the
+     *  station's own pilot tripled, so a locked encoder sits still no matter how weak the
+     *  signal — a steady march means the station's subcarrier is genuinely not 3x its pilot,
+     *  which is a transmitter fault and not a reception one. -1 = not measurable. */
+    /* ★ SIGNED INSIDE, MAGNITUDE OUT. phDriftDeg_ accumulates a SIGNED rate so that wander
+     *  cancels and only a consistent direction survives (see measurePhaseDrift — the absolute
+     *  value used to rectify noise into rotation). Readers want "how fast", not "which way",
+     *  so the sign is spent doing the one job it exists for and dropped here. */
+    float pilotPhaseDriftDegPerSec() const { return std::fabs(phDriftDeg_); }
+private:
+    void measurePhaseDrift();
+public:
+    /** ★★ HOW COHERENT that phase estimate is, 0..1 — and the reason the number above must
+     *  never be shown without it. The estimate averages a unit vector at twice the symbol
+     *  angle: if the phase is STEADY the vectors agree and the average keeps its length, but
+     *  if our 57 kHz reference has even a slight frequency error the angle ROTATES, the
+     *  vectors cancel, and the average collapses towards zero while still yielding a
+     *  perfectly plausible-looking angle.
+     *  ★ That is exactly what was observed on air: Classic FM cycling red/amber/green, Heart
+     *  reading 45 then 27 degrees. A phase cannot be measured against a reference that is
+     *  itself turning, and a confident wrong number is worse than no number — this one would
+     *  have told broadcasters their transmitters were faulty (Stuart, 2026-07-26). */
+    float pilotPhaseCoherence() const;
+    /** Pilot amplitude at the same instant, so the ratio means something. */
+    void setPilotRef(float amp) { pilotRef_ = amp; }
+    /** ★★ RECENT SYMBOL POINTS — the RDS constellation, as every serious FM receiver
+     *  displays it. Each decoded symbol already produces a complex value in the
+     *  differential detector; we simply kept throwing them away. Two tight clusters means
+     *  a healthy subcarrier, a diffuse cloud means it is buried in noise — which is the
+     *  distinction that took an entire evening and three separate instruments to establish
+     *  on 2026-07-26, and which this shows at a glance.
+     *  Copies up to `maxPts` normalised x,y pairs; returns how many were written. */
+    int constellation(float* xy, int maxPts) const;
+    // ★ 256 symbols (~220 ms), not 64. At 64 the plot was SPARSE — sparse reads as noisy
+    // whatever the signal is doing, because you are seeing a small sample rather than a
+    // distribution. More points do not change what the plot MEANS; they make what it means
+    // visible (Stuart's comparison against SDR++ Brown, 2026-07-26).
+    static constexpr int kConstPts = 256;
+    /** Extended fields from whichever hypothesis is winning; -1 / 0 when none is. */
+    const RdsDecoder* best() const;
+
+    // ★★ EVERY FIELD IS STICKY AND STATION-SCOPED, exactly as AF is.
+    // Reading these straight off best() had the same fault the AF list had: each of the
+    // sixteen hypotheses keeps its OWN copy, so an arbitration switch swapped the whole set
+    // for a different receiver's partial knowledge, and fields that had been decoded
+    // perfectly well flicked back to dashes. Anything a user watches must not blink out
+    // because the decoder changed its mind about which timing phase it prefers.
+    // So: accumulate above the bank, accept only values that are KNOWN, never overwrite
+    // something known with something unknown, and clear the lot only when the PI changes —
+    // because that, and only that, means a different station (Stuart, 2026-07-26).
+    struct Agg {
+        int pty = -1, tp = -1, ta = -1, ms = -1, di = -1;
+        int ctMinutes = -1, ctOffsetHalfHours = 0;
+        int language = 0, pinDay = 0, pinHour = -1, pinMinute = 0;
+        char ptyn[9] = {0};
+        char rtpTitle[65] = {0};
+        char rtpArtist[65] = {0};
+        char longPs[33] = {0};
+        // ★ Group counts belong here too. Taken from the winner they JUMP whenever
+        // arbitration switches — and a rate computed from successive totals read that jump
+        // as throughput, reporting 16.7 groups/sec against a physical maximum of 11.4
+        // (Stuart, 2026-07-26). Monotonic per station, like everything else here.
+        int groupCounts[32] = {0};
+        int groupTotal = 0;
+    };
+    const Agg& aggregate() const { return agg_; }
+    /** Merged EON and ODA, same stickiness. */
+    int mergedEon(RdsDecoder::Eon* out, int maxOut);
+    int mergedOda(RdsDecoder::Oda* out, int maxOut);
+    /** ★★ AF merged ACROSS hypotheses. Each of the sixteen has its own decoder and its own
+     *  partial list, so when arbitration switched winner the reported AFs visibly vanished
+     *  and reappeared — nothing was forgotten, we were simply reading a different receiver's
+     *  notes (Stuart, on air 2026-07-26: "some kept arriving then disappearing"). Merging
+     *  above the bank makes the list monotonic within a station, and only a retune or a PI
+     *  change clears it. Entries appear only once CONFIRMED by repetition.  */
+    int mergedAf(int* khzOut, int maxOut, int* seenOut = nullptr);
+    /** Every AF glimpsed since this PI's list began, with a confirmed flag each. Valid until the
+     *  next mergedAf() call, which is what rebuilds it. */
+    int allAf(const int** khz, const unsigned char** ok) const {
+        *khz = allAf_; *ok = allAfOk_; return allAfN_;
+    }
+private:
+    std::unique_ptr<RealFir> lpfI_, lpfQ_;  // complex RDS baseband (decimating)
+    double groupDelayPhase_ = 0.0;     // LPF delay expressed in bit-clock phase
+    double mpxRate_ = 0.0;             // channel rate, for the sample-derived clock
+    // RDS baseband is +/-2.4 kHz but arrives at the CHANNEL rate (~300 kHz) — over a
+    // hundred times oversampled. The LPF decimates by this, so both it and the biphase
+    // loop below run at ~40 kHz instead. bclk_ is the bit clock subsampled to match.
+    int   decim_ = 1;
+    int   bphase_ = 1;                 // mirrors RealFir's decimation phase
+    std::vector<float> bclk_;
+
+    // ── Why the phase hypotheses stayed ──────────────────────────────────────
+    // The bit clock is FREQUENCY-accurate (the pilot divided by 16) but its symbol
+    // boundary PHASE is unknown, so NPH integrators run at NPH fixed phases and only the
+    // aligned one achieves block sync. That looks wasteful, and on 2026-07-25 it was
+    // replaced by three early/late gates driving a timing loop and a single decoder. It
+    // measured beautifully on synthetic signals and was a DISASTER on air: a strong
+    // station took ~30 SECONDS to produce a name instead of being immediate.
+    //
+    // ★ The brute force has a virtue worth more than the cycles: ZERO ACQUISITION TIME.
+    // One hypothesis is always already aligned — no loop to pull in, no transient, and
+    // nothing to re-acquire after a fade. A timing loop must find the phase before the
+    // first bit is right, and every slip while it hunts breaks the differential chain and
+    // costs block sync. Do not "optimise" this away again without measuring TIME TO FIRST
+    // NAME on a real station: the synthetic tests cannot see this failure at all.
+    //
+    // What DID survive that attempt, because it is a real win: detection is now complex
+    // (I/Q) and DIFFERENTIAL — the decision is Re{A_k * conj(A_(k-1))}, so the carrier
+    // phase cancels algebraically. The old real-only detector scaled by cos(theta) against
+    // the station's actual subcarrier phase and died completely near 90 degrees. Measured
+    // in rds_snr_probe: total failure at 80-90 degrees where this is flat. That, not noise,
+    // is why some perfectly strong stations produced nothing.
+    // ── Why there are sixteen, and why a timing loop cannot help ─────────────
+    // ★★ The bit clock is the PILOT DIVIDED BY 16 (19000/16 = 1187.5 exactly, see
+    // stereo.cpp). Its FREQUENCY is therefore perfect — locked, through the pilot, to the
+    // transmitter's own clock — and the only unknown is the divider's starting state,
+    // which has exactly SIXTEEN possible values. So this bank is not a brute-force stand-in
+    // for symbol timing recovery: it is an exhaustive enumeration of a discrete ambiguity,
+    // and precisely one hypothesis is EXACTLY right rather than approximately right.
+    //
+    // ★★ That is why a timing loop has now failed TWICE. 2026-07-25 replaced the bank with
+    // early/late gates: it measured well synthetically and took ~30 s to name a strong
+    // station on air, because a loop must pull in while an exact clock never has to.
+    // 2026-07-26 kept the bank for acquisition and seeded a tracked loop from it, removing
+    // the pull-in objection entirely — and the probe still said 23 groups against the
+    // bank's 35. Both attempts substituted an ESTIMATE for a value that was already EXACT.
+    // There is no sampling instant better than the right one, so there is nothing here for
+    // a loop to win, at any bandwidth, with any seeding. Do not try a third time.
+    //
+    // ★ What the pilot does NOT give us is the SUBCARRIER's phase — 19 kHz and 57 kHz take
+    // different group delays through a multipath channel. That is the open problem, and it
+    // is a CARRIER problem, not a clock one.
+    static constexpr int NPH = 16;
+    // Per-hypothesis callback trampoline: carries which hypothesis spoke, so the demod
+    // can drop everything except the winner.
+    struct Slot { RdsDemod* self; int idx; };
+    Slot slots_[NPH] = {};
+    Callbacks user_{};                 // where the winner's output actually goes
+    int bestIdx() const;
+    float accI_[NPH] = {0};
+    float accQ_[NPH] = {0};
+    float prevPh_[NPH] = {0};
+    float prevAI_[NPH] = {0};
+    float prevAQ_[NPH] = {0};
+    bool  havePrev_[NPH] = {false};
+    bool  started_ = false;
+    // ★ See noteGap(): input samples left in the measurement hold, the BER to report while no
+    //   hypothesis has a full window after a hole, and for how many more input samples.
+    long  measHold_ = 0;
+    int   berAtGap_ = -1;
+    long  berHold_ = 0;
+    unsigned gaps_ = 0;
+    RdsDecoder dec_[NPH];
+    std::vector<float> xI_, xQ_, sI_, sQ_;
+    float rdsRms_ = 0.0f;              // smoothed |baseband|, for subcarrierRelDb()
+    // ★★★ NOISE-SUBTRACTED DEVIATION. The ±2.4 kHz RDS baseband is never empty: with no
+    // subcarrier it still holds NOISE, and scaling that into a deviation produced confident
+    // nonsense — 12.9 kHz on a dead carrier and 10.5 kHz on a weak one, both past the 5.6 kHz
+    // spec ceiling, and the reading went UP as the signal got WORSE (Stuart, 2026-07-27).
+    // An estimate that rises as the station weakens is measuring the wrong thing.
+    // ★ So measure a GUARD BAND too — the same filter, offset clear of the subcarrier — and
+    // subtract it in POWER. What is left is the subcarrier alone, and it now degrades toward
+    // zero on a weak signal instead of inflating.
+    // ★ POWER, hence mean-square rather than mean-envelope: noise adds and removes as power,
+    // and only a mean-square is one. The peak/RMS crest factor differs accordingly (1.381 vs
+    // the 1.520 peak/mean-envelope) — both measured by tools/rdsdev_cal.
+    float rdsPow_ = 0.0f;              // smoothed mean-square of the RDS baseband
+    float guardPow_ = 0.0f;            // ...and of the guard band beside it
+    float sigPowSlow_ = 0.0f;          // (rds - guard), smoothed over SECONDS
+    /** ★★★ THE MEASURED PEAK ENVELOPE — the RDS deviation WITHOUT an assumed crest factor.
+     *
+     *  ★★★ WHY THIS EXISTS. `rdsDeviationKHz()` estimates the peak as `rdsRms_ * 1.520`: a
+     *  smoothed MEAN of the envelope multiplied by an ASSUMED crest factor. RDS is not a
+     *  sinusoid — it is data-modulated biphase — so that factor is only right for the
+     *  synthetic envelope `tools/rdsdev_cal.cpp` measured. Hans's PIRA table implies the real
+     *  figure is **1.770 +/- 0.048** across six stations, so the constant under-reads by 16.4%,
+     *  and Onfliner's MpxTool comparison saw the same direction again in 2026-09-26.
+     *  ★★ IT IS THE SAME FAULT AS THE MPX DEVIATION METER, IN A SECOND PLACE: publishing an
+     *  average where the instrument publishes a peak. Stuart spotted the pattern — "Average and
+     *  Peak for all readings ... maybe applying the same average/peak for all readings may help".
+     *  ★ AND IT EXPLAINS WHY THE PILOT WAS NEVER WRONG: `pilotDeviationKHz()` is the coherent
+     *  PLL lock AMPLITUDE of a pure 19 kHz tone, which IS the peak — no crest factor is assumed,
+     *  so nothing could be assumed wrongly. Six of Hans's six match exactly.
+     *
+     *  ★★ The envelope of the complex RDS baseband IS the instantaneous deviation the subcarrier
+     *  contributes, in MPX units where 1.0 = 75 kHz. So its PEAK is the peak deviation directly,
+     *  with no constant of any kind. Measuring beats assuming.
+     *
+     *  ★ BALLISTICS MATCH THE MPX METER (see mpxDevSm_/mpxDevHold_ in this file): instant
+     *    attack with a ~0.6 s decay for the live figure, and a 3 s DWELL for the published one,
+     *    because a decaying "hold" is a number that cannot be read. */
+    /* ★★★ A PERCENTILE, NEVER THE MAXIMUM. The first cut took the absolute peak of the envelope
+     *  and read **21.75 kHz against an averaged 1.57** on a live station — a peak-to-mean of 21
+     *  where a biphase envelope's is about 1.77. Over a three-second window the maximum simply
+     *  finds the worst noise spike, and a peak detector is a far more efficient collector of
+     *  noise than a mean.
+     *  ★★ THE MPX DEVIATION METER ALREADY SOLVED THIS and I did not carry it across: its own note
+     *  records the unfiltered maximum reading "106 kHz, OVERMODULATED" on a clean station, and
+     *  the answer there was a percentile off a histogram. ONE RULE, TWO READERS — the second
+     *  reader being written by the same person an hour later is no protection at all.
+     *  ★ kRdsHistN bins over 0..kRdsHistTop in MPX units (1.0 = 75 kHz); 0.15 = 11.25 kHz, twice
+     *    the 5.6 kHz spec ceiling, so a legitimate reading can never clip the top bin. */
+    static constexpr int   kRdsHistN   = 512;
+    static constexpr float kRdsHistTop = 0.15f;
+    std::vector<uint32_t>  rdsHist_;   // envelope histogram for the dwell window
+    uint32_t rdsHistN_   = 0;          // samples accumulated into it
+    float  rdsPkHold_   = 0.0f;        // the published peak — flat between 3 s steps
+    double rdsDwellT_   = 0.0;         // seconds into the current dwell
+    double guardPhase_ = 0.0;          // guard NCO phase, carried across blocks (unused since the rotator)
+    float  guardCos_ = 1.0f, guardSin_ = 0.0f;   // the guard oscillator, carried across blocks
+    double guardStep_ = 0.0;           // radians per sample for the guard offset
+    bool  guardOn_ = false;            // costs a second filter pair — operator opt-in
+    std::unique_ptr<RealFir> lpfGI_, lpfGQ_;
+    std::vector<float> xGI_, xGQ_, sGI_, sGQ_;
+    // Doubled-angle accumulator: doubling folds the two BPSK lobes onto one, so they can be
+    // averaged without cancelling. Slow, because this describes the transmitter.
+    float phCos2_ = 0.0f, phSin2_ = 0.0f;
+    // ★★★ HOW FAST THE PHASE IS TURNING, deg/s. Coherence alone cannot answer this: it
+    // collapses only when rotation is FAST relative to the averaging window, so a slowly
+    // rotating station keeps a high "steady" figure while the angle marches all the way round
+    // underneath it. Both are the same transmitter fault seen at two speeds — Classic FM
+    // rotates fast (constellation draws a CIRCLE, coherence dies, already detected) and
+    // Harborough FM rotates slowly (67% steady, phase walking 0->82 deg in six seconds, and
+    // the old detector said nothing). Stuart caught the slow one on air, 2026-07-27.
+    float phDriftDeg_ = 0.0f;      // smoothed SIGNED drift, deg/s (sign cancels wander)
+    float phLastDeg_  = -1.0f;     // previous sample of the RAW (unfolded) angle
+    double phLastAt_  = 0.0;       // seconds, for dt
+    double phClock_   = 0.0;       // sample-derived clock; no wall time in the DSP layer
+    // Constellation ring — written by whichever hypothesis is currently winning, so the
+    // plot shows what the DECODER is actually working with rather than an also-ran.
+    Agg agg_{};
+    RdsDecoder::Eon aggEon_[RdsDecoder::kMaxEon] = {};
+    int aggEonN_ = 0;
+    RdsDecoder::Oda aggOda_[RdsDecoder::kMaxOda] = {};
+    int aggOdaN_ = 0;
+    void updateAggregate();
+    int mergedAf_[RdsDecoder::kMaxAf] = {0};
+    int mergedAfN_ = 0;
+    // ★ Every AF glimpsed and whether it is confirmed — see the note on afAllKhz.
+    int allAf_[RdsDecoder::kMaxAf] = {0};
+    unsigned char allAfOk_[RdsDecoder::kMaxAf] = {0};
+    int allAfN_ = 0;
+    uint16_t mergedAfPi_ = 0;          // whose list this is; a new PI starts a new list
+    float constXY_[kConstPts * 2] = {0};
+    int   constHead_ = 0;
+    int   constBest_ = -1;             // refreshed once per process(), not per sample
+    float pilotRef_ = 0.0f;            // pilot lock amplitude at the same instant
+};
+
+/** ★★ A 2-POLE RESONATOR PER COMPONENT. A one-pole pair is far too broad — the bands are at
+ *  19, 38 and 57 kHz and would leak into each other, which would defeat the whole point of
+ *  colouring them. Q is chosen from what each component actually occupies: the pilot is a
+ *  tone (narrow), L-R carries the stereo sidebands (wide), RDS is +/-2.4 kHz (narrow-ish). */
+struct EyeBiquad {
+    float b0 = 0, b1 = 0, b2 = 0, a1 = 0, a2 = 0;
+    float x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+    void design(double fs, double f0, double q) {
+        if (!(fs > 0.0) || !(f0 > 0.0) || f0 >= fs * 0.5) { b0 = b1 = b2 = a1 = a2 = 0; return; }
+        const double w0 = 2.0 * M_PI * f0 / fs;
+        const double alpha = std::sin(w0) / (2.0 * q);
+        const double a0 = 1.0 + alpha;
+        b0 = (float)( alpha / a0);          // band-pass, unity peak gain
+        b1 = 0.0f;
+        b2 = (float)(-alpha / a0);
+        a1 = (float)(-2.0 * std::cos(w0) / a0);
+        a2 = (float)((1.0 - alpha) / a0);
+        x1 = x2 = y1 = y2 = 0.0f;
+    }
+    /** Notch (RBJ), unity gain away from f0 — the L/R meter's pilot trap. */
+    void designNotch(double fs, double f0, double q) {
+        if (!(fs > 0.0) || !(f0 > 0.0) || f0 >= fs * 0.5) { b0 = 1; b1 = b2 = a1 = a2 = 0; return; }
+        const double w0 = 2.0 * M_PI * f0 / fs;
+        const double c = std::cos(w0), alpha = std::sin(w0) / (2.0 * q);
+        const double a0 = 1.0 + alpha;
+        b0 = (float)(1.0 / a0); b1 = (float)(-2.0 * c / a0); b2 = b0;
+        a1 = (float)(-2.0 * c / a0); a2 = (float)((1.0 - alpha) / a0);
+        x1 = x2 = y1 = y2 = 0.0f;
+    }
+    /** Low-pass section (RBJ), for the deviation cascade. Q per section from the Butterworth
+     *  table; three sections at 0.5176, 0.7071 and 1.9319 make a 6th-order response. */
+    void designLp(double fs, double f0, double q) {
+        if (!(fs > 0.0) || !(f0 > 0.0) || f0 >= fs * 0.5) { b0 = b1 = b2 = a1 = a2 = 0; return; }
+        const double w0 = 2.0 * M_PI * f0 / fs;
+        const double c = std::cos(w0), alpha = std::sin(w0) / (2.0 * q);
+        const double a0 = 1.0 + alpha;
+        b0 = (float)((1.0 - c) * 0.5 / a0);
+        b1 = (float)((1.0 - c) / a0);
+        b2 = b0;
+        a1 = (float)(-2.0 * c / a0);
+        a2 = (float)((1.0 - alpha) / a0);
+        x1 = x2 = y1 = y2 = 0.0f;
+    }
+    /** High-pass section (RBJ) -- the NFM voice filter's CTCSS cut. Butterworth Q per section,
+     *  as designLp. */
+    void designHp(double fs, double f0, double q) {
+        if (!(fs > 0.0) || !(f0 > 0.0) || f0 >= fs * 0.5) { b0 = b1 = b2 = a1 = a2 = 0; return; }
+        const double w0 = 2.0 * M_PI * f0 / fs;
+        const double c = std::cos(w0), alpha = std::sin(w0) / (2.0 * q);
+        const double a0 = 1.0 + alpha;
+        b0 = (float)((1.0 + c) * 0.5 / a0);
+        b1 = (float)(-(1.0 + c) / a0);
+        b2 = b0;
+        a1 = (float)(-2.0 * c / a0);
+        a2 = (float)((1.0 - alpha) / a0);
+        x1 = x2 = y1 = y2 = 0.0f;
+    }
+    /** |H(e^{jw})|² of this section — for the noise integrals, computed once at design time. */
+    double mag2(double w) const {
+        const double c1 = std::cos(w), s1 = std::sin(w), c2 = std::cos(2 * w), s2 = std::sin(2 * w);
+        const double nr = b0 + b1 * c1 + b2 * c2, ni = -(b1 * s1 + b2 * s2);
+        const double dr = 1.0 + a1 * c1 + a2 * c2, di = -(a1 * s1 + a2 * s2);
+        const double dd = dr * dr + di * di;
+        return dd > 0.0 ? (nr * nr + ni * ni) / dd : 0.0;
+    }
+    inline float step(float x) {
+        const float y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+        x2 = x1; x1 = x; y2 = y1; y1 = y;
+        /* ★★★ NaN IN AN IIR IS PERMANENT. These are high-Q resonators (14 and 9, cascaded),
+         *   and rapid retuning slams a step into them — big enough to overflow to inf, which
+         *   becomes NaN, and NaN then propagates through the state FOR EVER. The filter
+         *   never recovers, so the eye stayed blank and the deviation stayed at zero long
+         *   after the signal was fine again (Stuart, 2026-09-14: "caused the eye to crash
+         *   with rapid tuning").
+         * ★★ The rest of this file already guards its filters this way — see the isfinite
+         *   checks in NoiseBlanker and ImpulseBlanker. Mine did not, which is the whole bug:
+         *   a state that can never clear itself needs a way out. */
+        if (!std::isfinite(y)) { x1 = x2 = y1 = y2 = 0.0f; return 0.0f; }
+        return y;
+    }
+};
+
+#define VIBEDSP_HAS_MPXMEASURE 1   // ★ tests build against both sides of the 2026-09-29 change
+// ── MpxMeasure — the Advanced RDS instrument's OWN receiver ─────────────────────────────────
+/**
+ * ★★★ WHY THE MEASUREMENTS HAVE THEIR OWN SIGNAL PATH (2026-09-29).
+ *
+ *  Every figure on the Advanced RDS panel — pilot deviation, RDS deviation (avg / peak / raw),
+ *  RDS-to-pilot phase / coherence / drift, MPX S/N, multipath, the composite eye and the MPX
+ *  deviation meter — used to be read off the LISTENER's demodulator. That path is built for
+ *  LISTENING: its channel filter follows the passband the listener chose (and AUTO BANDWIDTH
+ *  narrows it further), and its decimation cascade is planned per capture rate, each plan with its
+ *  own roll-off. So a transmitter constant moved when the listener moved a slider. Onfliner proved
+ *  it with his own transmitter set to a KNOWN 3.0 kHz of RDS (Airspy, 2026-09-29):
+ *
+ *        ±100 kHz @ 3 MS/s  RDS 2.7   pilot 6.6        ±100 kHz @ 6 MS/s  RDS 2.8   pilot 6.5
+ *        ±150 kHz @ 3 MS/s  RDS 3.0   pilot 5.9-6.6    ±125 kHz @ 6 MS/s  RDS 2.8   pilot 5.7-6.3
+ *
+ *  ★★ THREE LOSSES, ALL IN THE LISTENER'S CHAIN, ALL MEASURED (vibeserver/test-mpx-measure.cpp):
+ *     1. the channel filter clips the outer FM sidebands, which carry the TOP of the multiplex —
+ *        57 kHz RDS most, the 19 kHz pilot a little;
+ *     2. the early anti-alias stages are designed with their −6 dB point AT the channel edge and an
+ *        enormous transition, so the passband is not flat — it droops from DC upward, by an amount
+ *        that depends on the plan the capture rate produced;
+ *     3. the discriminator itself: a phase difference per sample is the frequency AVERAGED over one
+ *        sample, a sinc(f/fs) response — 6 % at 57 kHz on a 300 kHz channel, 23 % at 150 kHz. The
+ *        channel rate follows the passband AND the capture rate, so this moved too.
+ *     The constant kRdsChainGain (1.205) was the calibrated sum of these at ONE configuration — the
+ *     honest note beside it said so ("measured at ONE IF width … re-measure across widths").
+ *
+ *  ★★★ SO: A FIXED INSTRUMENT. The same post-NCO baseband the listener's cascade starts from —
+ *     BEFORE any passband filter — is resampled to ONE complex rate (kChanRate, 384 kS/s) through
+ *     ONE flat channel filter (flat to ±150 kHz, rejecting from ±200 kHz), demodulated by its own
+ *     discriminator whose sinc is equalised exactly, and decimated to ONE MPX rate (kMpxRate,
+ *     192 kS/s) for the meters. Nothing about it depends on the listener's passband, auto
+ *     bandwidth, IMS or the capture rate, so no reading can either.
+ *  ★★ MEASUREMENT ONLY. The RDS DECODER (PS, RadioText, AF, groups, the constellation, BER) and the
+ *     audio stay on the listener's filters exactly as they were: widening the channel the decoder
+ *     uses was MEASURED to cost 10 dB of RDS SNR on an Airspy (+36.5 → +26.5 dB, 2026-07-27 — FM's
+ *     noise triangle puts noise up as f² at 57 kHz). Amplitude is what a deviation reading needs;
+ *     SNR is what decoding needs; they want opposite filters, so they get separate ones.
+ *  ★★ THE RATES. 384 kS/s complex holds ±150 kHz with room for the 150→200 kHz transition, and
+ *     every alias of what the filter passes lands outside ±184 kHz — never in the band measured.
+ *     ±150 kHz covers Carson's bandwidth for 75 kHz deviation of a 60 kHz multiplex (±135 kHz).
+ *     192 kS/s real holds the multiplex to 85 kHz flat: RDS to 59.4 kHz, the RDS guard at 63 kHz,
+ *     the deviation meter's noise guard at 80 kHz. The MPX spectrum (0-100 kHz) is taken at 384k.
+ *  ★ RUNS ONLY WHILE SOMEBODY HAS ADVANCED RDS OPEN, on its own thread (`vibe-mpx`) at DECODER
+ *    priority — the bottom of Network > Audio > Spectrum > Decoders. The DSP thread's only cost is
+ *    a copy of each block; if the instrument falls behind, a block is DROPPED and the deviation
+ *    window that straddles the gap is discarded. Audio never waits for a measurement.
+ */
+class MpxMeasure {
+public:
+    static constexpr double kChanRate = 384000.0;   // complex channel — see the note above
+    static constexpr double kMpxRate  = 192000.0;   // real multiplex for the meters
+    static constexpr double kPassHz   = 150000.0;   // channel flat to here…
+    static constexpr double kStopHz   = 200000.0;   // …and rejecting from here
+    static constexpr int kMpxFft = 1024, kMpxBins = 128;
+    static constexpr double kMpxSpanHz = 100000.0;
+    static constexpr int kEyeWMax = 96, kEyeH = 48, kEyeBands = 3;
+
+    MpxMeasure() = default;
+    ~MpxMeasure();
+    MpxMeasure(const MpxMeasure&) = delete;
+    MpxMeasure& operator=(const MpxMeasure&) = delete;
+
+    /** Set the input rate. Stops the worker first; safe from the feeding thread. Cheap: the chain
+     *  itself is designed by build(), on first use. */
+    void configure(double inRate);
+    /** Design the chain now (normally the first processed block does it, on the worker). Tests
+     *  call it before reading channelGain()/mpxGain(). */
+    void build();
+    double inRate() const { return inRate_; }
+    /** The channel rate actually produced — kChanRate to within a few ppm when the input rate is
+     *  not a tidy multiple (the rational resampler's L is capped). Diagnostics and tests. */
+    double chanRate() const { return rc_; }
+
+    /** ★ The feeding side. `iq` is the post-NCO baseband at inRate, the station at DC. A block the
+     *  worker cannot take is dropped (never waited for) unless setBlocking(true). `gen` changes on
+     *  every retune / reset — the worker restarts its state when it sees a new one. */
+    void feed(const cf32* iq, int n, unsigned gen, bool gap = false);
+    /** ★ Run inline on the caller's thread instead of on `vibe-mpx` — deterministic, for tests. */
+    void setThreaded(bool on) { threadedWant_ = on; }
+    /** ★ Wait for room rather than drop. The benchmark needs it: fed faster than real time, a
+     *  dropping worker would score a fraction of its true cost. Never on a live server. */
+    void setBlocking(bool on) { blocking_.store(on, std::memory_order_relaxed); }
+    /** Stop the worker and wait for it. Idempotent. */
+    void stop();
+    /** Blocks dropped because the worker was behind — the priority rule doing its job, counted. */
+    unsigned dropped() const { return dropped_.load(std::memory_order_relaxed); }
+    /** Holes the worker has seen (its own drops, and holes upstream of the pipeline). Tests. */
+    unsigned gapsSeen() const { return gapsSeen_; }
+    /** ★ CHARACTERISATION — the designed responses, evaluated from the actual taps (tests + the
+     *  report): |H| of the whole complex front end at `hz` from the carrier, and of the multiplex
+     *  path (discriminator sinc x the 2:1 equaliser) at baseband `hz`. 1.0 = flat. */
+    double channelGain(double hz) const;
+    double mpxGain(double hz) const;
+
+    /** The published figures. Scalars are refreshed every processed chunk; the eye grids and the
+     *  MPX spectrum at the panel's 6 Hz, with `gridSeq` bumped each time. */
+    struct Out {
+        bool  valid = false;             // anything measured since the last restart
+        float pilotKHz = 0.0f;
+        float rdsAvgKHz = -1.0f, rdsPeakKHz = -1.0f, rdsRawKHz = -1.0f;
+        float phaseDeg = -1.0f, coherence = 0.0f, driftDegPerSec = 0.0f;
+        float phaseSignedDeg = -999.0f;  // ★ the same, signed (−90, +90]; −999 = none
+        /** ★ LEFT and RIGHT peak deviation, kHz — what each channel alone puts on the carrier, the robust peak of
+         *  the last second (2026-10-10, Stuart: L/R meters, "especially useful on distorted stations"). −1 = none
+         *  (not tracking a pilot: no stereo to split). See MpxMeasure::lrMeter_. */
+        float lDevKHz = -1.0f, rDevKHz = -1.0f;
+        float lrNoiseKHz = 0.0f;   // σ_L the L/R figures had removed (bench only)
+        float eyeDevKHz = 0.0f, eyeBandKHz[3] = { 0, 0, 0 };
+        float mpxDevKHz = 0.0f, mpxDevAvgKHz = 0.0f, mpxDevHoldKHz = 0.0f, mpxDevNoiseKHz = 0.0f;
+        float mpxPowerDb = 0.0f, mpxPowerSecs = 0.0f;   // BS.412 — see devWinP_
+        float snrDb = 0.0f; bool snrOk = false;
+        float multipath = 0.0f; bool multipathOk = false;
+        float multipathRaw = 0.0f;       // before the noise floor is removed — for re-deriving kMpDepth
+        unsigned gridSeq = 0;
+    };
+    /** Copy the latest figures. The grids are copied only when `gridSeq` differs from `haveSeq`
+     *  (then updated) — they are 14 kB and change six times a second. */
+    void snapshot(Out& o, std::vector<unsigned char>* eye3, int& eyeW, std::vector<float>* mpx,
+                  unsigned& haveSeq);
+
+    /** The measurement demod's RDS guard-band noise correction (see RdsDemod::setNoiseCorrection). */
+    void setNoiseCorrection(bool on) { noiseCorr_.store(on, std::memory_order_relaxed); }
+
+private:
+    // ── the worker ──
+    static constexpr int kQ = 6;                     // blocks in flight; a full queue DROPS
+    /** ★ The least a queued block may hold, in seconds — the feeder accumulates the radio's blocks to
+     *  this first, so kQ means time and not a callback count (see feed()). */
+    static constexpr double kMinBlockSec = 0.02;
+    std::thread thr_;
+    std::mutex qM_;
+    std::condition_variable qCv_, qIdleCv_;
+    std::vector<cf32> q_[kQ];
+    int  qN_[kQ] = {};
+    unsigned qGen_[kQ] = {};
+    bool qGap_[kQ] = {};
+    int  qHead_ = 0, qCount_ = 0;
+    bool qStop_ = false, running_ = false, threadedWant_ = true;
+    bool gapPending_ = false;                        // a block was dropped before the next one queued
+    bool draining_ = false;                          // dropping until the queue is half empty — see feed()
+    std::atomic<bool> blocking_{false};
+    std::atomic<unsigned> dropped_{0};
+    std::vector<cf32> work_;
+    unsigned spareGen_ = 0;                          // the measurement spare_ is accumulating for
+    bool spareGap_ = false;                          // spare_ begins just after a hole
+    void enqueue_();                                 // spare_ -> the queue (or dropped); feeder side
+    void startWorker_();
+    void process_(const cf32* iq, int n, unsigned gen, bool gap);   // worker (or inline) side
+
+    // ── front end: capture rate -> kChanRate ──
+    double inRate_ = 0.0, fs1_ = 0.0, rc_ = 0.0;
+    bool built_ = false;
+    /** ★★ THE INSTRUMENT'S OWN DECIMATING FIR — FirDecimator / RealFir's exact arithmetic, two
+     *  outputs per pass so each tap is loaded once for both (dotCplx2 / dotReal2 in
+     *  simd_internal.h). Bit-identical output, so no figure and no calibration can move; it exists
+     *  only because this path is load-bound on the A53. See mpxmeasure.cpp. */
+    template <typename T> struct PairDec {
+        PairDec(const std::vector<float>& taps, int decim);
+        int process(const T* in, int n, T* out);
+        int decim() const { return D_; }
+        int taps() const { return K_; }
+        int maxOut(int n) const { return n / D_ + 1; }
+        void reset();
+        std::vector<float> rtaps_;                   // reversed taps
+        std::vector<T> buf_;                         // [K-1 history][block]
+        int D_, phase_, K_;
+    };
+    std::vector<std::unique_ptr<PairDec<cf32>>> decs_;
+    // Complex rational resampler (L up, M down) whose prototype IS the flat channel filter.
+    int rsL_ = 1, rsM_ = 1, rsK_ = 1;                // K taps per polyphase branch
+    std::vector<float> rsTaps_;                      // L branches x K, reversed per branch
+    std::vector<cf32> rsBuf_;                        // [K-1 history][block]
+    long long rsT_ = 0;                              // next output, in 1/L input samples, from block start
+    std::vector<cf32> fe0_, fe1_, chanQ_;            // ping-pong + the channel samples awaiting a chunk
+    int resample_(const cf32* in, int n, std::vector<cf32>& out);
+
+    // ── back end, per fixed chunk ──
+    static constexpr int kChunk = 3840;              // 10 ms at 384 kS/s — every smoother's clock
+    unsigned gen_ = ~0u;
+    std::atomic<bool> noiseCorr_{true};
+    FmDemod fm_{1.0f};
+    DcBlocker dc_;
+    std::unique_ptr<PairDec<float>> dec2_;           // 384k -> 192k, with the discriminator's sinc undone
+    std::vector<float> dec2Taps_, rsProto_;          // kept for channelGain()/mpxGain()
+    std::vector<std::pair<std::vector<float>, double>> stageTaps_;   // each integer stage + its input rate
+    std::vector<float> sincDbCorr_;                  // per MPX-FFT bin, the same correction in dB
+    std::vector<float> mpx384_, mpx_, lmr_, ref57_, ref57q_, bitClk_, lmrQ_;
+    StereoPLL pll_;
+    /** ★ The gear shift (see reset_ / process_): seconds tracked on the wide loop, and whether it has narrowed. */
+    double pllTrackedSec_ = 0.0;
+    bool   pllNarrow_ = false;
+    RdsDemod rds_;
+    MpxNoiseMeter noise_;
+    MultipathMeter multipath_;
+    float snrDb_ = 99.0f; bool snrOk_ = false;
+    float multipathCorr_ = 0.0f; bool multipathOk_ = false;
+    bool  winTainted_ = false;                       // the current deviation window saw a dropped block
+    bool  gridsReady_ = false;                       // the eye maintenance ran this chunk: publish grids
+    double extSettle_ = 0.0;                         // seconds tracked before the panel window opens
+    int   mpxSkip_ = 0;                              // samples to rest before the next MPX spectrum
+    std::vector<cf32> feOut_, spare_;                // resampler output; the feeder's copy buffer
+    /* ★★★ THE MULTIPATH METER'S NOISE FLOOR, FOR THIS PATH. The envelope of a noisy signal wobbles
+     *  with no reflection at all, and how much depends on how much noise the CHANNEL admits — so the
+     *  listener's table (measured on its own, narrower channel) does not transfer. Re-measured the
+     *  same way, on this path: FM plus white noise, NO echo, depth read against the S/N it reports
+     *  (test-mpx-measure --multipath). Re-read it whenever kPassHz/kStopHz change.
+     *  ★ Measured 2026-09-29 at 3 MS/s (the path is the same at every rate): the S/N meter's clean
+     *    ceiling is 36.0 dB here (34.3 on the listener's path), and past about −2 dB the pilot is
+     *    gone and the depth saturates near 0.214 (0.241 on the listener's narrower channel). */
+    static constexpr int kMpN = 8;
+    static constexpr float kMpSnr[kMpN]   = { 36.0f, 34.2f, 30.5f, 25.4f, 19.5f, 10.5f, 0.7f, -15.0f };
+    static constexpr float kMpDepth[kMpN] = { 0.0001f, 0.023f, 0.052f, 0.095f, 0.126f, 0.157f, 0.185f, 0.214f };
+    void reset_();
+    void chunk_(const cf32* ch, int n);
+    void eyeAndDeviation_(const float* x, int n, bool hold);
+    /* ★ L/R meters (lrMeter_): mono and L-R through steep 15 kHz low-passes (8th-order Butterworth — the pilot 33 dB
+     *  down), L = M + S, R = M − S in composite units ×75 = kHz. Each 50 ms window's 99.5th percentile (a histogram,
+     *  0–150 kHz in 0.5 kHz bins), the last second's highest window published. */
+    void lrMeter_(const float* x, const float* lmr, const float* lmrQ, int n, bool hold);
+    /* ★★ A LINEAR-PHASE FIR, NOT AN IIR (2026-10-10). The 8th-order Butterworth (+ a 19 kHz trap) read sine tones to 0.6 %
+     *  but a hard-clipped, 15 kHz band-limited programme +11.5 % HIGH: its phase near the corner re-shapes an already
+     *  band-limited waveform and adds overshoot that was never transmitted — Heart read L = R = 74 kHz under a 74 kHz
+     *  total (Stuart's screenshot). A symmetric FIR adds none: flat to 15 kHz, ≥ 60 dB down by 18.5 kHz (the pilot gone
+     *  with no trap), evaluated on every 2nd sample (96 kHz). */
+    std::vector<float> lrTaps_, lrHistM_, lrHistS_, lrHistQ_;
+    int lrPos_ = 0, lrPhase_ = 0;
+    double lrFs_ = 0.0;
+    int lrWinN_ = 0, lrWinCnt_ = 0;
+    std::vector<uint32_t> lrHist_[2];
+    std::vector<float> lrWinPk_[2];      // the last 20 windows (1 s), per channel
+    int lrWinHead_ = 0, lrWinFill_ = 0;
+    float lrPub_[2] = { -1.0f, -1.0f };
+    /** ★★★ THE L/R NOISE, MEASURED, NOT GUESSED (2026-10-10). Stuart: on a weaker station (Flex, 96.1) L 96 / R 90 under an
+     *  84 kHz total — impossible, since each channel's share of the carrier is part of the total. The deviation figure takes
+     *  its noise out ("4 kHz noise removed"); these took none, and they carry MORE: L = M + S, and S is the 38 kHz
+     *  subcarrier brought down to audio, so it holds FM's triangular (∝ f²) noise from 23–53 kHz.
+     *  ★★ WHY NOT THE DEVIATION'S 80 kHz GUARD BAND. Scaled by the f² law it predicted σ_L 3.1 kHz on a recording of Flex;
+     *     the excess needed ~6. The real channel is not flat out at 80 kHz, so that band under-reads what sits at 38.
+     *  ★★★ SO IT IS MEASURED WHERE IT LIVES: THE QUADRATURE OF THE 38 kHz SUBCARRIER. A broadcast's L−R is all in phase with
+     *     the pilot; the detector at 90° (StereoPLL lmrQ) therefore carries only noise and distortion, folded from both sides
+     *     of 38 kHz exactly as they fold into L−R. Through the SAME FIR (the pilot lands at 19 kHz there and only the FIR's
+     *     60 dB keeps it out), evaluated on every 8th output — a power needs no more — and any programme leaking in through a
+     *     small carrier phase error regressed out against the in-phase output, so a clean wide-stereo station is not
+     *     mistaken for a noisy one. σ²_L = σ²_S (1 + K_M/K_S), the main channel's small share from the f² law (lrNoiseKM_).
+     *  ★ The removal is fitted on the bench for THIS statistic (see kLrNoiseA/B/C in mpxmeasure.cpp: the lift is a function of σ/A, solved for A). */
+    double lrNoiseKM_ = 0.0;             // K_M / K_S for this FIR — the main channel's noise as a share of the subcarrier's
+    int lrQPhase_ = 0;                   // every 8th evaluated sample feeds the quadrature power
+    double lrQQ_ = 0.0, lrQI_ = 0.0, lrII_ = 0.0; int lrQN_ = 0;   // this window's sums
+    double lrSigS2_ = -1.0;              // σ²_S, smoothed over ~1 s (−1 = none yet)
+    float lrSigKHz_ = 0.0f;              // σ_L last used, kHz — for the bench (Out::lrNoiseKHz), not the wire
+    /** ★★★ CHUNKS LEFT IN THE HOLD AFTER A HOLE. A dropped block splices two stretches of signal
+     *  that were never adjacent: the carrier phase jumps, the discriminator emits a spike up to half
+     *  the sample rate, and every filter rings with it. Measured through, that spike was a WRONG
+     *  figure, not a late one — the S/N and multipath smoothers attack fast and decay slowly, so one
+     *  splice read as a dip in S/N and a burst of multipath for a second or more, and the pilot
+     *  loop's slip dented the deviation and phase. So for kGapHoldSec after a hole every filter and
+     *  the pilot loop keep running (to flush it) while nothing accumulates and nothing is published:
+     *  the panel shows the figures from before the hole, a little late.
+     *  ★ 60 ms, MEASURED (test-mpx-measure, holes in the stream): with the pilot loop's own lock
+     *    metric held for 40 ms (StereoPLL::noteGap) every figure matches the hole-free run from
+     *    20 ms up; without that, the pilot needed 250 ms. Longer costs availability for nothing —
+     *    a worker dropping a third of its blocks must still publish. */
+    static constexpr double kGapHoldSec = 0.06;
+    int   holdChunks_ = 0;
+    unsigned gapsSeen_ = 0;
+    void mpxSpectrum_(const float* x384, int n);
+    void panelAverage_(double dt);
+    void publish_(bool grids);
+
+    // ── published ──
+    std::mutex outM_;
+    Out out_;
+    std::vector<unsigned char> pubEye_[3];
+    std::vector<float> pubMpx_;
+
+    /* ════ Everything below MOVED HERE UNCHANGED from RxPipeline (2026-09-29) — the eye, the MPX
+     *  deviation meter, the panel's 1.5 s averages and the MPX spectrum. Their notes still say
+     *  "chFs_" and "demodBuf_" in places: read those as this class's kMpxRate and multiplex. ════ */
+    // ── The composite eye (see Callbacks::RdsExt::eye) ──────────────────────────────────────
+    /** ★★★ 96x48 PER COMPONENT — RESOLUTION IS LIMITED BY THE WIRE, NOT THE CPU.
+     *  Stuart, 2026-09-13: "you could increase the resolution if you wanted, it will use less CPU
+     *  than DAB which the Xcover can handle with ease" — correct, and the eye measured 0.3 % of a
+     *  core for one band. What actually constrained it was BYTES: this shares a socket with the
+     *  spectrum stream, and 96x48x3 sent raw would be ~83 KB/s against the waterfall's own needs.
+     *  ★★ So the grids are RUN-LENGTH ENCODED instead of shrunk. An eye grid is mostly empty, so
+     *  the zeros compress hard and the picture is paid for out of the empty space rather than out
+     *  of its own detail. See the encoder in local_sdr_shim.cpp. */
+    /** ★★★ THE GRID IS 96 COLUMNS, FIXED — AND IT WAS BRIEFLY SIZED TO THE CHANNEL RATE, WHICH
+     *  WAS A MISTAKE (5.5.7/5.5.8). The reasoning was that a sweep spans two pilot cycles and so
+     *  carries only chFs_/9500 samples (~32 on a 300 kHz channel), and that asking for more columns
+     *  than that leaves most of them empty. That is true of ONE sweep and irrelevant to the plot: it
+     *  is a persistence display, ~14000 sweeps fall inside its 1.5 s window, and the sample phase
+     *  drifts across every column because chFs_ is not a multiple of 9.5 kHz. What the sizing
+     *  actually did was cut the grid to 30 columns on both the RSP1A and the V4, painting the
+     *  pilot as eight fat blocks per cycle — Stuart, 2026-09-14: "composite eye is now really low
+     *  resolution". Measured on the wire, not inferred: eyeW=30 from both boxes.
+     *  ★★ RESOLUTION NOW COMES FROM SPLATTING, NOT FROM MORE CELLS. Each sample is deposited into
+     *  the four cells around its exact (x, y) with bilinear weights, so the grid carries sub-cell
+     *  position and the client's bilinear upscale reconstructs a smooth trace from it. Four adds
+     *  per band per sample instead of one; measured, not guessed — see bench_eye.
+     *  ★ kEyeWMax bounds the allocation; eyeW_ is what is sent, and the wire carries it. */
+    // (kEyeWMax / kEyeH are declared in the public section — the pipeline sizes its copies by them.)
+    int eyeW_ = kEyeWMax;
+    /** ★★★ THE EYE IS SPLIT INTO ITS THREE COHERENT COMPONENTS so the plot can be drawn in three
+     *  colours ADDITIVELY — the same composite picture as before, with the colour saying what is
+     *  making each part of it. Stuart, 2026-09-13: "so it looks the same as it does now, just made
+     *  up of the 3 component colours", and "if you see little green speckles you know the RDS is
+     *  getting scattered, but a strong amber line is good stereo and a strong red line is good
+     *  pilot". That is the real value: one plot, three simultaneous verdicts.
+     *  ★ Index 0 = pilot (19 kHz), 1 = stereo L-R (38 kHz), 2 = RDS (57 kHz). */
+    // (kEyeBands: public, above.)
+    std::vector<float>         eyeAcc_[kEyeBands];   // intensity, decayed each block = persistence
+    std::vector<unsigned char> eyeOut_[kEyeBands];   // the same grids scaled to 0..255 for the wire
+    float                      eyePeak_ = 0.0f;      // ONE peak for all three: they share an axis
+    float                      eyeBmxSm_[kEyeBands] = { 0.0f, 0.0f, 0.0f };   // smoothed brightness reference per band
+    /** ★★★ EACH BAND ON ITS OWN VERTICAL SCALE, STRENGTH IN THE BRIGHTNESS. A shared axis drew
+     *  whichever component was loudest at full height and squashed the rest into the centre —
+     *  on a strong-stereo station the pilot was a near-white line and the RDS invisible.
+     *  Stuart, 2026-09-14: "keep the box and zoom level the same size then make the waveform
+     *  grow to the edge of the box and then increase the intensity so it indicates the
+     *  strength, that way it will also preserve the pilot view". So each band tracks its own
+     *  peak (2 s decay) and fills the box with it; its brightness is scaled by its strength
+     *  relative to the strongest band, floored so a weak one stays readable. */
+    float                      eyeBandPk_[kEyeBands] = { 0.0f, 0.0f, 0.0f };   // per-band peak, decayed in time
+    float                      eyeHpGain_[kEyeBands] = { 1.0f, 1.0f, 1.0f };   // |H_hp| at 19/38/57 kHz, to report true kHz
+    /** ★★★ THE GRID WORK IS A DISPLAY COST, NOT AN AUDIO COST — DO IT AT THE FRAME RATE.
+     *  Accumulating samples has to happen every block, but DECAYING, scanning for the maximum and
+     *  converting to bytes are needed once per frame SENT. Doing all three every audio block over
+     *  13824 cells took a listener to 110 % of a core and dropped audio (Stuart, 2026-09-13) —
+     *  about twenty-five times the work required. This counts samples so the maintenance runs at
+     *  ~12 Hz, comfortably ahead of the 6 Hz the frames actually go out at. */
+    double                     eyeSince_ = 0.0;      // samples since the last grid maintenance
+    /** ★★★ THREE FIGURES FROM ONE 50 ms WINDOW ARRAY — PEAK, AVERAGE, HOLD. A modulation monitor,
+     *  not a sample of whatever the last block happened to contain.
+     *
+     *  ★★★ THE HISTORY MATTERS, BECAUSE THIS NOTE ITSELF WAS THE BUG. It first shipped with one
+     *  value driving both the bar and the hold, and on speech it swung 39 -> 74 kHz syllable to
+     *  syllable, which is unreadable (Stuart, 2026-09-13: "going up and down like a yoyo ... looks
+     *  like it needs the same smoothing as the rest of the box"). The fix made mpxDevSm_ a
+     *  SYMMETRIC 1.5 s average — and THIS COMMENT WAS NOT UPDATED. It went on claiming a fast
+     *  attack for weeks, so every audit of the source concluded the meter was already a peak
+     *  meter and looked elsewhere, while an average was being published as peak deviation. It
+     *  took two outside testers contradicting each other to find it (2026-09-25): within 1 kHz of
+     *  MPX Tool on processed programme, ~half the true peak on classical and speech. Both reports
+     *  were correct; only the averaging explains both. ★ ONE RULE, TWO READERS — and here the
+     *  stale reader was the DESIGN NOTE. If you change the ballistics, change these lines.
+     *
+     *  ★★ mpxDevSm_  — the BAR. Instant attack, ~0.9 s decay. A true peak: a peak that arrives is
+     *     published at once. Movement here is information, and a bar is readable while it moves
+     *     because you read its extent.
+     *  ★★ mpxDevAvg_ — the STEADY figure beside it. The 1.5 s symmetric average, on the same clock
+     *     as pilotDev, rdsDev and the eye, so the panel can still be read together
+     *     [[panel_readouts_need_one_clock]]. This is the number Stuart asked for and the one
+     *     tgcfabian validated against MPX Tool; it is relabelled here, never removed.
+     *  ★★ mpxDevHold_ — the DIGITS. Instant attack, then a 3 s DWELL: FLAT between steps, never a
+     *     decay. Stuart, 2026-09-25: "if it is bouncing up and down like a yoyo then the number
+     *     looks like a stopwatch, how do you read that?" — and, of the first attempt at this,
+     *     "deviation now changes far too quick I cannot see it to read it". An exponential decay
+     *     IS a continuously changing number, repainted at the frame rate; only a dwell holds.
+     *     ★ A peak HIGHER than the displayed figure still appears at once — an overmodulation
+     *       that waited 3 s would be the one failure this instrument must not have.
+     *
+     *  ★ PIRA's analysers take a 50 ms window 20x/s and publish MAX, AVE and MIN. Our window is
+     *    already exactly theirs; we simply used to publish the AVE alone. */
+    /** ★★★ AND IT MUST BE BAND-LIMITED FIRST. Taking the peak of the raw demodulator output
+     *  across the WHOLE channel counts everything above the composite — noise and filter ringing
+     *  — as deviation, which inflates it badly: Heart 96.6 at 59 dB SNR and 32 dB MPX S/N read
+     *  "106 kHz peak, OVERMODULATED" when nothing legitimate can exceed 75 (Stuart, 2026-09-13).
+     *  The PILOT reads correctly at the same moment because it is measured COHERENTLY and
+     *  ignores noise; a broadband peak cannot. Three cascaded one-poles at 110 kHz keep the
+     *  composite and drop what is above it. */
+    double                     mpxDevSettle_ = 0.0;  // seconds since retune; the transient is not the station
+    float                      mpxDevSm_ = 0.0f;     // the BAR, a true peak — see RdsExt::mpxDevKHz
+    float                      mpxDevAvg_ = 0.0f;    // the steady figure beside it — RdsExt::mpxDevAvgKHz
+    float                      mpxDevHold_ = 0.0f;   // the DIGITS — a DWELLING peak hold, RdsExt::mpxDevHoldKHz
+    /** ★★ The dwell's own accumulator and clock. The displayed hold is the maximum of the window
+     *  that just closed, held FLAT until the next one closes — a DECAYING "hold" is a number that
+     *  cannot be read (see the dwell note in pipeline.cpp). */
+    float                      mpxDevDwellMax_ = 0.0f;
+    double                     mpxDevDwellT_ = 0.0;
+
+    /** ★★★ TWO SECTIONS PER BAND, NOT ONE. A single 2-pole band-pass wide enough for the L-R
+     *  sidebands (23-53 kHz) has skirts gentle enough to pass a great deal of the 19 kHz PILOT,
+     *  so the stereo trace drew the pilot's own sine and the two colours added to white — the
+     *  plot looked like one bleached waveform instead of three components (seen on air,
+     *  2026-09-13). Cascading a second section steepens the skirts and separates them, which is
+     *  the entire point of colouring the bands in the first place. Six biquads at the channel
+     *  rate is nothing next to the FFT beside it. */
+    EyeBiquad eyeBand_[kEyeBands][2];
+    double    eyeBandFs_ = 0.0;                      // what they were designed for
+    /** ★★★ 6th-ORDER BUTTERWORTH AT 66 kHz, NOT THREE ONE-POLES AT 110. The one-poles were
+     *  −1.5 dB at 38 kHz and −2.7 dB at 53 — they shaved the L−R sidebands off the peak they
+     *  were measuring — while passing 1.2–1.9x the noise power of an ideal 66 kHz wall (computed
+     *  against FM's triangular noise spectrum, 2026-09-14). Three biquads are flat to −0.3 dB at
+     *  53 kHz and pass 1.1x. 66 kHz is what MPXtool measures with, so the two agree by design. */
+    EyeBiquad mpxLp_[3];
+    double    mpxLpFs_ = 0.0;                        // what mpxLp_ and mpxGuard_ were designed for
+    /** ★★★ THE STATISTIC IS THE MAXIMUM OVER A FIXED 50 ms WINDOW, NOT OVER WHATEVER BLOCK THE
+     *  RADIO HANDED US. It was the per-block maximum, and the block is the radio's business:
+     *  168 samples from an RTL at 2.4 MS/s, something else again from an SDRplay. Simulated on the
+     *  same 75 kHz composite, an average of 10 ms maxima reads 63 kHz and an average of
+     *  168-sample maxima reads 55 — two radios on one station gave two answers, and neither was
+     *  the deviation. A window measured in TIME is the same instrument on every radio. */
+    int    devWinN_   = 0;                           // samples per window (chFs_ * 0.05)
+    int    devWinCnt_ = 0;
+    /** ★★★ THE 99.97th PERCENTILE OF |LP| IN THE WINDOW, NOT ITS MAXIMUM. Below the FM threshold
+     *  the discriminator's noise stops being Gaussian and becomes CLICKS — a 2π phase slip is a
+     *  spike of most of full scale, a few samples wide after the 66 kHz low-pass — and a maximum
+     *  reports the tallest click in the window as deviation, which no noise-power subtraction can
+     *  undo (bench: +17 kHz left at 7 dB in-channel CNR with the max). Ignoring the top 0.03 % of
+     *  samples — 5 of a 50 ms window — drops a few clicks per window and nothing else: a
+     *  processed composite sits at its peak for far more than that. Bench, spiky multi-tone:
+     *  +2.1/+3.6/+8.5 kHz at 13/9/7 dB in-channel CNR against the max's +2.5/+6.7/+17, for
+     *  4 kHz under the max on a clean spiky signal and ~0 on a processed one. Skipping 0.1 %
+     *  held to +1.9 at 9 dB but sat 8 kHz under the max, which would move tgcfabian's six exact
+     *  stations. A 512-bin histogram of |x| makes it one increment per sample and a short walk
+     *  per window. */
+    static constexpr int kDevHistN = 512;            // bins over 0..1.28 of full scale (0.19 kHz each)
+    std::vector<uint32_t> devHist_;                  // the window's histogram of |LP(x)|
+    double devWinGp_  = 0.0;                         // running guard-band power in this window
+    /** ★★★ MPX POWER (ITU-R BS.412) — the mean POWER of the whole composite over a rolling 60 s, in dB
+     *  against a sine of ±19 kHz peak deviation (0 dBr). Asked for 2026-10-02 as a second figure to set
+     *  against MPXtool's "Power" column: a peak can disagree for reasons of detector ballistics, an
+     *  average power cannot, so if both agree the scale is right.
+     *  ★ Measured on `d` — the same 66 kHz-band-limited composite the deviation meter reads — so it is the
+     *    COMPLETE multiplex as BS.412 defines it: audio, pilot, L−R and RDS (57 kHz is inside the band).
+     *    SCA above 66 kHz is not, which on a broadcast station is nothing.
+     *  ★ Power is ADDITIVE, so the measured noise power (σ² in the same band, see mpxDevNoise_) is simply
+     *    subtracted — unless the guard band holds a neighbour, the same verdict the deviation uses.
+     *  ★ A TRUE rolling mean: one slot per 50 ms window (Σd²/n and its duration), 1200 slots = 60 s.
+     *    A held, tainted or settling window is not a slot. Published from 5 s in, with the seconds it
+     *    covers, so "(24 s)" says how much of the minute is behind the number. */
+    double devWinP_   = 0.0;                         // Σ d² in this window
+    static constexpr int kPowSlots = 1200;
+    std::vector<float> powMean_, powDt_;             // per-window mean power and its duration
+    int    powHead_ = 0, powN_ = 0;
+    double powSumPdt_ = 0.0, powSumDt_ = 0.0;        // Σ mean·dt and Σ dt over the slots held
+    float  mpxPowerDb_ = 0.0f, mpxPowerSecs_ = 0.0f; // what publish_ hands out (secs 0 = none yet)
+    /** ★★★ THE NOISE IS MEASURED, THEN REMOVED IN QUADRATURE. The maximum of signal+noise is
+     *  biased high, and tgcfabian's 12-station MPXtool dataset showed the bias tracking received
+     *  level: exact above −60 dBFS, +19 and +24 kHz at −70 — two compliant stations reported as
+     *  overmodulated. Simulated with the real statistic the bias fits sqrt(P² + (c·σ)²) − P with
+     *  c ≈ 4.5 across processing styles and S/N, NOT a linear c·σ (it grows with σ²; at 0.75 kHz
+     *  rms it is 0.1 kHz, at 7.5 it is 11).
+     *  ★★ σ comes from a GUARD BAND at 80 kHz where nothing is broadcast, folded through the
+     *  triangular (∝ f²) noise law and both filters' responses: σ² = P_guard · K / G, where K and
+     *  G are ∫ f²|H|² df for the measurement low-pass and the guard band-pass, computed
+     *  numerically from the digital filters at design time. No fitted constant except c. */
+    EyeBiquad mpxGuard_[3];                          // band-pass at 80 kHz, Q 12, three sections
+    float  devNoiseK_  = 0.0f;                       // K/G — 0 when the guard band is off the channel
+    float  mpxNoiseSm_ = 0.0f;                       // guard power, smoothed on the panel's clock
+    float  mpxDevNoise_ = 0.0f;                      // σ in the measurement band, ±1 = ±75 kHz
+    float  mpxDevOut_  = 0.0f;                       // the corrected PEAK the wire gets (the bar)
+    float  mpxDevAvgOut_ = 0.0f;                     // the corrected AVERAGE the wire gets (beside it)
+    // ★★★ THE EYE IS TAKEN ABOVE THE AUDIO. L+R has no fixed relationship to the pilot, so
+    //     folding the FULL composite onto the pilot phase smears the audio into a featureless
+    //     band and buries the three things that ARE coherent with the trigger — the 19 kHz
+    //     pilot, the 38 kHz L-R sidebands and 57 kHz RDS. Three cascaded one-pole high-passes
+    //     at 15 kHz leave the pilot at about half amplitude while cutting 5 kHz audio by 30x,
+    //     which is what turns the band back into a braid. DISPLAY ONLY: this filters a copy,
+    //     never demodBuf_, so audio and every other measurement are untouched.
+    float eyeHpA_ = 0.0f;                          // one-pole coefficient for the cascade
+    float eyeHp1_ = 0.0f, eyeHp2_ = 0.0f, eyeHp3_ = 0.0f;   // the three low-pass states
+    // ★ No filtered copy any more: high-pass, bands, deviation and fold run in ONE pass per
+    //   sample (see the eye block in pipeline.cpp) — five sweeps over the block became one.
+
+    /* ★ The advanced-RDS panel's common observation window — see the note where these are
+     *   filled. Every scalar the panel shows is averaged over the same 1.5 s so that one frame
+     *   describes one interval rather than a mosaic of several. */
+    bool  extAvgInit_  = false;
+    float extPilotDev_ = 0.0f;
+    float extRdsDev_   = 0.0f;
+    /* ★ The uncorrected twin of extRdsDev_, same coefficient, same sentinel — the control arm
+     *  for the 16 % deficit. See RdsDemod::rdsDeviationRawKHz(). Diagnostic only. */
+    float extRdsDevRaw_ = 0.0f;
+    float extCoh_      = 0.0f;
+    float extDrift_    = 0.0f;
+    int   extRdsBad_   = 0;   // consecutive unmeasurable RDS ticks
+
+    // MPX spectrum for the Advanced RDS panel. Only computed while somebody is looking at
+    // it — an extra FFT per block otherwise buys nothing.
+    std::unique_ptr<RealFFT> mpxFft_;
+    std::vector<float> mpxWin_, mpxIn_, mpxDb_, mpxOut_;
+    std::vector<float> mpxAcc_;      // fills across blocks — see the note in pipeline.cpp
+    int mpxAccN_ = 0;
+};
+
+
+// ── RxPipeline (the native engine) ───────────────────────────────────────--
+// The complete IQ -> {spectrum, audio} chain that the shim's "Local Hardware
+// (Native)" path runs, replacing the SDR++ Brown graph. Feed it raw IQ from the
+// same source the shim already has (USB/rtl_tcp); it calls back with fftshifted
+// spectrum dB rows and exact-48 kHz mono PCM. Phase 2 supports AM; more modes
+// land in later phases behind the same interface.
+class RxPipeline {
+public:
+    enum class Mode { AM, SSB_USB, SSB_LSB, CW, NFM, WFM /* mono; stereo+RDS later */ };
+    /** ★★★ THE NARROWEST WFM PASSBAND (total width, both sides). setTune() clamps to it, and it
+     *  is the bottom edge of WFM's width ladder (chainBand in pipeline.cpp).
+     *  ★ Why 40 kHz: a broadcast carrier swings ±75 kHz, and the narrowest IF anyone listens to
+     *    broadcast FM through is the FM-DXer's ~55-56 kHz (TEF668x, XDR-F1HD). 40 kHz sits below
+     *    that, so no real setting is touched; under it the discriminator is producing distortion,
+     *    not audio. The web and app sliders run to 0, so this is reachable by a drag.
+     *  ★★ THE CLAMP IS NOT THE CPU FIX — the ladder edge is. See chainBand(). */
+    static constexpr double kWfmMinBwHz = 40000.0;
+    /** ★★★ THE WIDEST PASSBAND EACH MODE WILL BUILD (total width, both sides). setTune() clamps
+     *  to it, so no request — a hostile client, a bookmark from another receiver, a typed width, a
+     *  `bandwidthLow/High` pair a long way apart — can build a chain dearer than the widest one a
+     *  client slider can reach.
+     *  ★★ MEASURED, NOT ASSUMED (vibeserver/test-passband-cost.cpp, 2026-09-29): nothing clamped
+     *     the TOP, and the cost of a width past the sliders is not linear. USB at 500 kHz rebuilt
+     *     the Weaver pair at the full capture rate — 55x its default cost at 2.4 MS/s; CW 45x; WFM
+     *     at 1 MHz 6x; AM and NFM at 500 kHz 6-8x. The per-listener path clamped nothing at all
+     *     (the shared one only to 0.8 x the sample rate, which is exactly where USB is dearest).
+     *  ★ The figures: the top of each chainBand() ladder for AM, NFM and SSB/CW — which already
+     *    clears every client slider (web BW_EDGE_MAX, app maxBandwidth) with a band to spare — and
+     *    the sliders' own ±250 kHz for WFM (its ladder ran on to 800 kHz, 3.5x the default; it now
+     *    stops here). */
+    static constexpr double kSsbMaxBwHz = 12000.0;    // USB, LSB and CW
+    static constexpr double kAmMaxBwHz  = 48000.0;
+    static constexpr double kNfmMaxBwHz = 64000.0;
+    static constexpr double kWfmMaxBwHz = 500000.0;
+    static double maxBwHz(Mode m) {
+        switch (m) {
+            case Mode::AM:  return kAmMaxBwHz;
+            case Mode::NFM: return kNfmMaxBwHz;
+            case Mode::WFM: return kWfmMaxBwHz;
+            case Mode::SSB_USB: case Mode::SSB_LSB: case Mode::CW: break;
+        }
+        return kSsbMaxBwHz;
+    }
+    /** The width setTune() will actually build for `bwHz` in mode `m` — WFM's floor, every mode's
+     *  ceiling. ★ Not a number (NaN, a width <= 0) is the ceiling too: strtod reads "nan" and
+     *  "inf" happily, NaN slips through every std::min/std::max, and a NaN Weaver sub-carrier is
+     *  silence for good. Callers that report the width back (the shim's vfoBwHz, a per-listener
+     *  channel) use this so the figure they state is the one running. */
+    static double clampBwHz(Mode m, double bwHz) {
+        const double hi = maxBwHz(m);
+        if (!(bwHz > 0.0) || !std::isfinite(bwHz)) return hi;
+        if (m == Mode::WFM && bwHz < kWfmMinBwHz) return kWfmMinBwHz;
+        return bwHz > hi ? hi : bwHz;
+    }
+    /** MPX spectrum geometry — DC to 100 kHz, which covers L+R, pilot, L-R and RDS with a
+     *  little room above for anything unusual a station is carrying. */
+    static constexpr int    kMpxFft  = 1024;
+    static constexpr int    kMpxBins = 128;
+    static constexpr double kMpxSpanHz = 100000.0;
+
+    struct Callbacks {
+        void* ctx = nullptr;
+        // fftshifted dB row, length == fftSize (bin 0 = -fs/2, fftSize/2 = DC).
+        void (*spectrum)(void* ctx, const float* dbRow, int bins) = nullptr;
+        /** ★★ THE ZOOM SPECTRUM — honest bins once the view is narrower than the wide FFT can
+         *  resolve. Only fires while setZoomView() has a span set; see ZoomSpectrum. */
+        void (*zoomSpectrum)(void* ctx, const float* dbRow, int bins) = nullptr;
+        // float audio at exactly outRate Hz. channels=1 -> mono (length frames);
+        // channels=2 -> interleaved L,R (length 2*frames). WFM stereo uses 2.
+        void (*audio)(void* ctx, const float* pcm, int frames, int channels, int outRate) = nullptr;
+        // Optional: WFM RDS programme-service name (8 chars) + station PI code.
+        void (*rdsPs)(void* ctx, uint16_t pi, const char* ps8) = nullptr;
+        // Optional: WFM RDS RadioText (up to 64 chars).
+        void (*rdsText)(void* ctx, const char* rt64) = nullptr;
+        // Optional: WFM RDS Extended Country Code (group 1A) → station country.
+        void (*rdsEcc)(void* ctx, uint8_t ecc) = nullptr;
+        // ★ Optional: the station's PI code ALONE, the moment it is confirmed.
+        // PI used to reach the host only as a parameter of rdsPs, so a station whose
+        // name had not yet assembled reported NO IDENTITY AT ALL — even though its PI
+        // had been arriving, error-protected, eleven times a second. On a weak signal
+        // that is the difference between "C06F, Pride Radio, 11 km" and a blank box.
+        void (*rdsPi)(void* ctx, uint16_t pi) = nullptr;
+        // Optional: RDS block error rate, 0-100 (-1 = not enough data yet).
+        void (*rdsBer)(void* ctx, int percent) = nullptr;
+        /** Recovered 57 kHz level relative to the pilot, dB. See subcarrierRelDb(). */
+        void (*rdsSig)(void* ctx, float relDb) = nullptr;
+        /** ★★ THE CAR-STEREO ANNUNCIATORS (2026-10-02): TP, TA (each -1 unknown / 0 / 1) and how many AFs
+         *  the station lists, from the decoder's sticky aggregate — ALWAYS, whenever RDS is decoded, not
+         *  only while Advanced RDS is open (rdsExt is gated on that). On a change only, at most 4×/s. */
+        void (*rdsFlags)(void* ctx, int tp, int ta, int nAf) = nullptr;
+        // ★ The Advanced RDS decoder's payload: the fields we used to discard, plus the
+        // constellation. Only emitted when a client has the decoder OPEN — selecting it IS
+        // the toggle, so nothing here is paid for while nobody is looking.
+        // ★ A STRUCT, not a parameter list. It reached fifteen arguments and every new RDS
+        // field meant editing four signatures in three files — the kind of friction that
+        // quietly argues against adding the next field, which is the opposite of what this
+        // work needs (2026-07-26).
+        struct RdsExt {
+            int pty, tp, ta, ms, di;
+            /** ★★ THE SAME FIELDS UNCONFIRMED — the client's RAW view. LIVE, not sticky: these
+             *  are the last thing seen on air whether or not it passed confirmation, so they
+             *  flicker on a marginal signal, which is exactly the diagnostic. Both sets are
+             *  always sent; which to show is purely the client's choice, so one listener in
+             *  RAW cannot change what anyone else on a shared receiver sees.
+             *  ★ -1 = nothing seen at all yet, same convention as the confirmed fields. */
+            int ptyRaw, tpRaw, taRaw, msRaw, diRaw;
+            int ctMinutes, ctOffsetHalfHours;
+            const int* afKhz; int nAf; int afSeen;
+            /** ★★ EVERY AF GLIMPSED, confirmed or not, with a flag each — so a client can draw the
+             *  LIST with a tick against the ones that have been confirmed, exactly as the FM-DX
+             *  Webserver does, instead of only a bare "3/7". A frequency that keeps appearing
+             *  unconfirmed is the interesting case: it is either a real AF arriving damaged or a
+             *  phantom manufactured by block errors, and only the list shows which frequencies
+             *  they are. */
+            const int* afAllKhz; const unsigned char* afAllOk; int nAfAll;
+            const int* groupCounts; int groupTotal;
+            const char* rtpTitle; const char* rtpArtist; const char* longPs;
+            const char* ptyn; int language;
+            int pinDay, pinHour, pinMinute;
+            const RdsDecoder::Eon* eon; int nEon;
+            const RdsDecoder::Oda* oda; int nOda;
+            const float* constXY; int nPts;
+            float pilotPhaseDeg;
+            float pilotPhaseSignedDeg;        // ★ (−90, +90], −999 = none — pilotPhaseDeg with its sign
+            float lDevKHz, rDevKHz;           // ★ LEFT / RIGHT peak deviation, kHz (−1 = none) — MpxMeasure::lrMeter_
+            float lrNoiseKHz;                 // σ the L/R figures had removed, kHz — the bench reads it; not on the wire
+            float pilotPhaseCoherence;
+            float pilotPhaseDriftDegPerSec;   // >0 = the phase is turning; see the note on it
+            float pilotDevKHz;      // pilot injection, kHz deviation
+            float rdsDevKHz;        // RDS injection, kHz deviation (AVERAGED — see rdsDeviationKHz)
+            /** ★★ The MEASURED PEAK RDS deviation — no assumed crest factor. `rdsDevKHz` beside it
+             *  is the long-standing averaged estimate, kept unchanged so the readings validated
+             *  against Hans's Pira cannot regress. Where they disagree, THIS is the one an
+             *  analyser would agree with. 0 = not measured (draw a dash, never a zero). */
+            float rdsDevPeakKHz;
+            /** ★★ THE UNCORRECTED average, for calibration only — see rdsDeviationRawKHz(). It is
+             *  `rdsDevKHz` with the guard-band subtraction skipped, so the two differ ONLY by that
+             *  subtraction and the difference is directly readable. Equal to `rdsDevKHz` when the
+             *  operator has the guard off. ✗ Not a user-facing figure. */
+            float rdsDevRawKHz;
+            /** ★★ THE MPX SPECTRUM, 0-100 kHz — the view SDRconnect calls "MPX SP" and the
+             *  most analyser-like display there is: L+R at the bottom, the 19 kHz pilot, the
+             *  L-R sidebands around 38 kHz, RDS at 57 kHz, and anything else a station is
+             *  carrying up there. We already compute the MPX for the stereo and RDS
+             *  decoders, so this is one FFT away (Stuart, 2026-07-26).
+             *  dB, one entry per bin, 0 Hz to kMpxSpanHz. */
+            const float* mpx; int nMpx;
+            /** ★★ THE COMPOSITE EYE — the oscillogram the pira.cz MPX photographs show, except
+             *  triggered on the pilot PLL's own phase rather than on a scope's edge detector,
+             *  which is strictly better: the trigger cannot jitter because it IS the recovered
+             *  pilot. Two pilot cycles wide (16 divides by 2, so the cycle counter's wrap
+             *  cannot misalign a sweep), every composite sample folded onto that span and
+             *  accumulated into an intensity histogram so PERSISTENCE is free and the wire cost
+             *  is one small byte grid instead of thousands of sample pairs.
+             *  Row 0 is the TOP (+peak). eyeDevKHz is what full scale currently represents, so
+             *  the plot can autoscale and still say what it is showing. */
+            /** Three grids, one per component: [0] pilot 19 kHz, [1] stereo L-R 38 kHz,
+             *  [2] RDS 57 kHz. Drawn ADDITIVELY they reproduce the composite picture, with the
+             *  colour saying what is making each part of it. All three share one scale. */
+            const unsigned char* eyeBand[3]; int eyeW, eyeH;
+            float eyeDevKHz;
+            /** Per-component deviation, kHz: [0] pilot, [1] stereo L-R, [2] RDS — corrected for the
+             *  eye's 15 kHz high-pass, so the pilot figure agrees with pilotDevKHz. */
+            float eyeBandKHz[3];
+            /** ★★ TOTAL PEAK DEVIATION of the whole composite INCLUDING the audio, in kHz — the
+             *  headline broadcast measurement, and the one this panel was missing. 75 kHz is the
+             *  limit; above it a station is overmodulating. Suggested by tgcfabian, 2026-09-13, and
+             *  it is the number the eye has been DRAWING all along (flattened peaks) while
+             *  nothing reported it. Peak-held with a slow decay so a transient is not missed
+             *  between frames. */
+            float mpxDevKHz;
+            /** ★★★ THE STEADY FIGURE BESIDE THE PEAK — the 1.5 s average of the same window
+             *  maxima. Until 2026-09-25 THIS was what `mpxDevKHz` carried, labelled as peak, which
+             *  is why the meter agreed with MPX Tool on processed programme and read roughly half
+             *  the true peak on classical and speech (see mpxDevAvg_). Sent alongside rather than
+             *  dropped: it is the number Stuart asked for, and the one an engineer compares with a
+             *  station's average modulation. Display as "peak N · avg M kHz". */
+            float mpxDevAvgKHz;
+            /** ★ The PEAK HOLD — a much slower decay, so a brief excursion is still there when
+             *  you look up. ★★ THE DIGITS SHOW THIS, not mpxDevKHz: a true peak moves too fast to
+             *  read as a number ("the number looks like a stopwatch" — Stuart, 2026-09-25). The
+             *  bar follows mpxDevKHz; this is the figure that sits still. */
+            float mpxDevHoldKHz;
+            /** ★ The NOISE the deviation reading had to remove, in kHz rms in its own
+             *  measurement band — see mpxDevNoise_. Zero when the guard band cannot be measured.
+             *  Shown so a corrected reading can say what it corrected for. */
+            float mpxDevNoiseKHz;
+            /** ★★ MPX POWER, ITU-R BS.412 — the composite's mean power over a rolling 60 s in dB
+             *  against a ±19 kHz sine (0 dBr; the regulators' limit, +3 in some countries). The figure
+             *  MPXtool shows as "Power". `mpxPowerSecs` is how many seconds the mean covers (≤ 60);
+             *  0 = not enough yet (under 5 s since the tune), and mpxPowerDb means nothing then. */
+            float mpxPowerDb;
+            float mpxPowerSecs;
+            /** ★★ MPX S/N AND MULTIPATH AS THE INSTRUMENT SEES THEM — from MpxMeasure's fixed, flat
+             *  ±150 kHz path, like every other figure in this struct (2026-09-29). The listener's own
+             *  S/N (what drives the blend, the high-cut and auto bandwidth) is still blendSnrDb().
+             *  snrOk / multipathOk: 1 = meaningful, 0 = no pilot / too noisy to judge. */
+            float mpxSnrDb;
+            int   snrOk;
+            float multipath;
+            int   multipathOk;
+            /** ★ 1 when the measurement fields above came from a running MpxMeasure; 0 while it is
+             *  still starting (they then read as "nothing measured": 0 / -1). */
+            int   measured;
+        };
+        void (*rdsExt)(void* ctx, const RdsExt& x) = nullptr;
+        // Optional: WFM stereo-pilot lock state for the UI stereo indicator.
+        void (*stereo)(void* ctx, bool locked) = nullptr;
+        /** ★ RAW IQ OUT (direct mode): the channel after the decimation cascade, BEFORE any
+         *  demodulation — complex samples at rateHz (= chFs_). Split, not diverted: the demod
+         *  runs on the same buffer afterwards. Only fires while set, so it costs nothing off. */
+        void (*iq)(void* ctx, const cf32* x, int n, double rateHz) = nullptr;
+    };
+
+    // sampleRate = input IQ rate; fftSize = waterfall bins; fftRate = frames/sec;
+    // outRate = audio rate (48000). Safe to call once before feed().
+    void start(double sampleRate, int fftSize, double fftRate, int outRate,
+               const Callbacks& cb);
+    // Tune the demod channel: offsetHz from band centre, mode, channel bandwidth.
+    void setTune(double offsetHz, Mode mode, double bwHz);
+    /** ★★ WHO THIS PIPELINE IS, for its own log lines (the "[pilot]" probe). A server runs several — the shared
+     *  dial, a listener's own channel, a background decoder's VFO — and a line that does not say which one, or on
+     *  what frequency, sends the reader to the wrong station (Lenovo, 2026-10-30). Called only when a line is
+     *  written (at most once a second), on the DSP/demod thread, so it may read the host's atomics; it must not
+     *  take a lock the feeding thread holds. Set before start(); unset = "a pipeline" plus its own offset. */
+    void setLogLabel(std::function<std::string()> f) { std::lock_guard<std::mutex> lk(logLabelMtx_); logLabel_ = std::move(f); }
+    void feed(const cf32* iq, int n);   // raw IQ from the source
+
+    /** ★★★ Channel extraction method. MUST be called before start() and never changed after:
+     *  switching live swaps filter state under a running demodulator. false = Direct (per-client
+     *  DDC, cheapest for one listener), true = Shared (fast convolution, flat cost per listener,
+     *  and only meaningful when the hardware centre is LOCKED). */
+    /** ★★★ RUN THE SPECTRUM AND SKIP THE AUDIO CHAIN ENTIRELY. For DAB, where this pipeline is
+     *  fed only so the waterfall and the spectrum socket keep working — its demodulated audio is
+     *  discarded by the caller, and computing it costs an nco mix plus the whole decimation
+     *  cascade on every sample at the capture rate. See the note at the return in feed(). */
+    void setSpectrumOnly(bool on) { spectrumOnly_.store(on, std::memory_order_relaxed); }
+    bool spectrumOnly() const { return spectrumOnly_.load(std::memory_order_relaxed); }
+    void setSharedChannels(bool shared) { sharedChannels_ = shared; }
+    bool sharedChannels() const { return sharedChannels_; }
+
+    /** Ask for a narrow spectrum view: `offsetHz` from band centre, `spanHz` wide. spanHz <= 0
+     *  turns it off (and costs nothing when off). Thread-safe: applied on the DSP thread. */
+    /** @param rateHz frames/sec WANTED ON THE WIRE. Pass the CLIENT-facing rate, not the engine's
+     *  FFT rate: the engine runs at FFT_AVG x the client rate and the wide path averages that back
+     *  down, so handing the engine rate to a path that does NOT average emits FFT_AVG times too
+     *  many frames (Stuart, 2026-08-02: 40 fps for a requested 20). 0 keeps the previous rate. */
+    void setZoomView(double offsetHz, double spanHz, double rateHz = 0.0);
+    /** Output width of the zoom FFT. MUST match the bin count the client is sent, or the frame
+     *  would be resampled on the way out — reintroducing the interpolation this exists to remove.
+     *  Takes effect on the next view change. */
+    void setZoomLog(ZoomSpectrum::LogFn f) { zoomLog_ = std::move(f); }
+    void setZoomBins(int n) {
+        // ★★★ ONLY ON A REAL CHANGE. This used to mark the DSP dirty unconditionally, and
+        //     updateZoomView() calls it on every pan, zoom and frame-rate message — so each one
+        //     rebuilt the zoom chain, which clears the sample accumulator. Refilling a 16384-sample
+        //     window at the decimated rate takes about HALF A SECOND, so the waterfall simply held
+        //     and then carried on: "a little hold for about 0.5 second" (Stuart, 2026-08-03).
+        //     A setter that marks work dirty when nothing changed is a stall generator.
+        if (n < 64 || n == zoomBins_.load(std::memory_order_relaxed)) return;
+        zoomBins_.store(n, std::memory_order_relaxed);
+        zoomDirty_.store(true, std::memory_order_release);
+    }
+    /** The span actually delivered — decimation is a power of two, so it is the next achievable
+     *  span AT OR ABOVE what was asked for. A caller that assumes otherwise draws the scale wrong. */
+    double zoomSpanHz() const { return zoomSpanOut_.load(std::memory_order_relaxed); }
+    /** ★★ The zoom view is DELIVERING (it has emitted since its last rebuild). The shim lets the wide spectrum through
+     *  until then — Stuart, 2026-10-28: rapid zooming stuttered even on the Lenovo, the feed dipping to 9 fps, because
+     *  each change of decimation left the waterfall with NO frames while the new window filled. */
+    bool zoomPrimed() const { return zoomPrimedOut_.load(std::memory_order_relaxed); }
+    /** ★★ The view offset the zoom channel was actually BUILT for (set on the DSP thread when it is
+     *  configured) — not the last one asked for. A frame's centre must come from this: the request
+     *  lands a block or more later, and stamping frames with the request labelled old data with the
+     *  new view (Nick's shared dial, 2026-10-02: one picture under two scales). */
+    double zoomOffsetHz() const { return zoomOffOut_.load(std::memory_order_relaxed); }
+    void stop();
+    ~RxPipeline();
+    /** ★★★ THE SPECTRUM FFT ON ITS OWN THREAD — OFF BY DEFAULT HERE, ON IN EVERY MULTI-CORE SERVER (2026-09-18,
+     *  VibeServer Lite; every server since 2026-10-16 via VIBE_DSP_THREADS — g_vsSplitDefault in local_sdr_shim.cpp).
+     *  `perf` on a Cortex-A7 put the wide FFT + dB conversion at ~11 % of vibe-dsp, the thread that
+     *  also makes the audio, while two of four cores sat idle and the audio surged. With this on,
+     *  the DSP thread still gathers the window and still CALLS cb.spectrum — so everything a host
+     *  does in that callback (a VibeServer runs its whole AGC there) stays on the thread it was
+     *  written for. Only the arithmetic moves: the window is copied (8 KB) to a worker, and the
+     *  finished frame is delivered at the next emit point or the next feed(), whichever comes first.
+     *  ★★ The spectrum is lossy-tolerant and the audio is not: a frame that arrives while all
+     *     kSpecQ windows are still in flight is DROPPED, never waited for.
+     *  ★ Also seeded by VIBE_SPEC_THREAD=1 at start(), so a bench can try it with no host change.
+     *    Call from the thread that calls start()/feed(), or before either. */
+    void setSpectrumThread(bool on) { specThreadWant_ = on; }
+    unsigned spectrumFramesDropped() const { return specDropped_.load(std::memory_order_relaxed); }
+    /** ★★★ THE DEMODULATOR ON ITS OWN THREAD — OFF BY DEFAULT HERE, ON IN EVERY MULTI-CORE SERVER (2026-09-18,
+     *  VibeServer Lite; every server since 2026-10-16 — see setSpectrumThread).
+     *  `perf` on a Cortex-A7 (Pi 2 = Fire 7's core): WFM stereo pinned vibe-dsp at 99.9 % with two
+     *  cores idle, and the audio surged. feed() is cut at the channel buffer: the NCO and the
+     *  decimators (and the spectrum) stay on the caller's thread, everything after — IF filter,
+     *  blanker, CEQ, demod, stereo, RDS, audio filters, resampler AND every callback they make,
+     *  cb.audio included — runs on vibe-demod. Two stages, two cores.
+     *  ★★ The callbacks move with it, so a host must not assume cb.audio and cb.spectrum share a
+     *     thread. A VibeServer never did: its shared-dial listeners already ran their audio on
+     *     their own threads.
+     *  ★ Any tune/rebuild request drains the worker first — see the top of feed().
+     *  ★ Also seeded by VIBE_DEMOD_THREAD=1 (or VIBE_DSP_THREADS=1 for every split) at start(). */
+    void setDemodThread(bool on) { demodThreadWant_ = on; }
+    /** ★ The Advanced RDS instrument (MpxMeasure) on its own `vibe-mpx` thread — the default — or
+     *  inline on the feeding thread (tests: deterministic). See the class note on MpxMeasure. */
+    void setMeasureThread(bool on) { meas_.setThreaded(on); }
+    /** ★ Make the instrument WAIT for room instead of dropping. For the benchmark only: fed faster
+     *  than real time, a dropping instrument would score a fraction of its real cost. */
+    void setMeasureBlocking(bool on) { meas_.setBlocking(on); }
+    /** Blocks the instrument dropped because it was behind — see MpxMeasure::feed. */
+    unsigned measureDropped() const { return meas_.dropped(); }
+    unsigned demodQueueWaits() const { return demodWaits_.load(std::memory_order_relaxed); }
+    /** Run first on every worker thread this class starts (name + priority are the HOST's business:
+     *  a VibeServer raises them as it does vibe-dsp). Set once, before any start(). */
+    static std::function<void(const char*)>& workerInit();
+    int outRate() const { return outRate_; }
+    // WFM: force mono (off) vs allow stereo (on, default). When on, the L-R is
+    // blended in by pilot-lock confidence so weak/edge signals fade smoothly
+    // instead of screeching as lock flickers. Thread-safe to call any time.
+    void setStereoEnabled(bool on) { stereoEnabled_ = on; }
+    /** ★★★ RE-ANNOUNCE THE STEREO STATE EVEN THOUGH IT HAS NOT CHANGED.
+     *  The stereo report is edge-triggered, which is right: it drives a UI indicator and nobody
+     *  wants it every block. But the CALLER caches it, and the shim clears its cache on every
+     *  retune (the next station may be mono). A retune inside the same mode deliberately does not
+     *  rebuild the chain — that is what keeps the audio from breaking — so the pilot never
+     *  unlocks, there is no edge, and the cleared cache is never refilled. The listener then sees
+     *  mono on an obviously-stereo station until something else rebuilds the chain, which is why
+     *  opening and closing the Advanced RDS box "fixed" it (Stuart, 2026-08-08).
+     *  ★ Whoever clears a cached state must be able to ask for it again. */
+    void requestStereoReport() { stereoReport_.store(true, std::memory_order_relaxed); }
+    /** ★★★ RUN THE RDS DEMOD, OR DO NOT. Generating the 57 kHz reference and the bit clock is
+     *  about a third of the stereo PLL's per-sample work, and on a SHARED receiver most listeners
+     *  do not need it done AGAIN: RDS is a property of the CARRIER, so everyone on one station
+     *  decodes byte-identical data. Measured on a Pi: 20 WFM listeners each decoding cost 61-102%
+     *  of real time against 35-38% with it off — roughly TRIPLE.
+     *  ★ Live, because it is read per block: ownership of a station's decode moves as listeners
+     *    come and go, and rebuilding a pipeline to change it would duck their audio. */
+    void setRdsEnabled(bool on) { rdsEnabled_ = on; }
+    // Spectrum frame rate (frames/sec), changeable LIVE. This is a real power
+    // lever, not just a bandwidth one: the rate sets how many input samples pass
+    // between FFTs, so lowering it genuinely skips FFT work on the serving phone
+    // (unlike the client's set_rate divisor, which only drops frames at send
+    // time — the FFTs are still computed). Audio is untouched, so a throttled
+    // server still sounds identical. Thread-safe to call any time.
+    void setFftRate(double r) {
+        if (r <= 0.0 || sampleRate_ <= 0.0) return;
+        fftRate_ = r;
+        specStride_.store(std::max(1, (int)std::llround(sampleRate_ / r)),
+                          std::memory_order_relaxed);
+    }
+    double fftRate() const { return fftRate_; }
+
+    // FM de-emphasis time constant (seconds): 0 = off, 50e-6 (EU/UK), 75e-6 (US).
+    // Applies to WFM and NFM. Takes effect on the next tune/rebuild.
+    void setDeemphasis(double tauSec) { deempTau_ = tauSec; dirty_ = true; }
+    /** ★★★ NFM VOICE vs RAW. Voice (the default) band-limits NFM audio to 300 Hz - 3 kHz, as every
+     *  NFM radio does; Raw is the flat discriminator output, unchanged, for external decoders.
+     *  Stuart, 2026-09-27, A/B on his own recording of a 2 m repeater: the 67 Hz CTCSS tone he had
+     *  been hearing as "ground hum" goes entirely, and the band-limited version "sounds better and
+     *  actually would maybe make the noise when no signal nicer to tolerate as NFM is harsh". We had
+     *  NO audio filtering on NFM at all -- DC removal and an optional de-emphasis, nothing else.
+     *  ★ Raw must stay EXACTLY the old path: pagers (POCSAG) and 9600-baud packet need response
+     *    down to near DC, and a 300 Hz high-pass would break them silently.
+     *  ★ Live, no rebuild: the filters are designed on the DSP thread when first needed. */
+    void setNfmVoice(bool on) { nfmVoice_.store(on, std::memory_order_relaxed); }
+    bool nfmVoice() const { return nfmVoice_.load(std::memory_order_relaxed); }
+    /** ★ RAW IQ OUT: the channel rate must be at least this (Hz) so the consumer's rate can be
+     *  resampled out of it. 0 = no constraint. Rebuilds the chain (same discipline as dirty_). */
+    void setIqMinRate(double hz) { iqMinRate_ = hz; dirty_ = true; }
+    /** ★ Turn on the RDS guard-band noise measurement — the second filter pair that makes the
+     *  DEVIATION READOUT honest on a weak signal. Costs CPU, and buys nothing but accuracy of a
+     *  number, so it is driven by whether anyone has the analyser OPEN rather than by a setting.
+     *  ★ It does NOT touch the channel filter. Widening that was tried and measured to cost
+     *  10 dB of RDS SNR — see the chHalf note in pipeline.cpp before considering it again. */
+    /**
+     * ★★★ NO REBUILD. THIS SET dirty_ = true, WHICH TEARS DOWN THE WHOLE AUDIO CHAIN — every filter
+     *     redesigned, the AGC reset, the pilot PLL reconfigured. And it is called every time the
+     *     Advanced RDS panel is opened or closed, because the panel being open IS the switch. So
+     *     switching RDS modes dropped the stereo and cleared the RDS for about a second, every
+     *     time: "stereo always dropped when switching between standard and advanced RDS too"
+     *     (Stuart, 2026-08-14 — reported against 3.0.0-92, which had already fixed the OTHER path
+     *     that did the same damage. Two independent causes, one symptom, and fixing the first
+     *     proved nothing about the second).
+     * ★★ IT NEVER NEEDED ONE. RdsDemod::setNoiseCorrection sets a flag and zeroes an accumulator —
+     *    no filters, no allocation, nothing that a rebuild would provide. The rebuild was pure
+     *    collateral: the flag happened to be applied inside rebuildAudio(), so marking the chain
+     *    dirty was the laziest way to make it take effect.
+     * ★ Applied live (a flag the instrument reads per chunk) — no rebuild, no request to queue.
+     */
+    /* ★★ AND IT NOW BELONGS TO THE INSTRUMENT (2026-09-29). The guard band only ever served the
+     *  deviation READOUT, and every readout is taken on MpxMeasure's path now — so the switch goes
+     *  there, and the listener's decoder no longer pays for a filter pair nobody reads. */
+    void setRdsNoiseCorrection(bool on) { meas_.setNoiseCorrection(on); }
+    /** ★★★ THE SCOPE AND THE DEVIATION METER RUN ONLY WHILE SOMEBODY IS LOOKING (2026-09-18).
+     *  Everything the extended-RDS block produces — the three-band eye, the MPX deviation figures,
+     *  the MPX spectrum — leaves through cb.rdsExt and nowhere else, and a VibeServer's callback
+     *  DROPS it unless a listener has Advanced RDS open. But the pipeline ran it regardless, on
+     *  every MPX sample: three high-pass poles, six eye resonators and six deviation biquads, each
+     *  with its NaN guard. `perf` on a Pi 2 (Cortex-A7, the Fire 7's core) put that at ~16 % of
+     *  vibe-dsp for EVERY WFM listener — the difference between clean audio and a surging one
+     *  there, and Stuart's "FM stereo went from 60 % to 80 % on the XCover".
+     *  ★★ A POINTER TO THE HOST'S OWN FLAG, not a setter to remember: a server has one main
+     *     pipeline and one per shared-dial listener, built and rebuilt at different times, and a
+     *     copied boolean would need every one of them told on every change. Read each block.
+     *  ★ nullptr (the default) means WANTED — a host that never calls this, the phone's local
+     *    path included, behaves exactly as before.
+     *  ★★ Since 2026-09-29 the same flag starts and stops the whole instrument (MpxMeasure): while it
+     *    is false nothing of it runs and nothing is copied. */
+    void setRdsExtWantedFlag(const std::atomic<bool>* f) { rdsExtWantedFlag_ = f; }
+
+    /** ★★ DROP STALE STATE AFTER A BREAK IN THE SAMPLE STREAM.
+     *
+     *  A pause (VibeServer stops capture when the last listener leaves) puts a hard
+     *  discontinuity in the middle of every recursive filter, the pilot PLL and — the
+     *  one that bites — the RDS decoder's timing hypotheses and their scores. Nothing
+     *  reset them, so on resume a STALE hypothesis could hold the best-score slot:
+     *  enough to keep the group counter, AF and PTY alive while the correctly-aligned
+     *  one never won, so PI and the station name never appeared. Perfect RDS before
+     *  the idle, half-dead after it (Stuart, 2026-07-28, Heart at 61 dB SNR).
+     *
+     *  ★ A REQUEST, not a reset: feed() runs on the DSP thread and this is called from
+     *  a socket thread, so the flag is honoured where the state is owned. Same
+     *  discipline as `dirty_`.
+     */
+    void requestReset() { resetReq_.store(true, std::memory_order_relaxed); }
+    /** ★★★ A NEW CARRIER INVALIDATES WHAT THE RDS DECODER LEARNED — WITHOUT REBUILDING THE AUDIO.
+     *  requestReset() would do it, but it also sets `dirty_`, and a full rebuildAudio() resets the
+     *  audio AGC: that is the "tuning attenuates the audio" bug, so it must not run on every
+     *  retune. This resets ONLY the RDS decoder and re-seeds the pilot loop.
+     *  ★★ Why it matters on WEAK stations specifically: the decoder scores competing timing
+     *  hypotheses, and those scores SURVIVED a retune. A hypothesis that fitted the previous
+     *  (strong) station could out-score the correct one on the new (weak) one indefinitely, so
+     *  RDS and stereo never arrived until something forced a rebuild — which is what opening and
+     *  closing the Advanced RDS box did (Stuart, 2026-08-08: "it works on the stronger signals
+     *  but the weaker ones ... are struggling"). */
+    void requestRdsResync() { rdsResyncReq_.store(true, std::memory_order_relaxed); }
+    /** ★★★ THE NEXT BLOCK fed() FOLLOWS A HOLE IN THE INPUT — samples upstream were lost (a radio
+     *  library dropped a USB buffer, our IQ queue overran, this listener's thread dropped a block).
+     *  The chain cannot see a hole: the samples either side simply abut. So the caller who KNOWS
+     *  says so, and the next feed() tells the two things a hole can fool:
+     *    · the RDS decoder, which would otherwise stay "synced" on a grid the hole shifted and
+     *      count ~25 blocks of its own confusion as link errors (RdsDemod::noteGap), and
+     *    · the Advanced RDS instrument, which holds its figures while the splice clears
+     *      (MpxMeasure — a hole makes a figure late, never wrong).
+     *  ★ Nothing else changes: no rebuild, no audio reset, no pilot re-seed. Unlike requestReset()
+     *    this is safe to call every time, from any thread; it is honoured on the one that feeds. */
+    void noteInputGap() { gapReq_.store(true, std::memory_order_relaxed); }
+    /** ★★★ THE FRONT END'S GAIN JUST MOVED, AND THE LEVEL IS STILL SETTLING (2026-10-19). The caller
+     *  (the shim, from GainStepSmoother) says so on every block while its correction is still
+     *  gliding; for `holdSec` after the last call the estimators that integrate LEVEL stop judging:
+     *    · the multipath meter keeps its filters running but does not take a reading — a level
+     *      gliding back over a second reads 10-26 % "multipath" through its 30 ms mean, and a raw step
+     *      read 60-75 %, which engaged CEQ on a clean station and sent IMS narrowing the L−R corner;
+     *    · CEQ neither engages nor lets go — its dwell is frozen, so the decision it had stands;
+     *    · for the first 50 ms the MPX noise meter takes no reading and the blend S/N does not move,
+     *      and the pilot lock metric is held as it is for a hole (StereoPLL::noteGap) — so whatever
+     *      the step itself did to the composite can never be counted as noise or as a lost pilot.
+     *  ★ Nothing is reset and nothing is rebuilt: when the hold ends every meter carries on from
+     *    where it was, exactly as if the step had never happened. Any thread; honoured on the feeding one. */
+    void noteGainStep(double holdSec = 0.1) {
+        const float h = (float)holdSec;
+        float cur = gainGuardReq_.load(std::memory_order_relaxed);
+        while (h > cur && !gainGuardReq_.compare_exchange_weak(cur, h, std::memory_order_relaxed)) {}
+    }
+    /** TEST ONLY — see StereoPLL::debugKick. Call between feeds, on the feeding thread. */
+    void debugKickPilotLoop(double offsetHz, double phaseRad = 0.0) { pll_.debugKick(offsetHz, phaseRad); }
+    /** Gain-step onsets that reached a feed(). Diagnostics. */
+    unsigned gainSteps() const { return gainSteps_.load(std::memory_order_relaxed); }
+    /** True while the guard above is holding the level estimators. */
+    bool gainGuarded() const { return gainGuardLeft_ > 0; }
+    /** Holes noteInputGap() has reported that reached a feed(). Diagnostics (rdsx `gaps`). */
+    unsigned inputGaps() const { return inputGaps_.load(std::memory_order_relaxed); }
+    /** How many times the audio chain has been rebuilt. Diagnostics only — but it is what
+     *  the retune test asserts on, because "did tuning tear the chain down?" is otherwise
+     *  only observable as a level/continuity artefact that varies with the signal. */
+    unsigned rebuildCount() const { return rebuilds_; }
+    /** ★ Diagnostics: the chain as last BUILT — channel rate, the whole channel cascade's taps and
+     *  the last (selectivity) stage's, and each Weaver filter's (SSB/CW, else 0). A width's cost can
+     *  then be read as a length rather than inferred from a timing (test-passband-cost). Read it on
+     *  the thread that calls feed(); a setTune() takes effect on the next feed. */
+    struct ChainShape { double chFs = 0.0; int stages = 0, chanTaps = 0, lastTaps = 0, weaverTaps = 0; };
+    ChainShape chainShape() const {
+        ChainShape s; s.chFs = chFs_; s.stages = (int)decs_.size();
+        for (const auto& d : decs_) s.chanTaps += d->taps();
+        if (!decs_.empty()) s.lastTaps = decs_.back()->taps();
+        if (ssb_) s.weaverTaps = ssb_->taps();
+        return s;
+    }
+    // Diagnostics: smoothed 19 kHz pilot lock amplitude + current blend (0..1).
+    float pilotLockAmp() const { return pll_.lockAmp(); }
+    /** ★ Is the stereo pilot actually LOCKED — i.e. is there stereo (and realistically RDS)
+     *  to lose? Auto bandwidth's adjacent-channel arm prices its cut against this: at 110 kHz
+     *  the 57 kHz RDS subcarrier does not fit and the top of the L-R subcarrier is clipped,
+     *  which is expensive on a locked station and FREE on one that has neither. */
+    bool  pilotLocked()  const { return pll_.locked(); }
+    float stereoBlend()  const { return stereoBlend_; }
+    /** High-blend diagnostics: the L-R corner now in use (Hz, 15000 = untouched) and the
+     *  pilot-to-guard-band ratio driving it (dB). Reported so "why is this station not in full
+     *  stereo?" has an answer other than guessing — the same rule as every other sticky control. */
+    float lmrHiCutHz()   const { return lmrHiCutHz_; }
+    float blendSnrDb()   const { return blendSnrDb_; }
+    /** False when there is no usable pilot — the S/N and multipath figures are both ratios against
+     *  it, so without one they are arithmetic rather than measurement. */
+    bool  snrValid()     const { return snrValid_; }
+    /** Envelope-AM depth: how MULTIPATH-damaged this signal is, as opposed to how weak. An FM
+     *  carrier arrives at constant amplitude, so anything here was done by the channel. */
+    /** Raw envelope-AM depth — reflection AND noise together. Diagnostics; prefer the corrected
+     *  figure for anything a user reads. */
+    float multipathRaw() const { return multipath_.depth(); }
+    /** Envelope AM with the measured noise contribution subtracted in the power domain: what is
+     *  left is a REFLECTION. Only meaningful when multipathValid() — below ~12 dB S/N the
+     *  correction removes nearly everything and the residual is noise about noise. */
+    float multipathDepth() const { return multipathCorr_; }
+    bool  multipathValid() const { return multipathValid_; }
+    /** CEQ — the blind channel equaliser. Reports whether it is ENGAGED (it only engages on a good
+     *  signal with real multipath), how hard it is working, and what the multipath depth looks
+     *  like AFTER it. Engaged plus no improvement is a failure the panel can show. */
+    /** Noise blanker — impulse noise only. ON by default: on a clean signal it blanks nothing. */
+    void  setNoiseBlanker(bool on) { nbOn_.store(on, std::memory_order_relaxed); }
+    bool  noiseBlanker() const { return nbOn_.load(std::memory_order_relaxed); }
+    /** The listener's blanker for every mode BUT WFM (the audio-menu NOISE BLANKER). OFF by
+     *  default until it has been measured on speech: the run limit keeps it safe, but a blanker
+     *  that clips a syllable onset is a fault a listener should opt into, not discover. */
+    void  setNoiseBlankerHf(bool on) { nbxOn_.store(on, std::memory_order_relaxed); }
+    bool  noiseBlankerHf() const { return nbxOn_.load(std::memory_order_relaxed); }
+    /** Fraction of samples being blanked, 0..1. This is the DIAGNOSTIC that matters: it tells an
+     *  owner whether they have an impulse-noise problem at all, which is otherwise guesswork. */
+    float noiseBlankRate() const { return nbRate_; }
+    void  setCeq(bool on) { ceqOn_.store(on, std::memory_order_relaxed); }
+    bool  ceq() const { return ceqOn_.load(std::memory_order_relaxed); }
+    bool  ceqEngaged() const { return ceqEngaged_; }
+    float ceqEffort() const { return ceqEffort_; }
+    int   ceqWhy() const { return ceqWhy_; }
+    float multipathAfterCeq() const { return ceqOut_.depth(); }
+    /** ★ What IMS's multipath suppression is asking of the L-R corner, in Hz — 0 when it is not
+     *    acting, or when the noise curve had already asked for something narrower (in which case
+     *    IMS is not the reason for the blend and must not be credited with it). */
+    float imsBlendHz() const { return imsBlendHz_; }
+    /** Why IMS is not acting — see the note by imsWhy_'s assignment. 0 = it IS acting. */
+    int   imsWhy() const { return imsWhy_; }
+    /** The audio high-cut corner now in use (Hz; 15000 = untouched). */
+    float audioHiCutHz() const { return audioHiCutHz_; }
+    /** Weak-signal processing (high-blend + audio high-cut). ON by default: it only ever acts on
+     *  a signal that needs it, and a listener who never touches it should get the better sound. */
+    void setWeakSignalProc(bool on) { weakProcOn_.store(on, std::memory_order_relaxed); }
+    bool weakSignalProc() const { return weakProcOn_.load(std::memory_order_relaxed); }
+    /** IMS — the adaptive IF, and where the multipath responses will live. ON by default: like the
+     *  noise treatment it only acts when the evidence says it will help. */
+    void setIms(bool on) { imsOn_.store(on, std::memory_order_relaxed); }
+    bool ims() const { return imsOn_.load(std::memory_order_relaxed); }
+    /** Adaptive IF width in Hz (0 = wide open). Settable directly so a test can measure whether
+     *  narrowing actually BUYS anything before any policy is built on top of it. */
+    void setIfBandwidth(double hz) { ifBwReq_.store(hz, std::memory_order_relaxed); }
+    double ifBandwidth() const { return ifBwHz_; }
+    /** ★★★ AUTO BANDWIDTH IS A SECOND REQUESTER OF THE SAME FILTER, AND IT MUST NOT SHARE THE
+     *      SAME SLOT. Both IMS and the TEF-style auto bandwidth narrow the adaptive IF, and both
+     *      used to write ifBwReq_ — so IMS overwrote every auto request on the very next pass.
+     *      With IMS OFF it is worse still: that branch stores 0.0 ("wide open") continuously, so
+     *      auto bandwidth was cancelled about fifteen times a second and the applied width read
+     *      back as 0 for ever. Stuart spotted it from the outside: "i see what youve done, its in
+     *      with the IMS narrowing."
+     *  ★★ THEY ANSWER DIFFERENT QUESTIONS AND BOTH ANSWERS ARE VALID. IMS narrows against a strong
+     *     NEIGHBOUR; auto bandwidth narrows a WEAK SIGNAL toward its own occupied width. So they
+     *     are combined rather than arbitrated — the narrower request wins, which is the only
+     *     answer that satisfies both. */
+    void setAutoBandwidth(double hz) { autoBwReq_.store(hz, std::memory_order_relaxed); }
+    double autoBandwidth() const { return autoBwReq_.load(std::memory_order_relaxed); }
+    /** How much better (dB) the signal would measure with the IF narrowed to ifCandidateHz().
+     *  Positive = narrowing helps. Measured continuously on a shadow copy of the real signal. */
+    float  ifGainDb() const { return ifGainDb_; }
+    /** ★ Diagnostics for the test: how many times each IF filter has actually been DESIGNED. The
+     *  shadow is told its bandwidth on every evaluation, so without an early-out these climb
+     *  forever — an allocation and a discarded filter history, on the DSP thread, about fifteen
+     *  times a second. */
+    unsigned ifRebuilds() const { return adaptIf_.rebuilds(); }
+    unsigned shadowRebuilds() const { return shadowIf_.rebuilds(); }
+    double ifCandidateHz() const { return shadowBwHz_; }
+
+private:
+    void rebuildAudio();
+    /** Apply bwHz_ by retuning the final (selectivity) filter in place — no rebuild, no
+     *  reallocation, no cleared buffers. False means the chain cannot absorb this width and
+     *  the caller must fall back to rebuildAudio(). */
+    bool applySmoothBandwidth();
+    // config
+    std::atomic<bool> spectrumOnly_{false};
+    double sampleRate_ = 0.0, fftRate_ = 20.0, offsetHz_ = 0.0, bwHz_ = 10000.0;
+    int fftSize_ = 1024, outRate_ = 48000;
+    Mode mode_ = Mode::AM;
+    Callbacks cb_{};
+    bool dirty_ = true;
+    unsigned rebuilds_ = 0;                  // see rebuildCount()
+
+    // spectrum
+    std::unique_ptr<ComplexFFT> cfft_;
+    std::vector<float> win_, specBuf_, specDb_;
+    // ── the optional spectrum worker — see setSpectrumThread ──
+    bool specThreadWant_ = false;            // asked for (or VIBE_SPEC_THREAD=1)
+    bool specThreadOn_   = false;            // running; while true ONLY the worker touches cfft_
+    std::thread specThread_;
+    std::mutex  specM_;
+    std::condition_variable specCv_;
+    /* ★★★ A SMALL FIFO, NOT ONE SLOT (2026-10-16). With one slot a frame could only be handed over once
+     *  per feed(): the finished frame was collected at the TOP of the next feed, so every further emit
+     *  point inside the same block found the slot still busy or still full and was dropped. Any block
+     *  longer than one spectrum stride lost frames — measured with a 2.048 MS/s capture at 80 FFT/s:
+     *  32768-sample blocks 62 FFT/s, 65536 31, 131072 15.5, on an idle Mac. The server logged it
+     *  ("SPEC RATE: engine emitting 9.4 fps, asked 20.0"). Now finished frames are delivered at every
+     *  emit point too, and up to kSpecQ windows may be in flight; a frame is dropped only when all are.
+     *  ★ Cost: kSpecQ × fftSize × 12 bytes (1.5 MB at 32768), on the one pipeline that has a spectrum.
+     *  Slot i holds window/result number i % kSpecQ; specFilled_ ≥ specComputed_ ≥ specDelivered_. */
+    static constexpr int kSpecQ = 4;
+    std::vector<cf32>  specWorkQ_[kSpecQ];   // a window in flight — the worker's from fill to compute
+    std::vector<float> specDoneQ_[kSpecQ];   // its result — the DSP thread's from compute to delivery
+    unsigned long long specFilled_ = 0, specComputed_ = 0, specDelivered_ = 0;   // under specM_
+    bool  specStop_ = false;
+    std::atomic<unsigned> specDropped_{0};
+    void startSpecThread_();
+    void stopSpecThread_();
+    void deliverSpecFrames_();               // DSP thread: every finished frame, oldest first
+    // ── the optional demod worker — see setDemodThread ──
+    static constexpr int kDemodQ = 4;        // channel blocks in flight
+    bool demodThreadWant_ = false, demodOn_ = false;
+    std::thread demodThread_;
+    std::mutex  demodM_;
+    std::condition_variable demodCv_, demodIdleCv_;
+    std::vector<cf32> demodQ_[kDemodQ];
+    int  demodQn_[kDemodQ] = {};
+    bool demodQGap_[kDemodQ] = {};           // ★ the hole travels WITH its block — see noteInputGap
+    float demodQGuard_[kDemodQ] = {};        // ★ …and so does a gain step's hold — see noteGainStep
+    std::vector<cf32> demodIn_;              // the worker's channel buffer for the block in hand
+    int  demodHead_ = 0, demodCount_ = 0;
+    bool demodBusy_ = false, demodStop_ = false;
+    std::atomic<unsigned> demodWaits_{0};
+    void startDemodThread_();
+    void stopDemodThread_();
+    void flushDemod_();
+    void enqueueDemod_(const cf32* ch, int nc, bool gap, float guardSec = 0.0f);
+    void demodTail_(std::vector<cf32>& chB, int nc, bool gap, float guardSec = 0.0f);
+    int specFill_ = 0;          // samples gathered toward the next frame
+    // ── Overlapping spectrum window ────────────────────────────────────────
+    // ★★★ WHY THIS IS A RING AND NOT A GATHER. Disjoint blocks cap the frame rate at
+    // sampleRate/fftSize, because each frame consumes fftSize fresh samples and there are
+    // only so many per second. At 912 kHz with a 16384-point FFT that ceiling is 55.7
+    // FFTs/s, which after FFT_AVG=4 emits 13.9 fps — and it is exactly why 20 fps was asked
+    // for and ~14 arrived on every client, for months, looking like a throttle. Nothing was
+    // throttling: we were asking for 1.31 M samples/s from a radio that supplies 912 k.
+    // Overlapping decouples the two — a frame every `stride` samples, each one FFT-ing the
+    // most recent fftSize, so the rate is limited by CPU rather than by arithmetic.
+    // ★ The cost is one copy per FRAME (not per sample — that is the O(n*fftSize) trap the
+    // original comment rightly avoided): ~2.6 MB/s at 20 fps, next to nothing.
+    std::vector<float> specRing_;   // fftSize complex samples, most-recent-wins
+    int       specRingW_    = 0;    // write cursor (in complex samples)
+    long long specRingFill_ = 0;    // samples seen since reset — warm-up guard
+    long long sinceEmit_    = 0;    // samples since the last frame
+    // Input samples between emitted frames. Atomic: setFftRate() writes it from
+    // the control thread while feed() reads it on the DSP thread.
+    std::atomic<int> specStride_{0};
+    long long sinceFrame_ = 0;
+
+    // audio DDC chain
+    // ── Zoom spectrum ──────────────────────────────────────────────────────
+    std::unique_ptr<ZoomSpectrum> zoom_;
+    bool sharedChannels_ = false;
+    std::atomic<double> zoomOffReq_{0.0}, zoomSpanReq_{0.0};
+    std::atomic<double> zoomSpanOut_{0.0}, zoomOffOut_{0.0};
+    std::atomic<bool>   zoomPrimedOut_{false};
+    std::atomic<double> zoomRateReq_{15.0};
+    std::atomic<bool>   zoomDirty_{false};
+    std::atomic<int>    zoomBins_{1024};
+    ZoomSpectrum::LogFn zoomLog_;
+
+    NCO nco_;
+    // Decimation CASCADE, not one filter. Filter cost scales with the rate it runs
+    // at, so decimating 50:1 in one step needs ~750 taps at the full input rate;
+    // split into 5x5x2 the early stages need only ~9-17 (they just stop aliases
+    // folding into the channel) and the narrow channel filter runs last, slowest,
+    // and cheapest. Same audio, ~3x less CPU. See rebuildAudio().
+    std::vector<std::unique_ptr<FirDecimator>> decs_;
+    std::unique_ptr<AmDemod> am_;
+    std::unique_ptr<FmDemod> fm_;
+    std::unique_ptr<SsbDemod> ssb_;
+    Agc  agc_;                              // audio AGC (AM/SSB/CW)
+    bool useAgc_ = false;
+    DcBlocker fmDc_;                        // discriminator DC = tuning error (FM only)
+    bool useFmDc_ = false;
+
+    // ── Non-finite stage tracer ────────────────────────────────────────────
+    // ★★★ A NaN anywhere in the audio chain latches into the first recursive stage it
+    // reaches and silences the radio until a retune. The guards make that self-healing, but
+    // healing a fault is not the same as knowing where it comes from — so this records WHICH
+    // STAGE first went non-finite, which is the only way to fix the source rather than the
+    // symptom. Summing a block is the cheapest complete test (NaN and Inf both propagate
+    // through addition) and costs a rounding error's worth of time next to the FIRs.
+    // Reported on the TRANSITION only, so it cannot spam.
+    const char* faultStage_ = nullptr;      // stage that first went bad, or nullptr
+    unsigned    faultSeq_   = 0;            // bumps on each new onset
+    bool        inFault_    = false;
+    bool blockFinite_(const float* x, int n) const {
+        float acc = 0.0f;
+        for (int i = 0; i < n; ++i) acc += x[i];
+        return std::isfinite(acc);
+    }
+    // Returns x unchanged; notes the first bad stage of this block.
+    void trace_(const char* stage, const float* x, int n) {
+        if (faultStage_ || n <= 0) return;              // already flagged this block
+        if (!blockFinite_(x, n)) { faultStage_ = stage; lastFault_ = stage; ++faultSeq_; }
+    }
+    const char* lastFault_ = nullptr;   // ★ STICKY — see faultStage()
+
+public:
+    /** ★★ Name of the stage that most recently went non-finite, STICKY until the next one.
+     *  It must not be per-block: the guards heal the fault within a block or two, while the
+     *  reporter runs once a SECOND, so a live flag is always nullptr by the time anyone reads
+     *  it — which is exactly how the first version printed no origin at all for a real event.
+     *  A reporter that can only observe a state shorter than its own period sees nothing. */
+    const char* faultStage() const { return lastFault_; }
+    /** Increments once per fault ONSET — a change means a new event, not a continuing one. */
+    unsigned faultSeq() const { return faultSeq_; }
+private:
+    std::unique_ptr<RealFir2> audioLpf_;    // WFM: 15 kHz (L+R / mono) LPF, two stages
+    Deemphasis deemph_;                     // mono / L+R de-emphasis
+    bool useDeemph_ = false;
+    std::unique_ptr<RationalResampler> resamp_;     // mono / left
+    // WFM stereo
+    bool stereo_ = false;
+    StereoPLL pll_;
+    std::unique_ptr<RealFir2> lmrLpf_;      // L-R 15 kHz LPF after 38 kHz mix, two stages
+    Deemphasis deemphR_;
+    std::unique_ptr<RationalResampler> resampR_;    // right channel
+    std::vector<float> lprBuf_, lmrBuf_, leftBuf_, rightBuf_, rOutBuf_, ilvBuf_;
+    bool lastStereo_ = false;
+    std::atomic<bool> stereoReport_{false};  // force one report even with no edge
+    std::atomic<bool> stereoEnabled_{true};  // user force-mono toggle (off = mono)
+    // ★★★ THE WEAK-SIGNAL PROCESSING SWITCH — high-blend and the audio high-cut together.
+    //     Requested from the FM-DX community (tgcfabian, via Stuart, 2026-08-14) so it can be A/B'd:
+    //     a DXer judging a marginal catch needs to hear what the receiver is DOING to it, and
+    //     "off" is a legitimate reference point when comparing receivers. It was left automatic
+    //     originally because a switch that does nothing on a strong signal is close to the control
+    //     AGENTS.md forbids — but A/B is a real use, not a hypothetical one.
+    std::atomic<bool> weakProcOn_{true};
+    std::atomic<double> ifBwReq_{0.0};       // requested adaptive IF width, 0 = wide
+    std::atomic<double> autoBwReq_{0.0};     // ★ the OTHER requester — see setAutoBandwidth
+    // ★★★ IMS IS ITS OWN SWITCH, SEPARATE FROM THE NOISE TREATMENT. They answer different faults:
+    //     NR (high-blend + high-cut) works on NOISE; this works on a NEIGHBOUR. Measured, they
+    //     even want opposite actions — narrowing costs up to 10 dB against noise and gains 10 dB
+    //     against a strong adjacent channel — so folding them into one button would mean a
+    //     listener could not tell which of the two was helping (Stuart: "where is the IMS button").
+    std::atomic<bool> imsOn_{true};
+    std::atomic<bool> rdsEnabled_{true};     // see setRdsEnabled — shared-receiver economy
+    float stereoBlend_ = 0.0f;               // smoothed L-R blend 0..1 (anti-screech)
+    // ── HIGH-BLEND: the stereo hiss cure ─────────────────────────────────────────────────────
+    // ★★★ A PLAIN BLEND WOULD THROW AWAY THE SEPARATION IT IS TRYING TO SAVE. Scaling L-R down
+    //     broadband does remove the hiss, but it also collapses the image at ALL frequencies —
+    //     mono by degrees. The hiss, though, is not spread evenly: FM noise power rises with the
+    //     square of frequency, so it is concentrated at the top. So roll the TOP of L-R away and
+    //     keep the bottom, which is where the ear places instruments anyway. That is the whole
+    //     trick, and it is why a weak station can still sound stereo rather than merely quiet
+    //     (Stuart, 2026-08-14: "blending the mono signal ... whilst hopefully preserving the
+    //     stereo separation" — the frequency-selective form is how you get both).
+    MpxNoiseMeter mpxNoise_;                 // measures the 15-19 kHz gap; see the class note
+    MultipathMeter multipath_;               // envelope AM — distortion, not weakness
+    // ── CEQ ───────────────────────────────────────────────────────────────────────────────────
+    // ★★★ MEASURED BEFORE AND AFTER, ALWAYS. multipath_ reads the signal as it ARRIVES; ceqOut_
+    //     reads it as the equaliser leaves it. Two meters mean the feature scores itself on every
+    //     real signal instead of being trusted — and a CMA equaliser that is making things worse
+    //     is not a hypothetical: fed noise it will contort itself trying to correct randomness.
+    ImpulseBlanker nb_;                     // ★ vectorised, every mode (was NoiseBlanker, WFM only)
+    std::atomic<bool> nbOn_{true};
+    std::atomic<bool> nbxOn_{false};        // ★ the audio-menu blanker, every mode but WFM
+    float          nbRate_ = 0.0f;          // fraction of samples blanked, smoothed
+    CmaEqualiser   ceq_;
+    MultipathMeter ceqOut_;
+    std::atomic<bool> ceqOn_{true};
+    bool           ceqEngaged_ = false;
+    int            ceqDwell_ = 0;
+    float          ceqEffort_ = 0.0f;
+    /** WHY the equaliser is not engaged: 0 running, 1 switched off, 2 signal too weak to equalise
+     *  blindly, 3 nothing to correct. "Standing by" on its own left the owner unable to tell
+     *  whether it had declined or failed (Stuart, 2026-08-14). */
+    int            ceqWhy_ = 3;
+    AdaptiveIf     adaptIf_;                 // PACS-alike: a narrower IF without a rebuild
+    double         ifBwHz_ = 0.0;            // 0 = wide open / bypassed
+    // ── The SHADOW receiver: would a narrower IF actually help THIS signal? ───────────────────
+    // ★★★ MEASURED ON AIR RATHER THAN ASSERTED IN A LAB. Whether narrowing helps depends on the
+    //     station, the neighbour and the noise, so the honest place to answer it is the listener's
+    //     own aerial (Stuart, 2026-08-14: "add the benefit measurement in to the advanced rds
+    //     box"). A second, narrower copy of the signal is demodulated alongside the real one and
+    //     the two are compared — which also means the answer is visible BEFORE anything acts on
+    //     it, so a policy can be judged rather than trusted.
+    // ★★ DUTY-CYCLED. This is a whole extra front end; run on every block it would be a real cost
+    //    on a Pi, where the RSP already runs the DSP near real time. One block in four is plenty
+    //    for a figure that is smoothed over seconds anyway.
+    AdaptiveIf     shadowIf_;
+    FmDemod        shadowFm_;
+    MpxNoiseMeter  shadowNoise_, shadowPilot_;   // 17 kHz gap, and the 19 kHz pilot
+    MpxNoiseMeter  widePilot_;                   // the same pilot measure on the UNnarrowed signal
+    std::vector<cf32> shadowBuf_;
+    std::vector<float> shadowMpx_;
+    int            shadowTick_ = 0;
+    int            ifDwell_ = 0;                 // evaluations agreeing before the IF may switch
+    /** ★★★ EVALUATIONS SINCE THE MEASUREMENT STARTED. ifGainDb_ is an exponential average seeded
+     *  at zero, and both sides of the comparison — the running wide meters and the freshly
+     *  configured shadow — are still settling for the first few seconds after a retune. Acting on
+     *  that decides from an average of almost nothing: held wide, a clean signal settles to
+     *  -9.5 dB (matching the -9.8 measured on air), but during the settle it can read positive for
+     *  long enough to satisfy the dwell, and the receiver narrows a signal it should have left
+     *  alone — which measurably worsens it, multipath going 0.0003 -> 0.052 in the bench test.
+     *  ★★ A dwell counts AGREEMENT; it cannot tell agreement from a shared transient. This is the
+     *     separate question of whether there is yet anything to agree about. */
+    int            ifWarm_ = 0;
+    float          ifGainDb_ = 0.0f;             // narrow minus wide, dB. >0 = narrowing helps
+    double         shadowBwHz_ = 110000.0;       // the candidate width being evaluated
+    float lmrHiCutHz_ = 15000.0f;            // current L-R corner, smoothed toward the target
+    float lmrHiCutY_  = 0.0f;                // one-pole state for the L-R high-cut
+    float blendSnrDb_ = 99.0f;               // smoothed pilot-to-guard-band ratio, dB
+    float imsBlendHz_ = 0.0f;                // ★ IMS's own contribution — see imsBlendHz()
+    long  pilotOddSamples_ = 0;              // ★ live probe — channel samples present-but-unlocked, see pipeline.cpp
+    long  pilotOddLogged_ = 0;               // ★ …and where the last line was written, so it is once a second
+    std::mutex logLabelMtx_;
+    std::function<std::string()> logLabel_;
+    std::string logLabelNow_();
+    int   imsWhy_ = 1;                       // ★ and why not, when it is not
+    // ★ The audio (L+R and mono) high-cut — the cure for hiss that survives a switch to mono,
+    //   which high-blend cannot touch because it only ever acts on L-R.
+    float audioHiCutHz_ = 15000.0f;
+    float hiCutYL_ = 0.0f, hiCutYR_ = 0.0f, hiCutYM_ = 0.0f;
+    float multipathCorr_ = 0.0f;   // envelope AM with the measured noise contribution removed
+    bool  multipathValid_ = false; // ...and whether that residual means anything at this S/N
+    bool  snrValid_ = false;       // is there a real pilot to measure the S/N against at all?
+    const std::atomic<bool>* rdsExtWantedFlag_ = nullptr;   // see setRdsExtWantedFlag — nullptr = wanted
+    long long rdsExtSince_ = 0;   // channel samples since the last Advanced RDS snapshot — see demodTail_
+    int    rdsFlagTp_ = -2, rdsFlagTa_ = -2, rdsFlagAf_ = -2;   // last rdsFlags sent (-2 = none yet)
+    double rdsFlagAt_ = 0.0;                                     // when, steady seconds — see Callbacks::rdsFlags
+    std::atomic<bool> resetReq_{false};      // see requestReset()
+    std::atomic<bool> gapReq_{false};        // see noteInputGap()
+    std::atomic<float> gainGuardReq_{0.0f};  // see noteGainStep() — seconds of hold asked for
+    std::atomic<unsigned> gainSteps_{0};
+    long gainGuardLeft_ = 0;                 // channel samples left in the hold (demod side)
+    long gainOnsetLeft_ = 0;                 // …and in its first 50 ms
+    std::atomic<unsigned> inputGaps_{0};
+    std::atomic<bool> rdsResyncReq_{false};  // see requestRdsResync()
+    std::atomic<bool> tuneReq_{false};       // same-chain retune: move the NCO, rebuild nothing
+    // ── Smooth AM width ────────────────────────────────────────────────────────────────────
+    // ★★★ A WIDTH CHANGE USED TO COST A FULL REBUILD, IN EVERY MODE. setTune()'s sameChain test
+    //     is (mode && bw), so moving the IF filter tore the chain down: buffers cleared, cascade
+    //     redesigned and reallocated ON THE DSP THREAD. Audible in AM as a dip, and visible on
+    //     every client as a waterfall freeze, because the spectrum comes off the same block loop
+    //     — one stall, two symptoms, and the audio one is hidden wherever a jitter buffer is deep
+    //     enough to cover it. WFM never showed it only because it routes width changes to
+    //     AdaptiveIf instead (vibedsp.h:452 says exactly why).
+    // ★★ SO THE CHAIN IS BUILT FOR A BAND, NOT FOR THE EXACT WIDTH, and the exact width is set by
+    //    retuning the final filter's coefficients in place. Within a band nothing is rebuilt,
+    //    reallocated or cleared, so there is no stall to hear or see.
+    // ★ AM ONLY, and deliberately. AM's width touches just the channel rate and the final cutoff.
+    //   SSB also rebuilds its Weaver filters from bwHz_ and NFM its demod gain, so neither can
+    //   take this path without more work — see applySmoothBandwidth().
+    std::atomic<bool> bwReq_{false};         // control thread asked for an absorbable width
+    double chainBwLo_ = 0.0, chainBwHi_ = 0.0;   // the band the chain was BUILT for
+    double lastTrans_ = 0.0;                 // normalised transition of the selectivity filter
+    double lastFs_    = 0.0;                 // the rate that filter runs at
+    int    lastDecim_ = 1;                   // and its decimation factor
+    bool   smoothBw_  = false;               // chain can absorb width changes in place
+    std::atomic<double> deempTau_{50e-6};    // FM de-emphasis tau (0=off / 50us / 75us)
+    /* ★ NFM voice filter -- see setNfmVoice. 6th-order Butterworth each way: UK repeater tones run
+     *   67-118.8 Hz, and 6th order puts even 118.8 Hz ~48 dB down (4th order: ~32). Designed lazily
+     *   at the rate the mono chain actually runs at; `nfmFiltFs_` 0 = not designed. */
+    std::atomic<bool> nfmVoice_{true};
+    EyeBiquad nfmHp_[3], nfmLp_[3];
+    double nfmFiltFs_ = 0.0;
+    // WFM RDS
+    RdsDemod rdsDemod_;
+    // ── The Advanced RDS instrument — see MpxMeasure. The pipeline feeds it and reads its figures. ──
+    MpxMeasure meas_;
+    unsigned measGen_ = 1;                   // bumped on every retune / reset: the instrument restarts
+    bool     measWas_ = false;               // was it being fed last block (a fresh open restarts it)
+    MpxMeasure::Out measOut_;
+    std::vector<unsigned char> measEye_[3];  // the grids the last snapshot copied — rdsExt points here
+    int      measEyeW_ = 0;
+    std::vector<float> measMpx_;
+    unsigned measSeq_ = ~0u;
+    std::vector<float> ref57Buf_, ref57qBuf_, bitClkBuf_;
+    int chDecim_ = 1;
+    double chFs_ = 0.0;
+    std::atomic<double> iqMinRate_{0.0};     // raw IQ out floor on chFs_ (see setIqMinRate)
+    // WFM only: the rate the stereo audio post-chain runs at, = chFs_/audioDecim_.
+    // The 15 kHz filters decimate as they filter, so everything after them (blend,
+    // de-emphasis, resampling) costs a fraction of what it did at the channel rate.
+    double audFs_ = 0.0;
+    int    audioDecim_ = 1;
+    std::vector<cf32> baseBuf_, chBuf_;
+    std::vector<float> demodBuf_, lpfBuf_, audioBuf_;
+};
+
+} // namespace vibedsp

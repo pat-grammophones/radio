@@ -1,0 +1,936 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TouchableOpacity, useWindowDimensions, View,
+} from 'react-native';
+import { RotateSheet, SheetRise } from './RotateFade';
+import { openWebPage } from '../utils/openWebPage';
+import { SIGID_HOME } from '../services/dialChat';
+import Slider from '@react-native-community/slider';
+import { Mode, MODES } from '../services/sdrTypes';
+import { useTheme } from '../contexts/ThemeContext';
+import { NavCtx, NavRow, usePanelNav, useNavButton, useNavRange, noteTouchInteraction, useKeyboardMode, useNavFocus } from './PanelNav';
+import {
+  usePopupSurface, usePopupTheme, usePopupFrame, engraveText, windowStyle,
+  PopupScrim, PopupPlate, PopupHandle, PopupKey, PopupFader, sheetCap,
+} from './PopupShell';
+
+/** Today's dim and sheet glass — Transparency OFF drops the first and makes the second opaque.
+ *  ★★ Silver / black (§10.3, build 356 — "still the old gold / glass style"): the sheet takes the chassis
+ *  like every other popup — the brushed plate, opaque, no scrim colour with Transparency OFF; engraved
+ *  labels; every button a SILENT dome key (only the front panel clicks) with an LED pip on every key in a
+ *  pick-one or on/off group (the demodulators, the decoders, SYNC); the bandwidth sliders become slide
+ *  faders; the decoder list sits in a recessed window. ★ 2026-10-12: the default chassis follows the user's
+ *  colours too (keys = controls colour, text = text colour, a running decoder = the selected-item meaning). */
+const SHEET_BG = 'rgba(8,6,1,0.97)';
+import { NativeEventEmitter, NativeModules } from 'react-native';
+import { RTTY_PRESETS, type RttySettings } from '../services/DecoderClient';
+import { RTTY_BAUD_ROWS, RTTY_PARITIES, RTTY_SHIFTS, rttyStops } from '../utils/rttySpec';
+
+type DecId = 'rtty' | 'navtex' | 'wefax' | 'sstv' | 'morse' | 'whisper' | 'time';
+
+const BW_GOLD  = '#ffe566';
+const BW_MUTED = 'rgba(255,255,255,0.92)';
+// ── Keyboard / D-pad navigation (shared machinery — PanelNav) ────────────────
+// NavItem is a render prop rather than a wrapper component because every button in
+// this panel has bespoke inline styling; this way focus is threaded in without any
+// of that being rewritten.
+/**
+ * A row inside the digital/decoders dropdown.
+ *
+ * ★ The generic NavItem reveals against the SHEET's ScrollView, but these rows live in their
+ * own nested list — so focusing one scrolled the sheet while the list it was in stayed put,
+ * and the caret walked off the bottom of the dropdown. This scrolls the list it is actually
+ * in, using the y each row already records on layout.
+ */
+/**
+ * A bandwidth slider that takes part in the focus order.
+ *
+ * ★ Each takes its OWN row rather than sharing one with SYNC between them: a focused range
+ * consumes left/right to change its value, so if all three shared a row you could never move
+ * between them. Up and down step slider → SYNC → slider, which still reads left to right.
+ */
+function NavSlider({ mirror = false, ...props }: React.ComponentProps<typeof Slider> & {
+  /** The LOWER edge's slider: its passband runs from the cap to the RIGHT (toward the carrier). */
+  mirror?: boolean;
+}) {
+  const focusC = useNavFocus();   // ★ focus ring: white on green controls (Stuart, 2026-10-12)
+  const { minimumValue = 0, maximumValue = 1, step, value = 0, onValueChange } = props;
+  const nudge = step && step > 0 ? step : (maximumValue - minimumValue) / 20;
+  const { focused, viewRef } = useNavRange((dir) => {
+    const next = Math.max(minimumValue, Math.min(maximumValue, value + dir * nudge));
+    if (next !== value) onValueChange?.(next);
+  });
+  const pt = usePopupTheme();
+  if (pt.metal) {
+    // ★ §10.3: a slide fader, lit in the controls colour on the passband side of its cap (the gold
+    //   track today) — so the two faders' fills meet at the carrier, as the two sliders' gold does.
+    return (
+      <PopupFader innerRef={viewRef as any} value={value} minimumValue={minimumValue} maximumValue={maximumValue}
+        step={step} onValueChange={onValueChange} onSlidingComplete={props.onSlidingComplete}
+        fillFrom={mirror ? 'right' : 'left'} focused={focused}
+        style={[StyleSheet.flatten(props.style) as any, { height: 24 }]} />
+    );
+  }
+  return (
+    <Slider ref={viewRef as any} {...props}
+      minimumTrackTintColor={focused ? focusC.ring : props.minimumTrackTintColor}
+      thumbTintColor={focused ? focusC.ring : props.thumbTintColor} />
+  );
+}
+
+function MoreItem({ onPress, onReveal, children }: {
+  onPress?: () => void;
+  onReveal: () => void;
+  children: (focused: boolean, ref: React.MutableRefObject<View | null>) => React.ReactNode;
+}) {
+  const { focused, viewRef } = useNavButton(onPress);
+  const rev = useRef(onReveal); rev.current = onReveal;
+  useEffect(() => { if (focused) rev.current(); }, [focused]);
+  return <>{children(focused, viewRef)}</>;
+}
+
+/**
+ * ★★ Silver / black (§10.3): one of the sheet's keys as a SILENT dome key. `pip` for a key in a pick-one
+ * or on/off group (lit = selected; the legend lights in the controls colour too) — never on a plain
+ * action (MAP, FILES, the server maps, CLOSE). Default chassis: never drawn — every site keeps today's key.
+ */
+function MetalKey({ navRef, focused, label, active = false, pip = false, onPress, fontSize = 12, style }: {
+  navRef: React.MutableRefObject<View | null>; focused: boolean; label: string; active?: boolean; pip?: boolean;
+  onPress?: () => void; fontSize?: number; style?: object;
+}) {
+  return (
+    <PopupKey ref={navRef as any} label={label} active={active} pip={pip} onPress={onPress} focused={focused}
+      height={36} fontSize={fontSize} style={[{ flex: 1, minWidth: '22%' }, style]} />
+  );
+}
+
+function NavItem({ onPress, children }: {
+  onPress?: () => void;
+  children: (focused: boolean, ref: React.MutableRefObject<View | null>) => React.ReactNode;
+}) {
+  const { focused, viewRef } = useNavButton(onPress);
+  return <>{children(focused, viewRef)}</>;
+}
+
+function fmtHz(hz: number) {
+  return hz >= 1000 ? (hz / 1000).toFixed(1) + ' kHz' : hz + ' Hz';
+}
+
+// Common analog/voice demodulators shown as buttons; everything else the server
+// offers (digital, decoders, sondes…) goes into the in-popup dropdown.
+const COMMON_IDS = ['nfm', 'fm', 'wfm', 'am', 'sam', 'lsb', 'usb', 'cw', 'cwu', 'cwl', 'data'];
+const DEC_COL = '#52dc64';   // active-decoder accent (matches VTS live-data green)
+
+// ── Decoder-settings helpers (moved with the decoders from MenuSheet §4.3) ──────
+function SubLabel({ label, small }: { label: string; small?: boolean }) {
+  const pt = usePopupTheme();
+  return <Text style={[dst.subLabel, !pt.metal && { color: pt.ink.textDim }, small && { fontSize: 9, opacity: 0.7 },
+                       pt.metal && { ...engraveText(pt), fontWeight: '700' }]}>{label}</Text>;
+}
+function OptRow({ children }: { children: React.ReactNode }) {
+  return <NavRow><View style={dst.optRow}>{children}</View></NavRow>;
+}
+function SegBtn({ label, active, onPress }: { label: string; active: boolean; onPress: () => void }) {
+  const focusC = useNavFocus();   // ★ focus ring: white on green controls (Stuart, 2026-10-12)
+  const { focused, viewRef } = useNavButton(onPress);
+  const pt = usePopupTheme();
+  if (pt.metal) {
+    return <PopupKey ref={viewRef as any} label={label} active={active} pip onPress={onPress} focused={focused}
+                     height={30} fontSize={10} style={{ flexGrow: 1, minWidth: '18%' }} />;
+  }
+  return (
+    <TouchableOpacity ref={viewRef as any}
+      // ★ A selector: the CONTROLS colour on the default chassis (Stuart, 2026-10-12) — it was the decoder green.
+      style={[dst.seg, { borderColor: pt.ink.keyBorder },
+              active && { borderColor: pt.gold.selBorder, backgroundColor: pt.ink.keyBgAct },
+              focused && { borderColor: focusC.ring, borderWidth: 2 }]}
+      onPress={onPress} activeOpacity={0.7}>
+      <Text style={[dst.segText, { color: active ? pt.gold.sel : pt.ink.key }]}>{label}</Text>
+    </TouchableOpacity>
+  );
+}
+function RttySettingsRows({ s, onChange }: { s: RttySettings; onChange: (s: RttySettings) => void }) {
+  const presetKey = Object.entries(RTTY_PRESETS).find(([, p]) =>
+    p.shift === s.shift && p.baud === s.baud && p.encoding === s.encoding && p.inverted === s.inverted && !!p.auto === !!s.auto
+    && (p.stop ?? 1.5) === (s.stop ?? 1.5) && !p.usos === !s.usos)?.[0] ?? '';
+  // ★ The full manual spec (utils/rttySpec.ts). A hand-picked value turns AUTO off; under AUTO nothing manual is lit.
+  const set = (patch: Partial<RttySettings>) => onChange({ ...s, ...patch, auto: false });
+  const man = !s.auto;
+  const ascii = s.encoding === 'ASCII', sitor = s.encoding === 'CCIR476';
+  return (
+    <>
+      <SubLabel label="Preset" />
+      <OptRow>{([['auto', 'AUTO'], ['ham', 'HAM'], ['weather', 'WX'], ['sitor-b', 'SITOR-B']] as const).map(([k, l]) => (
+        <SegBtn key={k} label={l} active={presetKey === k} onPress={() => onChange({ ...RTTY_PRESETS[k] })} />
+      ))}</OptRow>
+      <SubLabel label="Shift (Hz)" />
+      <OptRow>{RTTY_SHIFTS.map(v => (
+        <SegBtn key={v} label={String(v)} active={man && s.shift === v} onPress={() => set({ shift: v })} />
+      ))}</OptRow>
+      <SubLabel label="Baud" />
+      {RTTY_BAUD_ROWS.map((row, i) => (
+        <OptRow key={i}>{row.map(v => (
+          <SegBtn key={v} label={String(v)} active={man && s.baud === v} onPress={() => set({ baud: v })} />
+        ))}</OptRow>
+      ))}
+      <SubLabel label="Encoding" />
+      <OptRow>{(['ITA2', 'ASCII', 'CCIR476'] as const).map(v => (
+        <SegBtn key={v} label={v === 'CCIR476' ? 'SITOR-B' : v} active={man && s.encoding === v}
+                onPress={() => set({ encoding: v, ...(v === 'ASCII' && (s.stop ?? 1.5) === 1.5 ? { stop: 1 } : {}) })} />
+      ))}</OptRow>
+      {ascii && (<>
+        <SubLabel label="Data bits" />
+        <OptRow>{([7, 8] as const).map(v => (
+          <SegBtn key={v} label={String(v)} active={man && (s.dataBits ?? 7) === v} onPress={() => set({ dataBits: v })} />
+        ))}</OptRow>
+        <SubLabel label="Parity" />
+        <OptRow>{RTTY_PARITIES.map(([v, l]) => (
+          <SegBtn key={v} label={l} active={man && (s.parity ?? 'N') === v} onPress={() => set({ parity: v })} />
+        ))}</OptRow>
+      </>)}
+      {!sitor && (<>
+        <SubLabel label="Stop bits" />
+        <OptRow>{rttyStops(s.encoding).map(v => (
+          <SegBtn key={v} label={String(v)} active={man && (s.stop ?? (ascii ? 1 : 1.5)) === v} onPress={() => set({ stop: v })} />
+        ))}</OptRow>
+      </>)}
+      <OptRow>
+        <SegBtn label={s.inverted ? 'INVERT: ON' : 'INVERT: OFF'} active={s.inverted}
+                onPress={() => set({ inverted: !s.inverted })} />
+      </OptRow>
+      {s.encoding === 'ITA2' && (
+        <OptRow>
+          <SegBtn label={s.usos ? 'UNSHIFT ON SPACE: ON' : 'UNSHIFT ON SPACE: OFF'} active={!!s.usos}
+                  onPress={() => set({ usos: !s.usos })} />
+        </OptRow>
+      )}
+    </>
+  );
+}
+
+interface ModeSelectorProps {
+  visible:  boolean;
+  current:  Mode;
+  /** Gated demodulator list (OWRX reports its own, incl. WFM/digital). When
+   *  absent, the default UberSDR MODES are shown. */
+  modes?:   { id: string; label: string }[];
+  /** OWRX secondary decoder running on top of the carrier (e.g. 'sstv'/'fax').
+   *  Highlighted separately so the carrier demod (`current`) stays lit too. */
+  activeDecoder?: string;
+  onSelect: (mode: Mode) => void;
+  onClose:  () => void;
+  /** ★★★ THE QUICK-ACCESS GAIN SLIDER WAS REMOVED (2026-07-30). It only ever spoke ONE radio's
+   *  gain model — the RTL's list of discrete tuner gains — and three are supported: the Airspy HF+
+   *  has no variable gain at all (fixed front end, +6 dB preamp, 0-48 dB attenuator in 6 dB steps)
+   *  and the SDRplay RSP uses IF gain reduction with an LNA state table. So on two of the three it
+   *  was a live-looking control that did nothing, or worse, described the hardware wrongly.
+   *  ★★ LocalHardwarePanel already branches on radio.driver and draws the RIGHT control for each —
+   *  that is where gain belongs. Stuart: "I would rather a control be removed if it only works in
+   *  one scenario than keep it there dead."
+   *  If it comes back, it must be per-radio like the panel, not a second copy of the RTL slider. */
+  /** Bandwidth (passband) — a demodulator control, so it lives here under the
+   *  mode grid. Mirrored sliders around the carrier; SYNC mirrors both edges. */
+  filterLow?:    number;
+  filterHigh?:   number;
+  bwEdgeMax?:    number;   // per-edge half-width cap (Hz) for the active mode
+  bwEdgeMin?:    number;   // per-edge half-width floor (Hz) — VibeServer WFM has one
+  onFilterBoth?: (low: number, high: number) => void;
+  // SERVER MAPS (relocated from MenuSheet §4.4). SDRScreen computes the guard
+  // (UberSDR feeds only — hidden for OWRX/Kiwi/local); we just render the buttons.
+  showServerMaps?: boolean;
+  onServerMap?:    (kind: 'hfdl' | 'digi' | 'cw') => void;
+
+  // CLIENT DECODERS (relocated from MenuSheet §4.3). null = don't show (OWRX, or
+  // landscape on a non-tablet where the settings callout has no room). SDRScreen bundles
+  // the state so the interface stays small.
+  decoderControls?: {
+    decMode: string | null; decOn: boolean; isLocal: boolean;
+    onDecToggle: (m: DecId) => void;
+    /** ★ ADVANCED RDS is NOT a DecoderClient decoder — it is a server-side analyser switched
+     *  by one control message, so it deliberately does not join the DecId union. It sits in
+     *  this row because that is where a user looks for "show me more about this signal",
+     *  and it appears only on a VibeServer in WFM, where it is the only place it means
+     *  anything. Offering a dead button elsewhere reads as broken support, not as
+     *  "unavailable here". */
+    advRdsAvail?: boolean; advRdsOn?: boolean; onAdvRds?: () => void;
+    /** ★★★ DAB, and it belongs beside the decoders rather than in the mode grid. It is not a
+     *  demodulator you point at a frequency: the SERVER retunes to a block, sets its own sample
+     *  rate and refuses tune and zoom for as long as it runs. Offered only when the server says it
+     *  can — a receiver locked to FM, or held below 2.048 MS/s, never draws it (AGENTS.md: a
+     *  control that is visible and refused reads as a broken feature, not a blocked one).
+     *  ★ PRESSING IT WHILE IT IS ON LEAVES DAB. Stuart, 2026-09-08: pressing DAB again "deactivates
+     *  DAB fully rather than restore the box" — which is correct for THIS button; it is the
+     *  decoder box's own X that was conflating the window with the mode. */
+    dabAvail?: boolean; dabOn?: boolean; onDab?: () => void;
+    /** ★★★ THE SLUGS THIS RECEIVER PUBLISHES (`/api/extensions`), or null for "never asked".
+     *  A decoder the server does not run is a DEAD CONTROL — it presses, and nothing happens. So
+     *  the row is filtered to what is actually there. null offers everything, because a failed
+     *  fetch is not evidence of absence. */
+    serverExtensions?: string[] | null;
+    rttySettings?: RttySettings; onRttySettings?: (s: RttySettings) => void;
+    /** '' / 'auto' = choose from the tuned frequency. Anything else forces that station. */
+    timeStation?: string; onTimeStation?: (s: string) => void;
+    wefaxLpm?: number; onWefaxLpm?: (v: number) => void;
+  } | null;
+  // OWRX MAP + FILES pages (relocated from MenuSheet OPENWEBRX section) — same
+  // "what's on this signal" family. null = not OWRX.
+  owrxPages?: { onMap: () => void; onFiles: () => void } | null;
+  // SERVER EXTENSIONS / DECODED SPOTS (relocated from MenuSheet §4.3). null = don't show.
+  /** ★★★ WHAT THE OWNER SWITCHED OFF (the server's `blocked` list, lower-case ids). Applies to
+   *  the decoders and the spots exactly as SDRScreen already applies it to the demodulators: a
+   *  blocked decoder is not drawn, not drawn-and-refused. 'spots' covers digital spots AND the
+   *  map — the map is nothing without the spots. And when the CLIENT DECODERS section would hold
+   *  nothing but DAB, DAB moves up into the demodulator grid instead of sitting alone under its
+   *  own heading (Stuart, 2026-09-17: "when only one button is left simply move it to the
+   *  demodulators tab"). */
+  blocked?: Set<string>;
+  spotsControls?: {
+    label: string; spotsKind: string | null;
+    onSpotsToggle: (k: 'digi' | 'cw') => void; onSpotsMap?: () => void;
+    showCwStt: boolean; showMap: boolean;
+    sttActive: boolean; sttSelected: boolean; onSttToggle: () => void;
+  } | null;
+}
+
+export default function ModeSelector({ visible, current, modes, activeDecoder, onSelect, onClose,
+  filterLow = 0, filterHigh = 0, bwEdgeMax = 6000, bwEdgeMin = 0, onFilterBoth,
+  showServerMaps = false, onServerMap, owrxPages,
+  decoderControls, spotsControls, blocked }: ModeSelectorProps) {
+  const focusC = useNavFocus();   // ★ focus ring: white on green controls (Stuart, 2026-10-12)
+  const isBlocked = (id: string) => !!blocked && blocked.has(id);
+  /* The client decoders this receiver both runs and allows — the same filter the row applies. */
+  const clientDecs = (['rtty', 'navtex', 'wefax', 'sstv', 'time'] as DecId[]).filter(k => {
+    if (isBlocked(k)) return false;
+    const ext = decoderControls?.serverExtensions;
+    if (!ext || !ext.length) return true;
+    const slug = k === 'rtty' ? 'fsk' : k === 'time' ? 'clock' : k;
+    return ext.includes(slug);
+  });
+  const advRdsShown = !!decoderControls?.advRdsAvail && !isBlocked('rds');
+  const spotsShown = !!spotsControls && !isBlocked('spots');
+  /* ★ DAB is the lone survivor: nothing else to decode, no spots section either — so the
+   *  decoders section is dropped and DAB is drawn with the demodulators. */
+  const dabInGrid = !!decoderControls?.dabAvail && clientDecs.length === 0 && !advRdsShown && !spotsShown;
+  const decSectionShown = !!decoderControls && !dabInGrid
+    && (clientDecs.length > 0 || advRdsShown || !!decoderControls.dabAvail);
+  const { theme: theme0 } = useTheme();
+  const surf = usePopupSurface();
+  const pt = usePopupTheme();
+  /* ★★ THE DEFAULT SKIN FOLLOWS THE USER'S COLOURS (Stuart, 2026-10-12: "yes colours apply everywhere including
+   *  directory if possible"): the legacy theme's button / section colours are swapped for the popup tokens —
+   *  keys and selectors in the CONTROLS colour, section heads in the TEXT colour. Silver / black keep `theme0`
+   *  exactly (they draw MetalKey / engraved text and already follow the rule).
+   *  ★ A RUNNING decoder (and DAB / ADV RDS / spots / STT on) keeps its own colour: it is the "live" meaning
+   *  the VTS green stands for — `dec` = the selected-item meaning, green, or white on green / teal text. */
+  const t = useMemo(() => pt.metal ? theme0 : {
+    ...theme0,
+    barBorder: pt.ink.border, btnBorder: pt.ink.keyBorder, btnActiveBg: pt.ink.keyBgAct,
+    btnActiveBdr: pt.gold.selBorder, btnActiveText: pt.gold.sel, btnText: pt.ink.key, sectionColor: pt.ink.section,
+  }, [theme0, pt]);
+  const dec   = pt.metal ? DEC_COL : pt.ink.selected;
+  const decBg = pt.metal ? 'rgba(80,220,100,0.14)' : pt.ink.selectedBg;
+  const bwFill = pt.metal ? BW_GOLD : pt.gold.fill;
+  const bwRest = pt.metal ? BW_MUTED : pt.ink.keyBorder;
+  const metalFrame = usePopupFrame(16, true);
+  /** Section headers: engraved into the plate on silver / black (§10.3). */
+  const secLbl = pt.metal ? { ...engraveText(pt), fontWeight: '700' as const } : { color: t.sectionColor, fontFamily: t.font };
+  const rule = { borderTopColor: pt.metal ? pt.rule : pt.ink.divider };
+  const { height: winH, width: winW } = useWindowDimensions();
+  // ★ "ADV RDS" was an abbreviation forced by nothing — the button spans the whole row and has
+  //   room to spare. Only the very narrowest phones need the short form (Stuart, 2026-07-28).
+  const advRdsLabel = winW >= 340 ? 'ADVANCED RDS' : 'ADV RDS';
+  const isWhite = t.name === 'white';
+  const [moreOpen, setMoreOpen] = useState(false);
+  // ★★★ SYNC DEFAULTS ON FOR A DUAL-SIDEBAND MODE. On AM, SAM, DSB or any FM the passband IS
+  // symmetric about the carrier — the two edges are one number wearing two hats — so starting with
+  // them unlinked means every bandwidth change has to be made twice, and a user who moves only one
+  // has quietly made the filter lopsided on a signal that has no reason to be
+  // (Stuart, 2026-07-31). SSB and CW are the opposite: one sideband, edges genuinely independent.
+  // ★★ Keyed on the CLASS, not the mode, so it flips only when crossing between symmetric and
+  // single-sideband. Toggling it by hand within a mode therefore STICKS — switching AM→SAM will not
+  // undo your choice, and we are not fighting the user every render.
+  const symmetric = ['am', 'sam', 'dsb', 'fm', 'nfm', 'wfm'].includes(String(current).toLowerCase());
+  const [bwSync, setBwSync] = useState(symmetric);
+  useEffect(() => { setBwSync(symmetric); }, [symmetric]);
+  const bwStep = bwEdgeMax > 20000 ? 1000 : 50;
+  const showBw = onFilterBoth != null;
+  // Collapse the decoder dropdown when the sheet closes, so reopening it lands on
+  // the current decoder (the scroll-to-active effect only fires on open) instead
+  // of staying open scrolled to the top.
+  useEffect(() => { if (!visible) setMoreOpen(false); }, [visible]);
+
+  const list = modes && modes.length ? modes : MODES.map(m => ({ id: m, label: m.toUpperCase() }));
+  const common = list.filter(m => COMMON_IDS.includes(m.id.toLowerCase()));
+  // Decoder/digital list — OWRX reports these in server-add order (no order at
+  // all), so sort alphabetically by label to make the long list scannable.
+  const others = useMemo(
+    () => list.filter(m => !COMMON_IDS.includes(m.id.toLowerCase()))
+              .sort((a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: 'base' })),
+    [list],
+  );
+  const currentInOthers = others.find(m => m.id === current);
+  const activeDecInOthers = activeDecoder ? others.find(m => m.id === activeDecoder) : undefined;
+  // The carrier label for the "Decoding X over Y" caption (e.g. USB).
+  const carrierLabel = (common.find(m => m.id === current) ?? list.find(m => m.id === current))?.label.toUpperCase() ?? String(current).toUpperCase();
+
+  // Remember the spot: when the dropdown opens, jump to the active decoder so
+  // the user lands where they were instead of scrolling a long list.
+  const moreScroll = useRef<ScrollView | null>(null);
+  const itemY = useRef<Record<string, number>>({});
+  useEffect(() => {
+    if (!moreOpen) return;
+    const target = activeDecInOthers ?? currentInOthers;   // active decoder, else current mode
+    if (!target) return;
+    // Read the captured y INSIDE the delay so onLayout has populated it first.
+    const id = setTimeout(() => {
+      const y = itemY.current[target.id];
+      if (y != null) moreScroll.current?.scrollTo({ y: Math.max(0, y - 8), animated: false });
+    }, 60);
+    return () => clearTimeout(id);
+  }, [moreOpen, currentInOthers, activeDecInOthers]);
+
+  const pick = (id: string) => { onSelect(id as Mode); onClose(); };
+
+  // Keyboard / D-pad navigation — shared machinery (PanelNav). Each grid is a NavRow,
+  // so up/down moves between grids and left/right within one.
+  // ★ [D] AGAIN OPENS THE DECODERS LIST. D opens this card from the main screen, so pressing
+  // it again to reach the long digital/decoder list is the obvious follow-through — and it
+  // saves arrowing past the whole mode grid to get there. Backspace leaves it without
+  // choosing, like every other dropdown.
+  //
+  // No double-fire on the way in: SDRScreen ignores letters once a panel is open, and this
+  // listener only exists while the card is visible.
+  const kbSeen = useKeyboardMode();
+  useEffect(() => {
+    if (!visible) return;
+    const emitter = new NativeEventEmitter(NativeModules.VibePowerModule);
+    const sub = emitter.addListener('VibeKeyDown', (e: { key: string }) => {
+      if (e?.key === 'D' && others.length > 0) setMoreOpen(o => !o);
+    });
+    return () => sub.remove();
+  }, [visible, others.length]);
+
+  const { navCtx, scrollProps } = usePanelNav(visible, {
+    onTimeout: onClose,
+    // Backspace closes the decoder list first; only then does it mean anything else.
+    onBack: () => { if (moreOpen) setMoreOpen(false); },
+  });
+
+  return (
+    <Modal visible={visible} transparent animationType="none" onRequestClose={onClose}
+           supportedOrientations={['portrait', 'landscape', 'landscape-left', 'landscape-right']}>
+      <RotateSheet><SheetRise>
+      {/* ★★★ Transparency OFF: the tap-to-close view stays, the dim goes (§10.2). */}
+      {/* ★★ NO DIM behind a bottom sheet (Stuart, 2026-10-04): the scrim filled only the space ABOVE the sheet, so on a
+          wide window — sheets are capped at 640 pt — the top half went dark and the strips beside the sheet stayed
+          clean. "I don't mind not having the transparency layer when the menu is up". The tap-to-close view stays. */}
+      <PopupScrim style={st.backdrop} color="transparent" onPress={onClose} onTouchStart={noteTouchInteraction} />
+      <View style={[st.sheet, sheetCap, { borderTopColor: t.barBorder }, surf.opaque && !pt.metal && { backgroundColor: surf.fill(SHEET_BG) },
+                    metalFrame, metalFrame && { paddingTop: 0 }]} onTouchStart={noteTouchInteraction}>
+        <PopupPlate />
+        <PopupHandle />
+        {/* Scrolls when the content (decoders + callout + extensions + maps) overflows on a
+            small screen (§7). Capped so big screens render static as before. */}
+        <ScrollView {...scrollProps} style={{ maxHeight: winH * 0.82 }} showsVerticalScrollIndicator={false}
+                    keyboardShouldPersistTaps="handled">
+        <NavCtx.Provider value={navCtx}>
+        <Text style={[st.sheetLabel, secLbl]}>
+          DEMODULATOR
+        </Text>
+        <NavRow><View style={st.grid}>
+          {common.map(m => (
+            <NavItem key={m.id} onPress={() => pick(m.id)}>{(navFocused, navRef) => pt.metal ? (
+              <MetalKey navRef={navRef} focused={navFocused} label={m.label.toUpperCase()} active={m.id === current} pip
+                onPress={() => pick(m.id)} fontSize={13} />
+            ) : (
+            <TouchableOpacity
+              ref={navRef as any}
+              style={[
+                st.btn,
+                { borderColor: t.btnBorder, paddingVertical: isWhite ? 12 : 10 },
+                m.id === current && { backgroundColor: t.btnActiveBg, borderColor: t.btnActiveBdr },
+                navFocused && { borderColor: focusC.ring, borderWidth: 2 },
+              ]}
+              onPress={() => pick(m.id)}
+            >
+              <Text style={[
+                st.btnText,
+                { fontFamily: t.font, fontSize: isWhite ? 15 : 14, color: t.btnText },
+                m.id === current && { color: t.btnActiveText },
+              ]}>
+                {m.label.toUpperCase()}
+              </Text>
+            </TouchableOpacity>
+            )}</NavItem>
+          ))}
+          {dabInGrid && decoderControls && (
+            <NavItem key="dab" onPress={() => decoderControls.onDab?.()}>{(navFocused, navRef) => pt.metal ? (
+              <MetalKey navRef={navRef} focused={navFocused} label="DAB" active={!!decoderControls.dabOn} pip
+                onPress={() => decoderControls.onDab?.()} fontSize={13} />
+            ) : (
+            <TouchableOpacity ref={navRef as any}
+              style={[st.btn,
+                { borderColor: t.btnBorder, paddingVertical: isWhite ? 12 : 10 },
+                decoderControls.dabOn && { backgroundColor: t.btnActiveBg, borderColor: t.btnActiveBdr },
+                navFocused && { borderColor: focusC.ring, borderWidth: 2 }]}
+              onPress={() => decoderControls.onDab?.()} activeOpacity={0.8}>
+              <Text style={[st.btnText,
+                { fontFamily: t.font, fontSize: isWhite ? 15 : 14, color: t.btnText },
+                decoderControls.dabOn && { color: t.btnActiveText }]}>
+                DAB
+              </Text>
+            </TouchableOpacity>
+            )}</NavItem>
+          )}
+        </View></NavRow>
+
+        {/* Bandwidth — mirrored sliders around the carrier: slide the LEFT one
+            LEFT to widen the lower sideband, the RIGHT one RIGHT to widen the
+            upper. SYNC mirrors both edges (AM/FM symmetric). */}
+        {showBw && (
+          <View style={st.bwMirrorRow}>
+            <Text style={[st.bwEdgeVal, !pt.metal && { color: pt.gold.value }, pt.metal && { ...engraveText(pt, pt.value), fontWeight: '700' }]}>{filterLow >= 0 ? '+' : '−'}{fmtHz(Math.abs(filterLow))}</Text>
+            <NavSlider style={st.bwHalfSlider} mirror
+              minimumValue={-bwEdgeMax} maximumValue={-bwEdgeMin} step={bwStep}
+              value={Math.max(-bwEdgeMax, Math.min(-bwEdgeMin, filterLow))}
+              onValueChange={(v: number) => {
+                if (bwSync) onFilterBoth?.(v, -v);
+                else        onFilterBoth?.(v, filterHigh);
+              }}
+              minimumTrackTintColor={bwRest} maximumTrackTintColor={bwFill}
+              thumbTintColor={pt.gold.thumb} />
+            <NavRow><NavItem onPress={() => setBwSync(p => !p)}>{(navFocused, navRef) => pt.metal ? (
+              <PopupKey ref={navRef as any} label="SYNC" active={bwSync} pip onPress={() => setBwSync(p => !p)}
+                focused={navFocused} height={32} fontSize={11} hitSlop={6} style={{ minWidth: 62 }} />
+            ) : (
+            <TouchableOpacity hitSlop={6} ref={navRef as any}
+              style={[st.bwSyncBtn, { borderColor: pt.ink.keyBorder }, bwSync && { borderColor: pt.gold.selBorder, backgroundColor: pt.ink.keyBgAct },
+                      navFocused && { borderColor: focusC.ring, borderWidth: 2 }]}
+              onPress={() => setBwSync(p => !p)} activeOpacity={0.7}>
+              <Text style={[st.bwSyncTxt, { color: bwSync ? pt.gold.sel : pt.ink.key }]}>SYNC</Text>
+            </TouchableOpacity>
+            )}</NavItem></NavRow>
+            <NavSlider style={st.bwHalfSlider}
+              minimumValue={bwEdgeMin} maximumValue={bwEdgeMax} step={bwStep}
+              value={Math.min(bwEdgeMax, Math.max(bwEdgeMin, filterHigh))}
+              onValueChange={(v: number) => {
+                if (bwSync) onFilterBoth?.(-v, v);
+                else        onFilterBoth?.(filterLow, v);
+              }}
+              minimumTrackTintColor={bwFill} maximumTrackTintColor={bwRest}
+              thumbTintColor={pt.gold.thumb} />
+            <Text style={[st.bwEdgeVal, !pt.metal && { color: pt.gold.value }, pt.metal && { ...engraveText(pt, pt.value), fontWeight: '700' }]}>{filterHigh < 0 ? '−' : '+'}{fmtHz(Math.abs(filterHigh))}</Text>
+          </View>
+        )}
+
+        {/* Combo dropdown: all the digital / decoder modes the server offers */}
+        {others.length > 0 && (
+          <View style={st.moreWrap}>
+            <NavRow><NavItem onPress={() => setMoreOpen(o => !o)}>{(navFocused, navRef) => pt.metal ? (
+              // ★ Silver / black: a dome key whose pip is lit while a digital mode / decoder is the one in use.
+              <PopupKey ref={navRef as any} active={!!(activeDecInOthers || currentInOthers)} pip
+                onPress={() => setMoreOpen(o => !o)} focused={navFocused} height={38} style={{ alignSelf: 'stretch' }}
+                accessibilityLabel={activeDecInOthers?.label ?? currentInOthers?.label ?? 'Digital and decoders'}>
+                {(legend) => (
+                  <View style={st.moreHeadMetal}>
+                    {kbSeen && <View style={[st.keyCap, { borderColor: focusC.ring }]}><Text style={[st.keyCapText, { color: focusC.ring }]}>D</Text></View>}
+                    <Text style={[st.moreHeadText, { fontFamily: 'Atkinson Hyperlegible', fontWeight: '700', letterSpacing: 1,
+                                  color: legend }]} numberOfLines={1}>
+                      {activeDecInOthers ? activeDecInOthers.label.toUpperCase()
+                        : currentInOthers ? currentInOthers.label.toUpperCase()
+                        : `DIGITAL / DECODERS (${others.length})`}
+                    </Text>
+                    <Text style={[st.moreChevron, { color: legend }]}>{moreOpen ? '▴' : '▾'}</Text>
+                  </View>
+                )}
+              </PopupKey>
+            ) : (
+            <TouchableOpacity
+              ref={navRef as any}
+              style={[st.moreHead, { borderColor: t.btnBorder },
+                      currentInOthers && { borderColor: t.btnActiveBdr, backgroundColor: t.btnActiveBg },
+                      activeDecInOthers && { borderColor: dec, backgroundColor: decBg },
+                      navFocused && { borderColor: focusC.ring, borderWidth: 2 }]}
+              onPress={() => setMoreOpen(o => !o)}
+              activeOpacity={0.8}>
+              {kbSeen && (
+                <View style={[st.keyCap, { borderColor: focusC.ring }]}><Text style={[st.keyCapText, { color: focusC.ring }]}>D</Text></View>
+              )}
+              <Text style={[st.moreHeadText, { fontFamily: t.font },
+                            { color: activeDecInOthers ? dec : currentInOthers ? t.btnActiveText : t.btnText }]} numberOfLines={1}>
+                {activeDecInOthers ? activeDecInOthers.label.toUpperCase()
+                  : currentInOthers ? currentInOthers.label.toUpperCase()
+                  : `DIGITAL / DECODERS (${others.length})`}
+              </Text>
+              <Text style={[st.moreChevron, { color: t.btnText }]}>{moreOpen ? '▴' : '▾'}</Text>
+            </TouchableOpacity>
+            )}</NavItem></NavRow>
+            {moreOpen && (
+              <ScrollView ref={moreScroll} style={[st.moreList, { borderColor: t.btnBorder }, pt.metal && windowStyle(pt)]}
+                          /* ★ scroll lane: full-width text rows, each inset 12 pt by moreItem's own padding */
+                          /* ★★ nestedScrollEnabled: on Android a ScrollView inside the sheet's own ScrollView
+                           *  gets NO drags without it — the sheet takes them all, so a 42-mode OpenWebRX+ list
+                           *  showed its first six and nothing below (GitHub #53). iOS ignores the prop. Every
+                           *  other dropdown here (colour map, profiles, band limits) already had it. */
+                          nestedScrollEnabled
+                          keyboardShouldPersistTaps="handled">
+                {others.map(m => (
+                  <NavRow key={m.id}><MoreItem onPress={() => pick(m.id)}
+                    onReveal={() => {
+                      const y = itemY.current[m.id];
+                      if (y != null) moreScroll.current?.scrollTo({ y: Math.max(0, y - 60), animated: true });
+                    }}>{(navFocused, navRef) => (
+                  <TouchableOpacity
+                    ref={navRef as any}
+                    // ★ Focus is a background TINT here, not a border. moreItem has only
+                    // a hairline BOTTOM border, so adding a 2px border on all sides would
+                    // shift every row in the list as focus moved down it.
+                    style={[st.moreItem, { borderBottomColor: pt.metal ? pt.winRule : t.barBorder },
+                            navFocused && { backgroundColor: focusC.tint(0.16) }]}
+                    onPress={() => pick(m.id)}
+                    onLayout={e => { itemY.current[m.id] = e.nativeEvent.layout.y; }}
+                    activeOpacity={0.7}>
+                    <Text style={[st.moreItemText, { fontFamily: t.font },
+                                  // ★ Silver / black: the list is a recessed window — the text colour, the
+                                  //   chosen row lit with the ✓ (neon under Nixie).
+                                  pt.metal
+                                    ? { fontFamily: 'Atkinson Hyperlegible',
+                                        color: m.id === activeDecoder || m.id === current ? pt.readout : pt.winText,
+                                        ...(m.id === activeDecoder || m.id === current
+                                          ? { textShadowColor: pt.readoutGlow, textShadowRadius: 4, textShadowOffset: { width: 0, height: 0 } } : null) }
+                                    : { color: m.id === activeDecoder ? dec : m.id === current ? t.btnActiveText : t.btnText }]}>
+                      {m.id === activeDecoder || m.id === current ? '✓ ' : ''}{m.label.toUpperCase()}
+                    </Text>
+                  </TouchableOpacity>
+                  )}</MoreItem></NavRow>
+                ))}
+              </ScrollView>
+            )}
+            {/* Advisory only for decoders that ride on a carrier (RTTY/WEFAX/SSTV
+                etc., where the decoder id differs from the current demod). OWRX
+                decodes whatever sideband you're on — we don't force it. Standalone
+                decoders (ADSB/POCSAG, where current === the decoder) need nothing. */}
+            {!!activeDecInOthers && activeDecoder !== current && (
+              <Text style={[st.decCaption, { fontFamily: t.font, color: dec }, pt.metal && engraveText(pt, pt.note)]}>
+                ⚠ {activeDecInOthers.label.toUpperCase()} decodes your demodulator's audio — set the correct sideband (USB/LSB) above before using it.
+              </Text>
+            )}
+          </View>
+        )}
+
+        {/* CLIENT DECODERS — relocated from MenuSheet (§4.3). Below the mode grid + passband:
+            a decoder rides on the demod you set above. Selecting one starts DecoderClient;
+            its settings drop into a callout beneath the row; tapping again tears it down. */}
+        {decSectionShown && decoderControls && (
+          <View style={[dst.decWrap, rule]}>
+            <Text style={[st.sheetLabel, secLbl, { marginBottom: 8 }]}>
+              CLIENT DECODERS
+            </Text>
+            <NavRow><View style={st.grid}>
+              {/* No MORSE — the decoder was dropped (too heavy), so it's not offered. */}
+              {/* ★ TIME reads the standard time signals — MSF, DCF77, WWV/WWVH, WWVB, RWM. It
+                  picks the station from the frequency you are on, so there is nothing to choose
+                  here beyond turning it on. */}
+              {/* ★★★ ONLY WHAT THIS RECEIVER RUNS. The names are UberSDR's, so the mapping sits
+                     here at the point of use: our `rtty` is their `fsk`, our `time` is their
+                     `clock`, and the rest match. A server without wefax no longer offers a WEFAX
+                     button that does nothing (AGENTS.md — never offer a control whose every use is
+                     a no-op).
+                  ★ An unknown list (null, or a receiver that would not answer) offers them ALL,
+                    which is exactly today's behaviour — not being able to ask must never look the
+                    same as "the server hasn't got it". */}
+              {clientDecs.map(k => {
+                const active = decoderControls.decMode === k && decoderControls.decOn;
+                const selected = decoderControls.decMode === k && !decoderControls.decOn;
+                return (
+                  <NavItem key={k} onPress={() => decoderControls.onDecToggle(k)}>{(navFocused, navRef) => pt.metal ? (
+                    <MetalKey navRef={navRef} focused={navFocused} label={k.toUpperCase()} active={active || selected} pip
+                      onPress={() => decoderControls.onDecToggle(k)} />
+                  ) : (
+                  <TouchableOpacity ref={navRef as any}
+                    style={[st.btn, { borderColor: (active || selected) ? dec : t.btnBorder, paddingVertical: 10 },
+                            active && { backgroundColor: decBg },
+                            navFocused && { borderColor: focusC.ring, borderWidth: 2 }]}
+                    onPress={() => decoderControls.onDecToggle(k)} activeOpacity={0.8}>
+                    <Text style={[st.btnText, { fontFamily: t.font, fontSize: 13, color: (active || selected) ? dec : t.btnText }]}>
+                      {k.toUpperCase()}
+                    </Text>
+                  </TouchableOpacity>
+                  )}</NavItem>
+                );
+              })}
+              {decoderControls.dabAvail && (
+                <NavItem key="dab" onPress={() => decoderControls.onDab?.()}>{(navFocused, navRef) => pt.metal ? (
+                  <MetalKey navRef={navRef} focused={navFocused} label="DAB" active={!!decoderControls.dabOn} pip
+                    onPress={() => decoderControls.onDab?.()} />
+                ) : (
+                <TouchableOpacity ref={navRef as any}
+                  style={[st.btn, { borderColor: decoderControls.dabOn ? dec : t.btnBorder, paddingVertical: 10 },
+                          decoderControls.dabOn && { backgroundColor: decBg },
+                          navFocused && { borderColor: focusC.ring, borderWidth: 2 }]}
+                  onPress={() => decoderControls.onDab?.()} activeOpacity={0.8}>
+                  <Text numberOfLines={1}
+                        style={[st.btnText, { fontFamily: t.font, fontSize: 13, color: decoderControls.dabOn ? dec : t.btnText }]}>
+                    DAB
+                  </Text>
+                </TouchableOpacity>
+                )}</NavItem>
+              )}
+              {advRdsShown && (
+                <NavItem key="advrds" onPress={() => decoderControls.onAdvRds?.()}>{(navFocused, navRef) => pt.metal ? (
+                  <MetalKey navRef={navRef} focused={navFocused} label={advRdsLabel} active={!!decoderControls.advRdsOn} pip
+                    onPress={() => decoderControls.onAdvRds?.()} />
+                ) : (
+                <TouchableOpacity ref={navRef as any}
+                  style={[st.btn, { borderColor: decoderControls.advRdsOn ? dec : t.btnBorder, paddingVertical: 10 },
+                          decoderControls.advRdsOn && { backgroundColor: decBg },
+                          navFocused && { borderColor: focusC.ring, borderWidth: 2 }]}
+                  onPress={() => decoderControls.onAdvRds?.()} activeOpacity={0.8}>
+                  <Text numberOfLines={1}
+                        style={[st.btnText, { fontFamily: t.font, fontSize: 13, color: decoderControls.advRdsOn ? dec : t.btnText }]}>
+                    {advRdsLabel}
+                  </Text>
+                </TouchableOpacity>
+                )}</NavItem>
+              )}
+            </View></NavRow>
+            {decoderControls.decMode === 'rtty' && decoderControls.rttySettings && decoderControls.onRttySettings && (
+              <View style={[dst.callout, pt.metal ? { borderColor: pt.rule, backgroundColor: 'transparent' }
+                                       : { borderColor: dec, backgroundColor: `rgba(${pt.ink.m.selectedRgb},0.06)` }]}>
+                <RttySettingsRows s={decoderControls.rttySettings} onChange={decoderControls.onRttySettings} />
+              </View>
+            )}
+            {/* ★★ THE STATION IS AUTO-PICKED FROM THE DIAL, and this is the override. Auto is right
+                nearly always — nobody lands on 77.5 kHz by accident — but 60 kHz is genuinely TWO
+                stations (MSF in the UK, WWVB in the US) and the tell is the RECEIVER's location,
+                which not every server publishes. Where it cannot know, the owner must be able to
+                say (Stuart, 2026-08-13: "it isnt giving me any options like the web client does").
+                ★ AUTO is a real choice and the default, not an absent one: picking a station by
+                  hand should be a decision, and returning to automatic should be possible without
+                  reconnecting. */}
+            {decoderControls.decMode === 'time' && (
+              <View style={[dst.callout, pt.metal ? { borderColor: pt.rule, backgroundColor: 'transparent' }
+                                       : { borderColor: dec, backgroundColor: `rgba(${pt.ink.m.selectedRgb},0.06)` }]}>
+                <SubLabel label="STATION" />
+                <OptRow>{(['auto', 'msf', 'dcf77', 'wwv', 'wwvb', 'rwm'] as const).map(v => (
+                  <SegBtn key={v} label={v.toUpperCase()}
+                          active={(decoderControls.timeStation ?? 'auto') === v}
+                          onPress={() => decoderControls.onTimeStation?.(v)} />
+                ))}</OptRow>
+              </View>
+            )}
+            {decoderControls.decMode === 'wefax' && (
+              <View style={[dst.callout, pt.metal ? { borderColor: pt.rule, backgroundColor: 'transparent' }
+                                       : { borderColor: dec, backgroundColor: `rgba(${pt.ink.m.selectedRgb},0.06)` }]}>
+                <SubLabel label="LPM" />
+                <OptRow>{[60, 120, 240].map(v => (
+                  <SegBtn key={v} label={String(v)} active={decoderControls.wefaxLpm === v}
+                          onPress={() => decoderControls.onWefaxLpm?.(v)} />
+                ))}</OptRow>
+              </View>
+            )}
+          </View>
+        )}
+
+        {/* SERVER EXTENSIONS / DECODED SPOTS — relocated from MenuSheet (§4.3). */}
+        {spotsShown && spotsControls && (
+          <View style={[dst.decWrap, rule]}>
+            <Text style={[st.sheetLabel, secLbl, { marginBottom: 8 }]}>
+              {spotsControls.label}
+            </Text>
+            <NavRow><View style={st.grid}>
+              <NavItem onPress={() => spotsControls.onSpotsToggle('digi')}>{(nf, nr) => pt.metal ? (
+                <MetalKey navRef={nr} focused={nf} label="DIGITAL SPOTS" active={spotsControls.spotsKind === 'digi'} pip
+                  onPress={() => spotsControls.onSpotsToggle('digi')} />
+              ) : (
+              <TouchableOpacity ref={nr as any} style={[st.btn, { borderColor: spotsControls.spotsKind === 'digi' ? dec : t.btnBorder, paddingVertical: 10 },
+                                        spotsControls.spotsKind === 'digi' && { backgroundColor: decBg },
+                                        nf && { borderColor: focusC.ring, borderWidth: 2 }]}
+                onPress={() => spotsControls.onSpotsToggle('digi')} activeOpacity={0.8}>
+                <Text style={[st.btnText, { fontFamily: t.font, fontSize: 13, color: spotsControls.spotsKind === 'digi' ? dec : t.btnText }]}>DIGITAL SPOTS</Text>
+              </TouchableOpacity>)}</NavItem>
+              {spotsControls.showCwStt && (
+                <NavItem onPress={() => spotsControls.onSpotsToggle('cw')}>{(nf, nr) => pt.metal ? (
+                  <MetalKey navRef={nr} focused={nf} label="CW SPOTS" active={spotsControls.spotsKind === 'cw'} pip
+                    onPress={() => spotsControls.onSpotsToggle('cw')} />
+                ) : (
+                <TouchableOpacity ref={nr as any} style={[st.btn, { borderColor: spotsControls.spotsKind === 'cw' ? dec : t.btnBorder, paddingVertical: 10 },
+                                          spotsControls.spotsKind === 'cw' && { backgroundColor: decBg },
+                                          nf && { borderColor: focusC.ring, borderWidth: 2 }]}
+                  onPress={() => spotsControls.onSpotsToggle('cw')} activeOpacity={0.8}>
+                  <Text style={[st.btnText, { fontFamily: t.font, fontSize: 13, color: spotsControls.spotsKind === 'cw' ? dec : t.btnText }]}>CW SPOTS</Text>
+                </TouchableOpacity>)}</NavItem>
+              )}
+              {spotsControls.showCwStt && (
+                <NavItem onPress={spotsControls.onSttToggle}>{(nf, nr) => pt.metal ? (
+                  <MetalKey navRef={nr} focused={nf} label="STT" active={spotsControls.sttActive || spotsControls.sttSelected} pip
+                    onPress={spotsControls.onSttToggle} />
+                ) : (
+                <TouchableOpacity ref={nr as any} style={[st.btn, { borderColor: (spotsControls.sttActive || spotsControls.sttSelected) ? dec : t.btnBorder, paddingVertical: 10 },
+                                          spotsControls.sttActive && { backgroundColor: decBg },
+                                          nf && { borderColor: focusC.ring, borderWidth: 2 }]}
+                  onPress={spotsControls.onSttToggle} activeOpacity={0.8}>
+                  <Text style={[st.btnText, { fontFamily: t.font, fontSize: 13, color: (spotsControls.sttActive || spotsControls.sttSelected) ? dec : t.btnText }]}>STT</Text>
+                </TouchableOpacity>)}</NavItem>
+              )}
+              {spotsControls.showMap && (
+                <NavItem onPress={() => spotsControls.onSpotsMap?.()}>{(nf, nr) => pt.metal ? (
+                  <MetalKey navRef={nr} focused={nf} label="🗺 MAP" onPress={() => spotsControls.onSpotsMap?.()} />
+                ) : (
+                <TouchableOpacity ref={nr as any} style={[st.btn, { borderColor: t.btnBorder, paddingVertical: 10 },
+                                  nf && { borderColor: focusC.ring, borderWidth: 2 }]}
+                  onPress={() => spotsControls.onSpotsMap?.()} activeOpacity={0.8}>
+                  <Text style={[st.btnText, { fontFamily: t.font, fontSize: 13, color: t.btnText }]}>🗺 MAP</Text>
+                </TouchableOpacity>)}</NavItem>
+              )}
+            </View></NavRow>
+          </View>
+        )}
+
+        {/* OWRX MAP + FILES — relocated from the MenuSheet OPENWEBRX section. The OWRX
+            equivalent of the server maps (its combined map + the decoded-image gallery). */}
+        {owrxPages && (
+          <View style={[dst.decWrap, rule]}>
+            <Text style={[st.sheetLabel, secLbl, { marginBottom: 8 }]}>
+              OPENWEBRX
+            </Text>
+            <NavRow><View style={st.grid}>
+              <NavItem onPress={owrxPages.onMap}>{(nf, nr) => pt.metal ? (
+                <MetalKey navRef={nr} focused={nf} label="🗺 MAP" onPress={owrxPages.onMap} />
+              ) : (
+              <TouchableOpacity ref={nr as any} style={[st.btn, { borderColor: t.btnBorder, paddingVertical: 10 },
+                                nf && { borderColor: focusC.ring, borderWidth: 2 }]}
+                onPress={owrxPages.onMap} activeOpacity={0.8}>
+                <Text style={[st.btnText, { fontFamily: t.font, fontSize: 13, color: t.btnText }]}>🗺 MAP</Text>
+              </TouchableOpacity>)}</NavItem>
+              <NavItem onPress={owrxPages.onFiles}>{(nf, nr) => pt.metal ? (
+                <MetalKey navRef={nr} focused={nf} label="🖼 FILES" onPress={owrxPages.onFiles} />
+              ) : (
+              <TouchableOpacity ref={nr as any} style={[st.btn, { borderColor: t.btnBorder, paddingVertical: 10 },
+                                nf && { borderColor: focusC.ring, borderWidth: 2 }]}
+                onPress={owrxPages.onFiles} activeOpacity={0.8}>
+                <Text style={[st.btnText, { fontFamily: t.font, fontSize: 13, color: t.btnText }]}>🖼 FILES</Text>
+              </TouchableOpacity>)}</NavItem>
+            </View></NavRow>
+          </View>
+        )}
+
+        {/* SERVER MAPS — relocated from MenuSheet (§4.4). Same "what's on this signal"
+            family as the decoders, so it belongs here. Each fires MapOverlay unchanged. */}
+        {showServerMaps && onServerMap && (
+          <View style={[st.mapsWrap, rule]}>
+            <Text style={[st.sheetLabel, secLbl, { marginBottom: 8 }]}>
+              SERVER MAPS
+            </Text>
+            <NavRow><View style={st.grid}>
+              {([['hfdl', '✈ HFDL'], ['digi', '📡 DIGITAL'], ['cw', '⊟ CW']] as const).map(([k, label]) => (
+                <NavItem key={k} onPress={() => onServerMap(k)}>{(nf, nr) => pt.metal ? (
+                  <MetalKey navRef={nr} focused={nf} label={label} onPress={() => onServerMap(k)} />
+                ) : (
+                <TouchableOpacity ref={nr as any}
+                  style={[st.btn, { borderColor: t.btnBorder, paddingVertical: 10 },
+                          nf && { borderColor: focusC.ring, borderWidth: 2 }]}
+                  onPress={() => onServerMap(k)} activeOpacity={0.8}>
+                  <Text style={[st.btnText, { fontFamily: t.font, fontSize: 13, color: t.btnText }]}>{label}</Text>
+                </TouchableOpacity>)}</NavItem>
+              ))}
+            </View></NavRow>
+          </View>
+        )}
+
+        {/* ★★ THE SIGNAL IDENTIFICATION WIKI (Stuart, 2026-10-09: "at the bottom of the demodulators a link to the main
+            signal identification wiki page where a user can then search for the signal they want to identify"). Opened
+            unmodified in the in-app browser (utils/openWebPage). ★ Not on a TV: most have no browser to open it in, and
+            a key that does nothing is the one thing not allowed (AGENTS.md). */}
+        {!Platform.isTV && (
+          // ★ The same section wrapper as every heading above (gap + hairline rule) — it had none, so its label sat
+          //   squashed against the keys above it (Stuart, 2026-10-10).
+          <View style={[st.mapsWrap, rule]}>
+            <Text style={[st.sheetLabel, secLbl, { marginBottom: 8 }]}>NOT SURE WHAT A SIGNAL IS?</Text>
+            <NavRow><View style={st.grid}>
+              <NavItem key="sigid" onPress={() => openWebPage(SIGID_HOME)}>{(nf, nr) => pt.metal ? (
+                <MetalKey navRef={nr} focused={nf} label="SIGNAL ID WIKI ↗" onPress={() => openWebPage(SIGID_HOME)} />
+              ) : (
+              <TouchableOpacity ref={nr as any}
+                style={[st.btn, { borderColor: t.btnBorder, paddingVertical: 10 },
+                        nf && { borderColor: focusC.ring, borderWidth: 2 }]}
+                onPress={() => openWebPage(SIGID_HOME)} activeOpacity={0.8}
+                accessibilityLabel="Open the Signal Identification Wiki">
+                <Text style={[st.btnText, { fontFamily: t.font, fontSize: 13, color: t.btnText }]}>SIGNAL ID WIKI ↗</Text>
+              </TouchableOpacity>)}</NavItem>
+            </View></NavRow>
+          </View>
+        )}
+
+        <NavRow><NavItem onPress={onClose}>{(nf, nr) => pt.metal ? (
+          <PopupKey ref={nr as any} label="CLOSE" onPress={onClose} focused={nf} height={32}
+            style={{ alignSelf: 'center', width: 110, marginTop: 14 }} />
+        ) : (
+        <TouchableOpacity ref={nr as any}
+          style={[st.closeBtn, { borderColor: t.btnBorder },
+                  nf && { borderColor: focusC.ring, borderWidth: 2 }]}
+          onPress={onClose}
+        >
+          <Text style={[st.closeBtnText, { fontFamily: t.font, color: t.btnText }]}>CLOSE</Text>
+        </TouchableOpacity>)}</NavItem></NavRow>
+                </NavCtx.Provider>
+        </ScrollView>
+      </View>
+      </SheetRise></RotateSheet>
+    </Modal>
+  );
+}
+
+const st = StyleSheet.create({
+  backdrop:     { flex: 1 },
+  sheet: {
+    backgroundColor: 'rgba(8,6,1,0.97)',
+    borderTopWidth: 1, borderRadius: 14,
+    padding: 16, paddingBottom: 40,
+  },
+  sheetLabel:   { textAlign: 'center', fontSize: 10, letterSpacing: 3, marginBottom: 14 },
+  grid:         { flexDirection: 'row', flexWrap: 'wrap', gap: 7 },
+  bwMirrorRow:  { flexDirection: 'row', alignItems: 'center', gap: 4, marginTop: 12 },
+  bwHalfSlider: { flex: 1, height: 32 },
+  bwEdgeVal:    { color: BW_GOLD, fontFamily: 'Atkinson Hyperlegible', fontSize: 10, minWidth: 44, textAlign: 'center' },
+  bwSyncBtn:    { borderWidth: 1, borderColor: 'rgba(255,255,255,0.30)', borderRadius: 5, paddingHorizontal: 12, paddingVertical: 8, alignItems: 'center', justifyContent: 'center' },
+  bwSyncTxt:    { color: BW_MUTED, fontFamily: 'Atkinson Hyperlegible', fontSize: 12, fontWeight: 'bold', letterSpacing: 0.5 },
+  btn: {
+    flex: 1, minWidth: '22%', backgroundColor: 'transparent',
+    borderWidth: 1, borderRadius: 3, paddingHorizontal: 4, alignItems: 'center',
+  },
+  btnText:      { textAlign: 'center' },
+  mapsWrap:     { marginTop: 14, paddingTop: 12, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: 'rgba(255,255,255,0.12)' },
+  moreWrap:     { marginTop: 12 },
+  // A real view, not styled text: iOS drops borders on nested Text runs.
+  keyCap:       { borderWidth: 1,   // colour inline: useNavFocus
+                  borderRadius: 3, paddingHorizontal: 3, marginRight: 6 },
+  keyCapText:   { fontSize: 11, fontWeight: '700' as const },
+  moreHead: {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
+    borderWidth: 1, borderRadius: 3, paddingVertical: 10, paddingHorizontal: 12,
+  },
+  moreHeadText: { fontSize: 13, flex: 1 },
+  moreHeadMetal: { flexDirection: 'row', alignItems: 'center', alignSelf: 'stretch', paddingHorizontal: 4 },
+  moreChevron:  { fontSize: 13, marginLeft: 8 },
+  moreList:     { marginTop: 4, maxHeight: 260, borderWidth: 1, borderRadius: 3 },
+  moreItem:     { paddingVertical: 11, paddingHorizontal: 12, borderBottomWidth: StyleSheet.hairlineWidth },
+  moreItemText: { fontSize: 14 },
+  decCaption:   { color: DEC_COL, fontSize: 11, marginTop: 7, opacity: 0.85, lineHeight: 15 },
+  closeBtn: {
+    marginTop: 14, alignSelf: 'center', borderWidth: 1,
+    borderRadius: 3, paddingVertical: 7, paddingHorizontal: 24,
+  },
+  closeBtnText: { fontSize: 11 },
+});
+
+// Decoder / spots section styles (moved with the decoders from MenuSheet §4.3).
+const dst = StyleSheet.create({
+  decWrap:      { marginTop: 14, paddingTop: 12, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: 'rgba(255,255,255,0.12)' },
+  // ★ Colours inline (the selected-item meaning on default, the rule on metal).
+  callout:      { marginTop: 8, padding: 10, borderWidth: 1, borderRadius: 6 },
+  subLabel:     { color: 'rgba(255,255,255,0.55)', fontSize: 10, letterSpacing: 1, marginTop: 6, marginBottom: 3 },
+  optRow:       { flexDirection: 'row', flexWrap: 'wrap', gap: 5 },
+  seg:          { flexGrow: 1, minWidth: '18%', borderWidth: 1, borderColor: 'rgba(255,255,255,0.25)', borderRadius: 3, paddingVertical: 7, alignItems: 'center' },
+  segText:      { color: 'rgba(255,255,255,0.6)', fontSize: 11, fontWeight: '600' },
+});

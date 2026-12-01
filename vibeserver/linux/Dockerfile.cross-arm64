@@ -1,0 +1,28 @@
+# ★★★ arm64 by CROSS-COMPILE on an amd64 bookworm host — the Lenovo (2026-10-18). See arm64-toolchain.cmake.
+# ★ Since 2026-10-25 only the BACKUP route (VIBE_ARM_ON_LENOVO=1): arm64 is built natively on the Mac from Dockerfile.build.
+#     The arm64 package used to come from Dockerfile.build run natively on the Mac (Apple Silicon); the
+#     Mac's Docker VM was deleted to free disk and every package is now built on the Lenovo
+#     (scripts/build-debs-remote.sh). An arm64 container there would be qemu, so this cross-builds instead.
+# ★★ THE SAME RECIPE AS Dockerfile.cross-armhf, triplet swapped: only ncurses (linked statically) and
+#    libc6:arm64 (dpkg-shlibdeps reads ITS shlibs/symbols for the one Depends we keep) are installed for
+#    the target; build-deps.sh builds libusb/libopus/librtlsdr from the pinned source for arm64.
+# ★ No distribution radio or codec libraries — see Dockerfile.build for why a -dev package here is a bug.
+FROM debian:bookworm-slim
+RUN dpkg --add-architecture arm64 && apt-get update && apt-get install -y --no-install-recommends \
+      build-essential crossbuild-essential-arm64 cmake pkg-config file ca-certificates curl \
+      libncursesw5-dev:arm64 libc6:arm64 bzip2 \
+      dpkg-dev apt-utils gnupg git rsync xz-utils binutils-aarch64-linux-gnu \
+      sdcc \
+    && rm -rf /var/lib/apt/lists/*
+# ★★★ sdcc BUILDS THE RSP BRIDGE FIRMWARE (OpenRSP, 2026-10-21): vendor/openrsp/firmware/src is 8051 C,
+#     compiled here into the three images the bundled RSP service uploads. A host tool, architecture-free;
+#     CMake refuses a release build without it. bookworm's 4.2.0 reproduces OpenRSP's released images
+#     byte for byte (SHA-256 checked against openrsp_3.15.2-20_arm64.deb).
+# ★★ The SDRplay headers are NO LONGER STAGED here: the API headers are OpenRSP's, in vendor/openrsp/include.
+COPY arm64-toolchain.cmake /opt/arm64-toolchain.cmake
+COPY build-deps.sh /opt/build-deps.sh
+# ★ Two compile jobs, niced: the Lenovo is a live receiver (build-debs-remote.sh passes DEPS_NICE=19).
+ARG DEPS_JOBS=2
+ARG DEPS_NICE=10
+RUN JOBS=${DEPS_JOBS} nice -n ${DEPS_NICE} bash /opt/build-deps.sh /opt/vibe-deps arm64
+WORKDIR /work

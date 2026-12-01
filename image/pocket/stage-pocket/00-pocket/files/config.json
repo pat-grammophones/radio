@@ -1,0 +1,9 @@
+{
+  "configured": false,
+  "name": "VibeServer Portable",
+  "fullMode": true,
+  "sharing": "public",
+  "mdnsAdvertise": true,
+  "dirList": false,
+  "radios": []
+}

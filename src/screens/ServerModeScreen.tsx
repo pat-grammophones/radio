@@ -1,0 +1,3848 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import AntennaSwitchSetup from '../components/AntennaSwitchSetup';
+import AntennaBandsEditor from '../components/AntennaBandsEditor';
+import { type AntennaSwitchCfg, EMPTY_SWITCH, parseSwitchCfg, serverFields } from '../services/antennaSwitch';
+/** ★★ THE GATE (Stuart, 2026-10-09: "pushed to [Chicopee] as a test — if it works it ships as V11, if not gated off for
+ *  V12"). false hides the antenna-switch setup; a server already configured keeps working AND keeps the section, so its
+ *  owner can still change or switch it off.
+ *  ★ OFF FOR V11 (Stuart, 2026-10-10): Chicopee has no switch to test with — "it is being left out of V11 for now".
+ *    The test build (lite-v11.0.0-rc34test1-antenna-switch) stays up for anyone who has one. Flip to true for V12. */
+const ANT_SWITCH_SETUP = false;
+import GainSlider, { gainSliderInk } from '../components/GainSlider';
+import BandLimitEditor, { Band } from '../components/BandLimitEditor';
+
+/* ★★★ EVERYTHING A LISTENER CAN CHOOSE, so an owner can switch off what this receiver cannot
+ *  usefully do. The ids are the ones the client and the server already use, so the CSV is matched
+ *  against them directly (vsModeBlocked in the shim) with nothing translating in between.
+ *  ★ Only what EXISTS is listed. Offering to block ADS-B before there is an ADS-B decoder would
+ *    be a setting with nothing behind it — but the mechanism takes any name, so each decoder
+ *    joins this list on the day it ships. Keep it in step with BLOCKABLE in vibe_setup_page.h. */
+const BLOCKABLE: { id: string; label: string }[] = [
+  { id: 'wfm', label: 'WFM' }, { id: 'nfm', label: 'NFM' }, { id: 'am', label: 'AM' },
+  { id: 'usb', label: 'USB' }, { id: 'lsb', label: 'LSB' },
+  { id: 'cwu', label: 'CW-U' }, { id: 'cwl', label: 'CW-L' },
+  { id: 'dab', label: 'DAB' }, { id: 'rds', label: 'Adv RDS' },
+  { id: 'rtty', label: 'RTTY' }, { id: 'navtex', label: 'NAVTEX' },
+  { id: 'wefax', label: 'WEFAX' }, { id: 'sstv', label: 'SSTV' },
+  { id: 'ft8', label: 'FT8 / FT4' }, { id: 'time', label: 'Time signals' },
+  { id: 'spots', label: 'Digital spots / map' },
+];
+import {
+  View, Text, TouchableOpacity, ScrollView, ActivityIndicator,
+  StyleSheet, Platform, PermissionsAndroid, Switch, Alert, NativeModules, BackHandler,
+  unstable_batchedUpdates,
+} from 'react-native';
+// ★ On a TV the remote must be able to move PAST a text field — see TvTextInput (Kiko, Android 6 box).
+import TextInput from '../components/TvTextInput';
+import ExportLogsLink from '../components/ExportLogs';
+import LiteUpdate from '../components/LiteUpdate';   // ★ draws nothing outside VibeServer Lite
+import { SafeAreaView } from 'react-native-safe-area-context';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import type { NativeStackScreenProps } from '@react-navigation/native-stack';
+import { RootStackParamList } from '../../App';
+import { themeFor } from '../constants/theme';
+import { serverPalette } from '../constants/serverPalette';
+import { meaningText } from '../constants/decoderTokens';
+import type { PopupTokens } from '../constants/popupTokens';
+import { saveServerName, PUBLIC_NAME_KEY, NAME_KEY } from '../services/rtlTcpServer';
+import { readPrefs } from '../services/serverPrefs';
+import {
+  startVibeServer, stopVibeServer, getVibeServerStatus, setVibeServerCompressAudio, getConnectedRadio,
+  setVibeServerAdminSecret, setVibeServerUncompressedAudio, setVibeServerSessionLimit,
+  vibeServerSupported, randomPin, fmtRate, FPS_TIERS, fpsForTier, DEFAULT_FPS_TIER,
+  setServerLocationMode, getManualServerLocation, LOC_KEY, LOCMODE_KEY,
+  LOC_MOVING_KEY, setServerLocationMoving, migrateDeviceMode, watchLocationWhileServing,
+  getResolvedServerLocation,
+  setManualServerLocation, resolveLocation, publishLocation,
+  getDabBlocks, dabQuickScan, dabScanPhase, dabScanOutcome, setKeepRadioAlive,
+  type DabBlock, type DabScanResult, type VibeServerConfig,
+  type FpsTier, type VibeServerInfo, type VibeServerStatus, type LocationMode,
+} from '../services/vibeServer';
+import { loadActiveEibi, eibiStatusNote } from '../services/eibi';
+import { advertiseServer, stopAdvertiseRtlTcp } from '../services/mdns';
+
+/** ★ `tokens`: the main app's glass tokens in the user's colours (screens/ServerModeThemed.tsx); Lite passes none. */
+type Props = NativeStackScreenProps<RootStackParamList, 'ServerMode'> & { tokens?: PopupTokens };
+
+// Server-mode picker + VibeServer control screen.
+//   • VibeServer (default) — server-side DSP, compressed audio + waterfall,
+//     ~25x lighter than raw IQ, HMAC PIN. Handled inline here.
+//   • RTL-TCP — raw IQ, maximum compatibility. Delegates to RtlTcpServerScreen.
+// The auto-discovery (mDNS) toggle and the LOCAL name are shared by both.
+
+type Proto = 'vibeserver' | 'rtltcp';
+type PinMode = 'random' | 'custom' | 'off';
+
+// 0 = CLIENT-CONTROLLED: the client picks the span live (the same convention as the
+// RTL-TCP server's overrideRate). Anything else PINS the rate — the client's picker
+// is then hidden and told the server set it, because a rate it can't change is a
+// rate it shouldn't offer.
+// ★★ PER RADIO. These were a dongle's rates offered to whatever was plugged in, so an Airspy
+// HF+ — which tops out near 912 kHz — was shown 2.4 MHz, 1.2 MHz and 960 kHz: every option
+// impossible (Stuart, 2026-07-27). The shim would snap a pinned rate to the nearest real one,
+// so the menu was lying rather than breaking, which is worse.
+// ★ FIFTH time today the same shape has bitten: a list written when there was one radio.
+// ★★ THE SAME RATES AS THE LINUX SETUP PAGE (vibe_setup_page.h, `rtl: { rates: [...] }`), plus 1.2 and 960 k
+//    which were only ever here. Android offered three while the Pi offered eight, so a TV with an RTL-SDR V4
+//    could not pick 2.048 — DAB's native rate — while the Pi's NooElec could (Stuart, 2026-09-19). It looked
+//    like a per-dongle limit; it was two copies of one list. Edit both together.
+const RATE_OPTIONS_RTL = [
+  { label: 'Client-controlled',     value: 0 },
+  { label: 'Full · 2.4 MHz',        value: 2_400_000 },
+  { label: '2.16 MHz',              value: 2_160_000 },
+  { label: '2.048 MHz (DAB native)', value: 2_048_000 },
+  { label: '1.92 MHz',              value: 1_920_000 },
+  { label: '1.792 MHz',             value: 1_792_000 },
+  { label: '1.536 MHz',             value: 1_536_000 },
+  { label: '1.2 MHz',               value: 1_200_000 },
+  { label: '1.024 MHz',             value: 1_024_000 },
+  { label: '960 kHz (light)',       value: 960_000 },
+  { label: '250 kHz (lightest)',    value: 250_000 },
+];
+// ★★★ HackRF One — EXPERIMENTAL, and the ONLY radio here whose FLOOR is above the dongle
+// menu's CEILING. A HackRF cannot go below 2 MSPS, so the RTL list (2.4 / 1.2 / 960 kHz) would
+// have offered it two impossible options out of three and the shim would have snapped them
+// silently upward — the 2026-07-27 Airspy fault exactly, in reverse and quieter, because the
+// TOP entry happens to be legal so the menu looks like it works.
+// ★★ These mirror kRates[] in cpp/hackrf_source.cpp. That list is authoritative; this one only
+// decides which menu to draw. 10 MS/s is offered but flagged — it is far more than the phone's
+// DSP can carry, and the server-side comment says the ceiling is what the DSP can plausibly
+// process, not what the radio can emit.
+const RATE_OPTIONS_HRF = [
+  { label: 'Client-controlled', value: 0 },
+  { label: '2 MS/s (lightest)', value: 2_000_000 },
+  { label: '2.4 MS/s',          value: 2_400_000 },
+  { label: '4 MS/s',            value: 4_000_000 },
+  { label: '5 MS/s',            value: 5_000_000 },
+  { label: '8 MS/s (heavy)',    value: 8_000_000 },
+];
+// Airspy HF+ Discovery / Dual Port. ★ The radio's own list still wins once it is running —
+// this is which menu to draw, not a claim about the hardware.
+const RATE_OPTIONS_AHF = [
+  { label: 'Client-controlled', value: 0 },
+  { label: 'Full · 912 kHz',  value: 912_000 },
+  { label: '768 kHz',         value: 768_000 },
+  { label: '384 kHz (light)', value: 384_000 },
+];
+// ★★★ Airspy R2 / Mini — which fell to RATE_OPTIONS_RTL and was offered a dongle's rates, none of
+// which it can do. An R2 does 10 and 2.5 MS/s, a Mini 6 and 3 (libairspy enumerates them from the
+// device), and getConnectedRadio() cannot tell the two apart from VID/PID — so both boards' rates
+// are listed and the shim snaps a pinned one to the radio's nearest (AirspySource::nearestRate).
+// ★ Same list as `airspy` in vibe_setup_page.h's DRIVER_HW — edit both together.
+const RATE_OPTIONS_ASP = [
+  { label: 'Client-controlled',        value: 0 },
+  { label: '10 MS/s (R2, heavy)',      value: 10_000_000 },
+  { label: '6 MS/s (Mini)',            value: 6_000_000 },
+  { label: '3 MS/s (Mini, lightest)',  value: 3_000_000 },
+  { label: '2.5 MS/s (R2, lightest)',  value: 2_500_000 },
+];
+
+/** ★ The Airspy R2 / Mini's 22 preset positions, in the tenths the server speaks (position x 10) —
+ *  AirspySource::gainListTenthDb. What a per-band limit is chosen ON for that radio. */
+const ASP_POSITIONS = Array.from({ length: 22 }, (_, i) => i * 10);
+
+/** ★★ THE R820T/R828D's 29 TUNER GAINS, tenths of a dB. Fixed in the tuner, identical across
+ *  every RTL dongle we support, and the reason the control is a slider: there is nothing between
+ *  these values, so a typed number is a value the radio will quietly move.
+ *  ★ 157 (15.7 dB) is in here and is the figure Stuart measured as the sweet spot on broadcast FM
+ *    — a useful default for the AUTO toggle to fall back to rather than an invented number. */
+const RTL_GAINS = [0, 9, 14, 27, 37, 77, 87, 125, 144, 157, 166, 197, 207, 229, 254,
+                   280, 297, 328, 338, 364, 372, 386, 402, 421, 434, 439, 445, 480, 496];
+
+/** ★★★ THE SAME ELEVEN KEYS THE WEB CLIENT AND THE SETUP PAGE DRAW. The phone shows NAMES rather
+ *  than the line art — a small glyph in a wrapped row is harder to read than a word, and the
+ *  drawing is what a listener sees on the landing screen anyway.
+ *  ★★★ THE KEYS ARE THE CONTRACT: they are what the config stores and what every other client
+ *      looks up, so a key renamed here silently unsets an owner's choice on a radio they set up
+ *      months ago. Redraw freely; rename never. See ANT_ICONS in web/client/src/main.ts. */
+const ANT_ICONS = [
+  { key: 'vertical',    label: 'Vertical' },
+  { key: 'groundplane', label: 'Ground plane' },
+  { key: 'whip',        label: 'Whip' },
+  { key: 'discone',     label: 'Discone' },
+  { key: 'dipole',      label: 'Dipole' },
+  { key: 'longwire',    label: 'Long wire' },
+  { key: 'loop',        label: 'Loop' },
+  { key: 'deltaloop',   label: 'Delta loop' },
+  { key: 'qfh',         label: 'QFH' },
+  { key: 'yagi',        label: 'Yagi' },
+  { key: 'dish',        label: 'Dish' },
+];
+
+const K = {
+  proto: 'vs_proto', advertise: 'vs_advertise', pinMode: 'vs_pinmode',
+  pin: 'vs_pin', rate: 'vs_rate', fps: 'vs_fps', compress: 'vs_compress',
+  webServer: 'vs_webserver',
+  landingMsg: 'vs_landingmsg', landingUrl: 'vs_landingurl', landingLbl: 'vs_landinglbl',
+  idleKick: 'vs_idlekick', limitSoft: 'vs_limitsoft', askFirst: 'vs_askfirst',
+  batteryPauseAt: 'vs_batpause',
+  keepAlive: 'vs_keepalive',
+  rawIq: 'vs_rawiq', rawIqMax: 'vs_rawiqmax', rawIqLanMaxHz: 'vs_rawiqlanmaxhz',
+  decoderMax: 'vs_decodermax',
+  lockedCentre: 'vs_lockedcentre', zoomSpectrum: 'vs_zoomspec', spectrogram: 'vs_spectrogram',
+  idleGrace: 'vs_idlegrace', antenna: 'vs_antenna', antennaIcon: 'vs_antennaicon', antSwitch: 'vs_antswitch', antRanges: 'vs_antranges', antFilters: 'vs_antfilters',
+  adminPw: 'vs_adminpw', uncomp: 'vs_uncompressed', limitMin: 'vs_sessionlimit',
+  advanced: 'vs_advanced', maxUsers: 'vs_maxusers',
+  allowRanges: 'vs_allow', blockRanges: 'vs_block', blockedModes: 'vs_blockedmodes',
+  dabRateBoost: 'vs_dabboost',
+  dabScanLabels: 'vs_dabscan',
+  /** ★ RETIRED 2026-09-28 (the start-on-boot switch) — kept only so the stored value can be removed. */
+  startOnBootRetired: 'vs_startonboot',
+  gainLimits: 'vs_gainlimits', restGain: 'vs_restgain', agcLock: 'vs_agclock',
+  gainLocks: 'vs_gainlocks', gainSplits: 'vs_gainsplits', gainCurves: 'vs_gaincurves',
+  ifBwLimits: 'vs_ifbwlimits',
+  rtlAgc: 'vs_rtlagc', tunerBwAuto: 'vs_tunerbwauto', publicName: PUBLIC_NAME_KEY,
+  ppm: 'vs_ppm', directSampling: 'vs_directsampling', autoDs: 'vs_autods', autoDsMhz: 'vs_autodsmhz',
+  convOffsetMhz: 'vs_convoffset', convLoMhz: 'vs_convlo', convHiMhz: 'vs_convhi', convDown: 'vs_convdown',
+  proxies: 'vs_proxies', radioUse: 'vs_radiouse', oneRadioPerIp: 'vs_oneradioperip',
+  landingHz: 'vs_landinghz', landingMode: 'vs_landingmode', biasT: 'vs_biast',
+  landingDabCh: 'vs_landingdabch', landingDabSid: 'vs_landingdabsid', landingDabSvc: 'vs_landingdabsvc',
+  radioLabel: 'vs_radiolabel',
+};
+
+/** ★★★ HOW LONG THE SETTINGS SCREEN WAITS FOR A DAB QUICK SCAN, and the number its hint QUOTES — one
+ *  constant, so the two cannot disagree again (2026-10-06: "SCANNING 11A… 38 s" under "stops at 15 s").
+ *  The engine's own scan is capped at 15 s; around it the radio is opened, a private receiver started
+ *  and stopped, and the loopback request has 3 s to connect and 25 s to answer (dabScanHttp). 45 s
+ *  covers all of that on a slow box with room to spare, and nothing ever counts past it. */
+const DAB_SCAN_LIMIT_S = 45;
+
+/** Is DAB in the owner's blocked-modes list? Same reading as the engine's (any case, , ; or space). */
+const dabBlockedNow = (csv: string) =>
+  csv.split(/[,;\s]+/).filter(Boolean).some((t) => t.toLowerCase() === 'dab');
+
+export default function ServerModeScreen({ navigation, route, tokens }: Props) {
+  const { font: F } = themeFor();
+  /* ★★★ IN THE USER'S COLOURS (Stuart, 2026-10-12: "Follow the text colour except for when the colours have a
+   *  meaning … yes colours apply everywhere") — text roles in the TEXT colour, keys / selectors / switches in the
+   *  CONTROLS colour, meanings (errors, warnings, grades, the landing station, START green / STOP red) fixed
+   *  through the clash rule. The roles are named in constants/serverPalette.ts. */
+  const C = serverPalette(tokens);
+
+  const [proto, setProto]         = useState<Proto>('vibeserver');
+  /* ★ VibeServer Lite mounts THIS screen (lite/app/index.js) and is a VibeServer-only build —
+   *  Stuart, 2026-09-18: "rtl-tcp can be fully removed". AGENTS.md: a control that cannot work is
+   *  removed, not left inert, so with this param the protocol picker is absent and a saved
+   *  'rtltcp' is never restored. The main app never passes it; nothing changes here for it. */
+  const vibeServerOnly = !!(route.params as any)?.vibeServerOnly;
+  const [name, setName]           = useState(route.params?.name ?? 'VibeSDR');
+  const [advertise, setAdvertise] = useState(true);
+  const [pinMode, setPinMode]     = useState<PinMode>('random');
+  const [pin, setPin]             = useState(() => randomPin(Date.now()));
+  const [rate, setRate]           = useState(0);          // 0 = client-controlled
+  const [fps, setFps]             = useState<FpsTier>(DEFAULT_FPS_TIER);   // ★ Default · 10 for a new server; a saved key wins (below)
+  const [compress, setCompress]   = useState(true);
+  // ★ Admin password — protects the CONTROLS (bias-T, direct sampling, calibration), not
+  // access. Deliberately separate from the listening PIN: Hans's server is open to everyone
+  // and still must not let a visitor put DC on the feedline.
+  const [adminPw, setAdminPw]     = useState('');
+  // ★★★ ADVANCED MODE. NOT "Full" — the Mac and the Pi serve SEVERAL radios behind a front door,
+  // and a phone serves ONE (it cannot power three over OTG), so "Full" would promise a parity it
+  // cannot deliver (Stuart, 2026-08-12). It adds no process and no second port: everything it
+  // offers is applied to the radio this app is already running.
+  const [advanced, setAdvanced]   = useState(false);
+  const [landingMsg, setLandingMsg] = useState('');
+  const [landingUrl, setLandingUrl] = useState('');
+  const [landingLbl, setLandingLbl] = useState('');
+  const [eibiBusy, setEibiBusy]     = useState(false);
+  const [eibiMsg, setEibiMsg]       = useState('');
+  /** The time limit as a GUARANTEE rather than a deadline, and the optional idle release. */
+  const [limitSoft, setLimitSoft]   = useState(false);
+  /** ★★ Ask before tuning on a shared dial (docs/TUNING-ETIQUETTE.md). Off by default. */
+  const [askFirst, setAskFirst]     = useState(false);
+  const [idleKick, setIdleKick]     = useState(0);
+  /** ★ Suspend the server at this battery % (0 = never); it resumes 20 points above (2026-09-17). */
+  const [batteryPauseAt, setBatteryPauseAt] = useState(0);
+  /** ★★★ KEEP RADIO ALIVE (2026-10-06) — see VibeServerBoot.keepRadioAliveDefault. Starts ON on a TV or TV box (the
+   *  native constant, the one rule); a saved choice wins. */
+  const [keepAlive, setKeepAlive] = useState<boolean>((NativeModules as any).VibeLocalSDR?.keepRadioAliveDefault === true);
+  /** ★ RAW IQ OUT: 0 off, 1 local network, 2 local and public; and the stream cap (0 = default). */
+  const [rawIq, setRawIq]           = useState(0);
+  const [rawIqMax, setRawIqMax]     = useState(0);
+  const [rawIqLanMaxHz, setRawIqLanMaxHz] = useState(0);
+  /** ★★ DECODERS AT ONCE (RTTY, WEFAX, SSTV, time signals, FT8) — 0 = the default for this device.
+   *  The benchmark measures each decoder here and sets it at first setup (see applyBench). */
+  const [decoderMax, setDecoderMax] = useState(0);
+  /** Machine-wide spectrum slowdown when nobody is looking — lives with the frame rate. */
+  /** ★ Locked mode only: the captured window everyone shares, and real bins at deep zoom. */
+  const [lockedCentre, setLockedCentre] = useState(0);
+  // ★ ON by default, as the browser's setup page has it: a shared receiver that goes blocky the
+  //   moment somebody zooms reads as a poor receiver rather than as a setting nobody switched on.
+  //   The cost is a little CPU, which is the trade the label now states.
+  const [zoomSpec, setZoomSpec]     = useState(true);
+  const [spectrogram, setSpectrogram] = useState(false);
+  /** Power down the radio when nobody is listening. ON by default; it never releases the dongle. */
+  /* ★ OFF by default on a TELEVISION (Stuart, 2026-09-19): mains-powered, so parking saves nothing worth having,
+   *  and a Sony powers down a USB port that goes quiet in standby — a parked dongle may not be there for the
+   *  next listener. A saved choice still wins; this is only the starting value. */
+  const [idleGrace, setIdleGrace]   = useState((NativeModules as any).VibeLocalSDR?.isTv ? 0 : 300);
+  const [antenna, setAntenna]       = useState('');
+  const [antennaIcon, setAntennaIcon] = useState('');
+  /** ★ The external antenna switch (2026-10-09) — services/antennaSwitch.ts, components/AntennaSwitchSetup.tsx. */
+  const [antSwitch, setAntSwitch] = useState<AntennaSwitchCfg>(EMPTY_SWITCH);
+  /** ★ Whether a switch was SAVED as on when this screen loaded — what the V11 gate (ANT_SWITCH_SETUP) shows the section for. */
+  const antSwitchSaved = useRef(false);
+  /** ★ What the aerial covers / which filters are fitted (2026-10-09) — the shared text format (utils/antennaBands.ts). */
+  const [antRanges, setAntRanges] = useState('');
+  const [antFilters, setAntFilters] = useState('');
+  /**
+   * ★★★ HOW WILL THIS RADIO BE USED — and it is asked FIRST in Advanced, because it decides which
+   *     of the questions below even apply. A shared radio has a locked range and a listener count;
+   *     a single-user one has neither and gets the allow/block lists instead. Asking it last means
+   *     answering questions that the next answer makes irrelevant — the web setup page learnt this
+   *     and says so in its own comment; this is the same choice, worded the same way.
+   * ★★ 'single' = one user at a time, the whole radio and every control, as if it were plugged
+   *    into their machine. 'locked' = you choose the window, listeners tune inside it and cannot
+   *    move the radio for everybody.
+   * ★ Simple mode IS 'single' without the restrictions, so this only appears under Advanced.
+   */
+  const [radioUse, setRadioUse]   = useState<'single' | 'locked'>('single');
+  /** ★ True = refuse a second radio to one address. Default true, as the server's own default. */
+  const [oneRadioPerIp, setOneRadioPerIp] = useState(true);
+  // ★ Listeners sharing the radio. 1 = single occupant, which is Simple mode's behaviour.
+  const [maxUsers, setMaxUsers]   = useState(1);
+  /** ★ The listener box's raw text — see the note where it is drawn. */
+  const [usersText, setUsersText] = useState('1');
+  /**
+   * ★★★ THE BANDS THE SERVER ITSELF KNOWS, not a copy. vibe_bands.h is what resolves "fm" or
+   *     "airband" when a limit is applied, so a list written again in TypeScript would drift from
+   *     the one being enforced — and the copy that drifts is the one that quietly stops matching.
+   *  ★ Empty until it arrives, and the editors simply show no band chips until then: an owner can
+   *    still type a range, which is the half that never needed the list.
+   */
+  // ── ADVERTISE ON VIBESDR.NET ───────────────────────────────────────────────────────────────
+  /** ★ Its own field rather than reusing the LOCAL NAME: what a phone answers to on the LAN
+   *  ("Living room Pi") is not necessarily what its owner wants published to the world. It is
+   *  PREFILLED from the local name, so for most people it is still one thing to check. */
+  const [publicName, setPublicName]   = useState('');
+  const [publicOn, setPublicOn]       = useState(false);
+  const [publicBusy, setPublicBusy]   = useState(false);
+  const [publicAddr, setPublicAddr]   = useState('');
+  const [publicErr, setPublicErr]     = useState('');
+  /** ★★ arm64 only. Where the tunnel is not in the build the switch is ABSENT, never inert —
+   *  AGENTS.md: a control that works in one scenario and not another should be removed. */
+  const [publicSupported, setPublicSupported] = useState(false);
+
+  /** ★★ PERMANENT UNLESS THE OWNER SAYS OTHERWISE — the safe default and the common case. A club
+   *  server up for the week of a contest is the exception, and an exception should be chosen.
+   *  ★★★ AND IT ONLY ENDS THE LISTING. When the offer runs out the receiver carries on exactly as
+   *      an unlisted VibeServer does — it is removed from the directory, not switched off
+   *      (Stuart, 2026-08-22: "it simply reverts to an unlisted but still active vibeserver"). */
+  const [publicTemp, setPublicTemp]   = useState(false);
+  /* ★★★ THE TOGGLE SHOWS THE SHARE THE SERVER HAS, NOT A FRESH `false`. It always opened OFF, while the
+   *  end time lives in VibeTunnel's prefs and in the directory — so a temporary share set and then
+   *  restarted over (the app updated, the box rebooted) read OFF on screen, still ended on its own,
+   *  and switching it "off" did nothing because it already looked off. The Sony, 2026-10-04: listed as
+   *  a temporary share nobody could see on the TV. tunnelStatus().until is the server's own end. */
+  const [publicUntil, setPublicUntil] = useState(0);
+  const publicTempRef = useRef(false);
+  publicTempRef.current = publicTemp;
+  /** Set when the toggle is moved to match the server, so the republish effect does not treat it as
+   *  the owner changing their mind (which would send a NEW end, or clear the real one). */
+  const tempFromStatus = useRef(false);
+  /** When the owner last moved it — the status lags a republish, so it must not undo a fresh choice. */
+  const tempTouchedAt = useRef(0);
+  const [publicForN, setPublicForN]   = useState('1');
+  const [publicForU, setPublicForU]   = useState<'minutes'|'hours'|'days'|'weeks'|'months'>('days');
+
+  /** ★ A month is 30 days and a week is 7 — this is an OFFER, not a calendar appointment, and
+   *  nobody setting "2 months" means it to the hour. */
+  const shareSeconds = () => {
+    const n = Math.max(1, Math.floor(Number(publicForN) || 1));
+    const mult = { minutes: 60, hours: 3600, days: 86400, weeks: 604800, months: 2592000 }[publicForU];
+    return n * mult;
+  };
+
+  const [bands, setBands] = useState<Band[]>([]);
+  const [allowRanges, setAllowRanges] = useState('');
+  const [blockRanges, setBlockRanges] = useState('');
+  /** Modes and decoders switched off on this receiver, comma separated — see BLOCKABLE. */
+  const [blockedModes, setBlockedModes] = useState('');
+  /** DAB may borrow the 2.048 MS/s it captures at, on a receiver configured slower. */
+  const [dabRateBoost, setDabRateBoost] = useState(false);
+  /** ★ LITE ONLY — the DAB whole-multiplex label scan (every station's name/text, not just the one playing).
+   *  -1 = the server's default (OFF on VibeServer Lite: it costs a 32-bit box real CPU), 0 off, 1 on.
+   *  Stuart, 2026-09-19: off on Lite "but with a toggle in the options"; the main app keeps it on, no switch. */
+  const isLite = !!(NativeModules as any).VibeLocalSDR?.isLite;
+  /** ★ A television: no battery (its battery service is invented — see VibeServerBoot), mains power. */
+  const isTv = !!(NativeModules as any).VibeLocalSDR?.isTv;
+  /** ★ "Start automatically when power returns" — offered only on Android 5.0–7.0 (VibeBootStart.MAX_SDK), where
+   *  Android may give the radio back after a restart (Kiko's Moto G, 2026-10-02). Stored natively: the boot
+   *  receiver reads it with no JS running. */
+  const startOnPowerSupported = !!(NativeModules as any).VibeLocalSDR?.startOnPowerSupported;
+  const [startOnPower, setStartOnPowerState] = useState<boolean>(() => {
+    try { return !!(NativeModules as any).VibeLocalSDR?.getStartOnPower?.(); } catch { return false; }
+  });
+  const setStartOnPower = (on: boolean) => {
+    setStartOnPowerState(on);
+    try { (NativeModules as any).VibeLocalSDR?.setStartOnPower?.(on); } catch { /* ★ never blocks the screen */ }
+  };
+  const [dabScanLabels, setDabScanLabels] = useState(-1);
+  /* ★★★ NO "START ON BOOT" ANY MORE (2026-09-28). The switch promised a server that comes back by itself
+   *  after a power cut, and on the Sony it could not: BOOT_COMPLETED started the restore, and 60 s later
+   *  it gave up with "no USB permission" — Android does not grant a USB device that was present at boot,
+   *  only one that is ATTACHED while the system is up. Stuart: "we would be promising something that we
+   *  couldnt achieve". The switch, the boot receiver and every sentence that promised it are gone; the
+   *  stored value is removed below so nothing reads it again. What remains is the attach itself (see
+   *  MainActivity.resumeServerIfWanted), which Android DOES grant and which promises nothing. */
+  /* ★★★ THE BENCHMARK (VibeBenchmark / vibe_benchmark.h). Lite runs it at FIRST setup — that is the class of
+   *  box that needs it — and applies what it finds: red = off by default, with the reason shown, and the owner
+   *  may switch it back on. Everywhere else it is a button and nothing is changed without being asked.
+   *  ★ Never on an already-running server: it takes the radio off the air. */
+  const [benchRows, setBenchRows] = useState<any[]>([]);
+  const [benchBusy, setBenchBusy] = useState(false);
+  const [benchNote, setBenchNote] = useState('');
+  /** ★ {step, steps, label} while it runs — polled from the engine. See runBench. */
+  const [benchProg, setBenchProg] = useState<{ step: number; steps: number; label: string } | null>(null);
+
+  const applyBench = React.useCallback((j: any, firstSetup: boolean) => {
+    setBenchRows(Array.isArray(j?.rows) ? j.rows : []);
+    if (!j || !firstSetup) return;
+    const row = (id: string) => (j.rows || []).find((r: any) => r.id === id);
+    const notes: string[] = [];
+    const rdsx = row('rdsx_2048'), scan = row('dab_scan');
+    /* ★★★ REFERENCE GRADE OR NOT AT ALL (Stuart, 2026-09-29: "I'd rather sacrifice the ultimate bottom devices to
+     *  make it more accurate and reference grade"). Advanced RDS now runs a dedicated measurement path (MpxMeasure);
+     *  on a box near its limit it skips blocks to protect audio, so the figures update unevenly. Only GREEN keeps it;
+     *  amber is off as well as red. The same rule is in vibe_setup_page.h benchApplyDefaults — keep them in step. */
+    if (rdsx && rdsx.grade !== 'green' && rdsx.grade !== 'none' && !/(^|,)rds(,|$)/.test(blockedModes)) {
+      const next = blockedModes ? blockedModes + ',rds' : 'rds';
+      setBlockedModes(next); AsyncStorage.setItem(K.blockedModes, next);
+      notes.push(`Advanced RDS is off — it measured ${Math.round(rdsx.pct)}% of a core here, and it only runs where it can measure to reference standard.`);
+    }
+    if (scan && scan.grade === 'red' && dabScanLabels === 1) {
+      setDabScanLabels(0); AsyncStorage.setItem(K.dabScanLabels, '0');
+      notes.push(`The station-label scan is off — it measured ${Math.round(scan.pct)}% of a core here.`);
+    }
+    // ★ The honest ceiling is the SMALLER of what the cores can demodulate and what the link can carry.
+    const lu = j.lockedUsers || {};
+    const cpuUsers = Math.max(lu.nfm || 0, lu.wfm || 0);
+    const netUsers = (j.network && j.network.users) || 0;
+    const cap = Math.min(cpuUsers || 99, netUsers || 99);
+    if (cap > 0 && cap < 99 && Number(usersText || '1') > cap) {
+      // ★ The VALUE too, not only the box (2026-10-08): this set the text alone, so the box showed the ceiling while
+      //   the receiver was still configured from the old number.
+      setUsersText(String(cap)); setMaxUsers(cap);
+      notes.push(`Listener limit set to ${cap} — what this device and its link measured.`);
+    }
+    /* ★★★ DECODERS AT ONCE — the benchmark times every decoder here and says how many fit beside a
+     *  full house of listeners. The SAME rule as vibe_setup_page.h benchApplyDefaults (ONE RULE, TWO
+     *  READERS): only on a first setup, and only ever tightening what the owner already has. */
+    const rec = j.decoders && Number(j.decoders.recommend);
+    if (rec > 0 && (decoderMax === 0 || decoderMax > rec)) {
+      setDecoderMax(rec); AsyncStorage.setItem(K.decoderMax, String(rec));
+      notes.push(`Decoders at once set to ${rec} — what this device measured with ${j.decoders.forUsers || 0} listeners on it.`);
+    }
+    setBenchNote(notes.join(' '));
+  }, [blockedModes, dabScanLabels, usersText, decoderMax]);
+
+  const runBench = React.useCallback(async (manual: boolean) => {
+    const mod = (NativeModules as any).VibeLocalSDR;
+    if (!mod?.runBenchmark) { setBenchNote('This build cannot measure itself.'); return; }
+    setBenchBusy(true); setBenchNote(''); setBenchProg(null);
+    /* ★★★ SHOW IT MOVING. Two minutes behind the word "Measuring…" is indistinguishable from two
+     *  minutes hung, and this runs on the SLOWEST devices we support — the ones least able to
+     *  spare the wait and most likely to be thought dead (Stuart, 2026-09-22: "no progress bar
+     *  like the VibeServer Linux app either"). The Linux/web setup page has had one all along,
+     *  drawn from figures the engine publishes; nothing was missing but the asking.
+     *  ★ POLLED, not pushed. The benchmark is a CPU measurement on its own thread, and an event
+     *    per step would cross onto the JS thread in the middle of the thing being measured. A
+     *    poll every 700 ms cannot perturb what it is watching.
+     *  ★ Cleared in `finally` whatever happens, so a failed measurement cannot leave a bar
+     *    frozen at 4 of 11 looking like it is still going. */
+    const timer = setInterval(() => {
+      mod.benchProgress?.().then((s: string) => {
+        try {
+          const p = JSON.parse(s);
+          setBenchProg(p?.running ? { step: p.step | 0, steps: p.steps | 0, label: String(p.label || '') } : null);
+        } catch { /* a malformed reading just leaves the bar where it was */ }
+      }).catch(() => {});
+    }, 700);
+    try {
+      const j = JSON.parse(await mod.runBenchmark(true));
+      applyBench(j, !manual || !benchRows.length);
+    } catch (e: any) {
+      setBenchNote('The measurement did not finish: ' + (e?.message || String(e)));
+    } finally { clearInterval(timer); setBenchProg(null); setBenchBusy(false); }
+  }, [applyBench, benchRows.length]);
+
+  useEffect(() => {
+    const mod = (NativeModules as any).VibeLocalSDR;
+    if (!mod?.lastBenchmark) return;
+    mod.lastBenchmark().then((s: string | null) => {
+      if (s) { try { applyBench(JSON.parse(s), false); return; } catch (_) {} }
+      // ★ Never measured, and this is a Lite box at first setup: do it now, before anything is chosen.
+      if (isLite) runBench(false);
+    }).catch(() => {});
+    // ★ Once, on mount: re-running it whenever a setting changes would take the radio off the air repeatedly.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  useEffect(() => {
+    if (!isLite) return;
+    AsyncStorage.getItem(K.dabScanLabels).then(v => { if (v === '0' || v === '1') setDabScanLabels(Number(v)); });
+  }, [isLite]);
+  // ★ The retired start-on-boot switch's stored value — removed, on every build, so no reader can find it.
+  useEffect(() => { AsyncStorage.removeItem(K.startOnBootRetired).catch((e) => console.warn('[server] could not clear the retired start-on-boot value:', e)); }, []);
+  const [gainLimits, setGainLimits]   = useState('');
+  /** ★★ WHICH BANDS ARE FIXED at their ceiling rather than limited by it, and — on a HackRF — where
+   *  between LNA and VGA a fixed band's total sits. Per band, both of them: an owner can hold FM at
+   *  one figure and leave HF adjustable under a ceiling (Stuart, 2026-08-28). */
+  const [gainLocks, setGainLocks]     = useState('');
+  const [gainSplits, setGainSplits]   = useState('');
+  /** ★ Airspy R2 / Mini: the preset curve each limited band is held on — see BandLimitEditor. */
+  const [gainCurves, setGainCurves]   = useState('');
+  /** ★★★ The tuner's IF filter per band, kHz ("fm:1400") — RTL only; see BandLimitEditor's `ifable`. */
+  const [ifBwLimits, setIfBwLimits]   = useState('');
+  const [restGain, setRestGain]       = useState(-1);
+  /** ★★★ ONE SLIDER, TWO MEANINGS — see the note by the toggles. Protection is ON by default (it
+   *  can only ever prevent clipping); the AGC is OFF, because it may raise the gain above what the
+   *  owner set and that has to be asked for. */
+  const [rtlAgc, setRtlAgc]           = useState(false);
+  const [tunerBwAuto, setTunerBwAuto] = useState(false);
+  /** ★★ THE FRONT END, as the browser setup page offers it (parity pass, Stuart 2026-09-17: "the
+   *  XCover was missing … the auto direct sampling mode"). ppm and direct sampling are RTL things;
+   *  a converter can sit in front of any radio. Strings, so a half-typed number is never coerced. */
+  const [ppm, setPpm]                 = useState('');
+  const [directSampling, setDirectSampling] = useState<'off' | 'i' | 'q'>('off');
+  const [autoDs, setAutoDs]           = useState(false);
+  const [autoDsMhz, setAutoDsMhz]     = useState('24');
+  const [convOffsetMhz, setConvOffsetMhz] = useState('');
+  const [convLoMhz, setConvLoMhz]     = useState('');
+  const [convHiMhz, setConvHiMhz]     = useState('');
+  const [convDown, setConvDown]       = useState(false);   // an LNB / transverter block; an up-converter is the default
+  /** ★★ WHERE A LISTENER LANDS. The macOS settings window calls these "Listener's starting
+   *  frequency / mode"; same setting, same words, so an owner who runs both meets one idea once.
+   *  ★ 0 = leave it to the server's own default rather than assert a frequency nobody chose. */
+  const [landingHz, setLandingHz]     = useState(0);
+  const [landingMode, setLandingMode] = useState('wfm');
+  /** ★★★ A DAB STATION AS THE LANDING (Stuart, 2026-09-28) — the block (an index into the engine's own
+   *  Band III table, -1 = none), the station's SId (0 = the block only) and its label. The frequency
+   *  and mode above stay as the FALLBACK. See the WHERE LISTENERS START card. */
+  const [landingDabCh, setLandingDabCh]   = useState(-1);
+  const [landingDabSid, setLandingDabSid] = useState(0);
+  const [landingDabSvc, setLandingDabSvc] = useState('');
+  const [dabBlocks, setDabBlocks]         = useState<DabBlock[]>([]);
+  const [dabStations, setDabStations]     = useState<Record<number, { sid: number; label: string }[]>>({});
+  const [dabScanBusy, setDabScanBusy]     = useState(false);
+  const [dabScanSecs, setDabScanSecs]     = useState(0);
+  /** ★ What the scan is doing (native), shown beside the seconds — see dabScanPhase(). */
+  const [dabScanStage, setDabScanStage]   = useState('');
+  const [dabScanMsg, setDabScanMsg]       = useState('');
+  const [dabLandNote, setDabLandNote]     = useState('');
+  /** ★ "SDR display name" — the radio's name in the server and directory listings. '' = the USB port's. */
+  const [radioLabel, setRadioLabel]       = useState('');
+  /** ★★ BIAS-T LIVES HERE, not only in the client's hardware panel. On a phone acting as the
+   *  server there may be no client attached at all — and a powered loop needs its DC before the
+   *  first listener arrives, not after one turns up and unlocks the hardware (Stuart, 2026-08-17:
+   *  "as soon as you press go live you are in play").
+   *  ★★★ SHOWN ONLY WHERE THE RADIO HAS ONE. The Airspy HF+ has no bias-T; drawing a dead switch
+   *  teaches the owner the FEATURE is broken rather than absent — the rule in AGENTS.md. */
+  const [biasT, setBiasT]             = useState(false);
+  const [agcLock, setAgcLock]         = useState(false);
+  const [proxies, setProxies]         = useState('');
+  const [showAdminPw, setShowAdminPw] = useState(false);
+  // 0 = off, 1 = listener's choice, 2 = compatibility only.
+  const [uncomp, setUncomp]       = useState<0 | 1 | 2>(0);
+  // ★ Per-listener time limit, minutes. 0 = unlimited — right for a private receiver.
+  const [limitMin, setLimitMin]   = useState(0);
+  // ★ Which radio is attached, so the menus match it. VID/PID only — see getConnectedRadio.
+  const [radio, setRadio] = useState<{ driver: string; model: string } | null>(null);
+  useEffect(() => { void getConnectedRadio().then(setRadio); }, []);
+  // ★ THREE RADIOS, THREE MENUS — not a two-way choice with a default any more.
+  const rateOptionsAll = radio?.driver === 'airspyhf' ? RATE_OPTIONS_AHF
+                       : radio?.driver === 'hackrf'   ? RATE_OPTIONS_HRF
+                       : radio?.driver === 'airspy'   ? RATE_OPTIONS_ASP
+                       : RATE_OPTIONS_RTL;
+  // ★★★ "CLIENT-CONTROLLED" CANNOT EXIST IN A LOCKED RANGE. The whole point of a pinned window is
+  //     that the SERVER decides what is captured and everybody pans inside it — a listener who
+  //     could re-rate the radio would move the window out from under every other listener. It was
+  //     offered anyway, so a locked receiver had a control that either did nothing or broke the
+  //     mode (Stuart, 2026-08-21: "the sample rate cannot be client controlled in this mode so
+  //     that option needs removing").
+
+  const rateOptions = radioUse === 'locked'
+    ? rateOptionsAll.filter(o => o.value !== 0)
+    : rateOptionsAll;
+  // ★ And a receiver ALREADY set to client-controlled has to be moved off it when the mode
+  //   changes, or the option is merely hidden while still in force — which is worse than showing
+  //   it, because nothing on screen would say what the radio is actually doing.
+  useEffect(() => {
+    if (radioUse === 'locked' && rate === 0) {
+      const first = rateOptionsAll.find(o => o.value !== 0);
+      if (first) { setRate(first.value); AsyncStorage.setItem(K.rate, String(first.value)); }
+    }
+  }, [radioUse, rate, rateOptionsAll]);
+
+  /**
+   * ★★★ THE HF+ HAS NOTHING TO SET UP, so do not draw it a panel of dead controls. Android has no
+   *     SDRplay support, which leaves two radios and a very short answer: the Airspy HF+ has no
+   *     choosable sample rate (it is pinned to the one rate that tunes correctly — see
+   *     nearestRate()), no bias-T, and its AGC is locked on. Everything hardware in here is
+   *     therefore RTL-SDR's (Stuart, 2026-08-17: "the radio settings in simple mode is literally
+   *     just RTL-SDR stuff").
+   * ★★ This is the rule AGENTS.md states outright: branch on the driver and draw the right control,
+   *    or remove it. A switch that does nothing teaches the owner the FEATURE is broken, not that
+   *    their radio hasn't got one.
+   * ★ Where a listener LANDS is not hardware and applies to both — it stays on show.
+   */
+  const isAhf = radio?.driver === 'airspyhf';
+  /* ★★★ RTL-TCP IS AN RTL-SDR'S ONLY (Sloper, 2026-11-25). The rtl_tcp server streams a dongle's own 8-bit IQ through
+   *     librtlsdr, and librtlsdr "opens" an Airspy HF+ / R2 or a HackRF without complaint — then not one sample
+   *     arrives: SDR# / SDR++ said "connected" and drew nothing. So for those radios the choice is not offered
+   *     (AGENTS.md: a control that only works on one radio should not be there); VibeServer serves them, and its
+   *     RAW IQ OUT is the rtl_tcp stream. `radio` null = not known yet: the native start refuses a non-RTL radio
+   *     anyway (VibeLocalSdrModule.startRtlTcpServer). The stored choice is kept for the next radio. */
+  const rtlTcpRadio = !radio || radio.driver === 'rtl';
+  const protoEff: Proto = rtlTcpRadio ? proto : 'vibeserver';
+  /** ★ RAW IQ OUT is refused on a shared dial. Simple mode serves one listener, so only an Advanced, unlocked
+   *  receiver with more than one listener is shared. */
+  const rawIqShared = advanced && maxUsers > 1 && radioUse !== 'locked';
+  const hasHwSetup = !isAhf;
+  /* ★★★ THE GAIN + AGC + IF-FILTER BLOCK IS THE DONGLE'S, AND ONLY THE DONGLE'S.
+   *   Every control in it is an R820T fact: a 29-step gain TABLE (RTL_GAINS, hardcoded),
+   *   VibeAGC — which does not exist for any other radio — its lock, and the IF filter, whose
+   *   own comment already says "RTL only: the R820T has a real IF filter and the other radios
+   *   have nothing like it". None of it was gated on the driver, so an Airspy HF+ and a HackRF
+   *   both got the lot: a gain table their radio does not have, and an AGC switch that writes a
+   *   setting nothing will ever read.
+   * ★★ THIS IS THE RULE FROM AGENTS.md, which is in the repo because of exactly this shape:
+   *   "I would rather a control be removed if it only works in one scenario than keep it there
+   *   dead." A switch that is drawn, accepted and inert teaches the owner the FEATURE is broken.
+   * ★ `!radio` COUNTS AS RTL — with nothing plugged in the screen still has to draw something,
+   *   and the dongle is the overwhelmingly common case. Same convention as LocalHardwarePanel. */
+  const isRtl = !radio || radio.driver === 'rtl';
+  // The rate ceiling to quote in prose, so the hint cannot drift from the list above it.
+  const topRateLabel = radio?.driver === 'airspyhf' ? '912 kHz'
+                     : radio?.driver === 'hackrf'   ? '8 MS/s'
+                     : radio?.driver === 'airspy'   ? '10 MS/s'
+                     : '2.4 MHz';
+
+  // ★★★ THE ORDER AN OWNER SETS A LOCKED RECEIVER IN, which is not the order the page grew in.
+  //     A pinned window is defined by its CENTRE and its WIDTH together — the centre says where
+  //     the window is, the sample rate says how wide, and neither means anything without the
+  //     other. They were pages apart: the centre was the last thing in Advanced (Stuart found it
+  //     "buried underneath everything") and the width sat below the landing frequency.
+  //  ★★ So in Locked Range the five settings that define the receiver come first, in the order
+  //     they depend on each other: centre, sample rate, starting frequency/mode, gain, Bias-T.
+  //     Unlocked keeps the old order, where the width belongs with the hardware because no window
+  //     is being pinned.
+  //  ★ Held as fragments and RENDERED in one place or the other — never both. Two copies of one
+  //    control is the fault this screen already had with the machine form.
+  const centreBlock = (<>
+                {/* ★★★ THE CAPTURED WINDOW — the setting that makes shared listening possible at
+                    all. Everybody gets a slice of ONE window, so the centre must not move; on this
+                    phone the centre has always followed whatever the landing frequency was, which
+                    is right for a single listener retuning the radio themselves and meaningless
+                    the moment several people share it.
+                    ★ Blank/0 = follow the listener, i.e. the old behaviour. */}
+                <Text style={[styles.section, { color: C.section, fontFamily: F }]}>CENTRE FREQUENCY</Text>
+                <TextInput
+                  value={lockedCentre ? String(Math.round(lockedCentre / 1000)) : ''}
+                  onChangeText={(t) => setLockedCentre(Math.round((Number(t) || 0) * 1000))}
+                  placeholder="kHz — the window everyone shares"
+                  placeholderTextColor={C.placeholderDim} keyboardType="numeric"
+                  style={[styles.input, { color: C.text, fontFamily: F, borderColor: C.border }]} />
+                <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 6 }]}>
+                  Listeners tune freely INSIDE this window but cannot move the radio for everybody.
+                  The width is the capture rate above, so the window runs half that either side.
+                </Text>
+
+  </>);
+  const rateBlock = (<>
+            {/* ★★ THE RADIO'S CAPTURE WIDTH, so it sits with the radio rather than with the
+                server. On an HF+ there is one usable rate and the list says so; the choice here
+                is really the RTL's. */}
+            <Text style={[styles.section, { color: C.section, fontFamily: F }]}>CAPTURE WIDTH</Text>
+            <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginBottom: 8 }]}>
+              {rate === 0
+                ? `Listeners choose their own span, up to ${topRateLabel}.`
+                : 'Pinned — listeners cannot change it. Lower it to save processing on a slow device.'}
+            </Text>
+            {rateOptions.map(o => (
+              <OptRow key={o.value} C={C} F={F} active={rate === o.value} label={o.label} onPress={() => setRate(o.value)} />
+            ))}
+
+            {/* ★★★ DAB CAPTURES AT 2.4 MS/s. 2.048 is TWO OTHER THINGS and this comment used to
+                confuse all three: it is the DAB IF filter width, and it is the decoder's canonical
+                rate (Mode I's useful symbol is 2048 samples, so the FFT is one symbol at 2.048).
+                ★ REVERSED 2026-09-08: the dongle is asked for 2.048 DIRECTLY now. It was asked for
+                2.400 and resampled because this very phone delivered only ~94 % of its samples at
+                2.048 — re-measured with the USB reader at audio priority and a lighter chain
+                behind it, it delivers 100 % (2.0513 MS/s against 2.048 asked, zero drops, 260/260
+                super frames on 7D). The 94 % was the phone starving its reader, not the dongle.
+                2.4 + resample remains only as the shim's fallback if a radio refuses 2.048.
+                ★ Stuart, 2026-09-08: "we dont use 2048 sample rate only 2048 IF filter."
+                So on a receiver pinned lower, DAB either borrows the rate or is not offered at all.
+                ★ Stuart's design, and the reason it is a choice rather than automatic: "on the
+                  xcover I chose 1.2 for reliablility but in this case 2048 may be usable for DAB,
+                  however on weaker devices 1.2 may be the genuine ceiling." A borrow the phone
+                  cannot sustain is worse than no DAB.
+                ★ Only shown where it can matter, and the threshold is 2.048 rather than 2.4 ON
+                  PURPOSE: this toggle does not set the rate, it lifts the gate in vsDabCapable(),
+                  which asks whether the pinned rate clears kMinCaptureHz (2.048 — the narrowest
+                  capture that can still hold a 1.536 MHz ensemble). At 2.048 or above DAB is
+                  already offered, so there is nothing to unlock and the control would be a no-op.
+                  ★ Worth knowing: DAB RELEASES the pin while it runs (g_vsLockedRate is zeroed on
+                    entry and restored on exit), so a receiver pinned at 2.048 is taken to 2.4 with
+                    no toggle involved. That is why the sentence below says 2.4 whatever was pinned. */}
+            {rate > 0 && rate < 2_048_000 && (<>
+              {/* ★ NAMED FOR WHAT IT DOES, NOT FOR A NUMBER. Stuart, 2026-09-08: "what are you
+                  labelling the boost button as in the UI? Since it can be either 2048 or 2.4m".
+                  The rate DAB borrows is the receiver's decision — 2.048 natively, 2.4 with a
+                  resampler if this dongle refuses 2.048 — so a label that promised one figure
+                  would be wrong on the other dongle. The hint gives both. */}
+              {/* ★★ GREYED ON THE AIRSPY HF+ (Stuart, 2026-10-10): it tops out at 912 kS/s and cannot
+                  receive DAB at all, so the switch is shown off and does nothing, with the reason. */}
+              <OptRow C={C} F={F} active={!isAhf && dabRateBoost} disabled={isAhf}
+                label="Let DAB raise the sample rate while it runs"
+                hint={isAhf ? 'Not possible on the Airspy HF+ — it cannot reach 2.048 MS/s, so it cannot receive DAB.' : undefined}
+                onPress={() => {
+                  const v = !dabRateBoost;
+                  setDabRateBoost(v); AsyncStorage.setItem(K.dabRateBoost, v ? '1' : '0');
+                }} />
+              <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginBottom: 8 }]}>
+                DAB needs 2.048 MS/s (2.4 on a dongle that cannot do 2.048). With this on it takes
+                that rate while it is running and gives your {(rate / 1e6).toFixed(3).replace(/0+$/, '').replace(/\.$/, '')} MS/s
+                back afterwards. Leave it off on a slower device: if it cannot sustain the higher rate
+                the audio will break up, and the rate you picked is the one it can actually keep.
+              </Text>
+            </>)}
+            {isLite && (<>
+              <OptRow C={C} F={F} active={dabScanLabels === 1}
+                label="Read every station's name and text on the multiplex"
+                onPress={() => {
+                  const v = dabScanLabels === 1 ? 0 : 1;
+                  setDabScanLabels(v); AsyncStorage.setItem(K.dabScanLabels, String(v));
+                  /* ★★ APPLY IT NOW as well as saving it. A TV server runs for days, so "takes
+                   *  effect at the next start" means the switch appears dead to the person who
+                   *  just moved it. The engine has always accepted this at runtime. */
+                  (NativeModules as any).VibeLocalSDR?.setDabScanLabels?.(v);
+                }} />
+              <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginBottom: 8 }]}>
+                Off: listeners see the name and text of the station they are playing. On: every station on
+                the multiplex is named and its text kept, at a real cost in processing on a small box.
+                Applies straight away, and is remembered for the next start.
+              </Text>
+            </>)}
+            {/* ★ There is no native-2.048 toggle: 2.048 IS the DAB capture rate now (see the shim's
+                DAB-on path). A toggle that is always on is a dead control. */}
+
+  </>);
+
+  const [webServer, setWebServer] = useState(true);
+  const [locMode, setLocMode]     = useState<LocationMode>('off');
+  const [locCity, setLocCity]     = useState('');
+  /** ★★ "Update this server's location as I move about" — vibeServer.ts resolveMovingLocation. Default OFF. */
+  const [locMoving, setLocMoving] = useState(false);
+
+  /** ★ Did the saved settings actually load? False after a storage failure — the controls below are then
+   *  DEFAULTS, not the owner's choices, and must not be written back over what is still on disk. */
+  const [prefsRead, setPrefsRead] = useState(false);
+  const [prefsError, setPrefsError] = useState<string | null>(null);
+  /** ★★★ STILL READING is not FAILED (Kiko's Moto G + Stuart's Sony, 2026-09-30). The red banner was
+   *  drawn on `!prefsRead` alone, and prefsRead starts false — so every cold start showed "could not be
+   *  read … DEFAULTS" for as long as the read took, and on slow eMMC that was long enough to be seen
+   *  (and, past the old 8 s deadline, to become a real failure a refresh then "fixed"). Loading is its
+   *  own state; the banner is for a read that has actually given up. start() still refuses both. */
+  const [prefsLoading, setPrefsLoading] = useState(true);
+  /** ★ The read is past its first few seconds — said plainly, never as an error. */
+  const [prefsSlow, setPrefsSlow] = useState(false);
+  const [running, setRunning] = useState<VibeServerInfo | null>(null);
+  /* ★ The antenna switch applies LIVE on a running server — a change of antenna names or bands must not need a restart
+   *  (and a restart would bounce every listener). Debounced so typing a name is one apply, not one per letter. */
+  useEffect(() => {
+    if (!running) return;
+    const t = setTimeout(() => {
+      const f = serverFields(antSwitch);
+      try { (NativeModules as any).VibeLocalSdrModule?.setAntennaSwitch?.(f.antennaSwitch, f.antennaMap, f.antennaLocked); } catch {}
+      try { (NativeModules as any).VibeLocalSdrModule?.setAntennaBands?.(antRanges, antFilters); } catch {}
+    }, 800);
+    return () => clearTimeout(t);
+  }, [antSwitch, antRanges, antFilters, running]);
+  const [status, setStatus]   = useState<VibeServerStatus | null>(null);
+  /** The mDNS hostname the responder actually TOOK — "vibesdr-moto-g35", or with a "-2"
+   *  suffix if another phone on the LAN already had the name. Asked for after the server
+   *  is up, because the name isn't settled until the responder has probed for a clash. */
+  const [mdnsHost, setMdnsHost] = useState('');
+  const [starting, setStarting] = useState(false);
+  const [error, setError]     = useState<string | null>(null);
+  const runningRef = useRef(false);
+  /** ★ Consecutive status reads saying the server is not running — see the live-status poll. */
+  const stoppedReads = useRef(0);
+  /** ★★ A DAB quick scan is running — its PRIVATE engine is up on loopback, and the adoption poll must
+   *  not mistake it for a server somebody started (it reads the same native status). 2026-10-06. */
+  const scanningRef = useRef(false);
+  /* ★★ Set by keepServingAndBrowse(), and PRE-SET when the picker's "Currently serving" row
+   *  opened this screen to LOOK at a running server. Read only by the unmount teardown below. */
+  const keepServingRef = useRef(!!(route.params as any)?.keepOnExit);
+
+  /** ★ Bumped to run the load again — see the retry note on prefsError. */
+  const [prefsTry, setPrefsTry] = useState(0);
+  // Load saved preferences + name.
+  useEffect(() => {
+    let cancelled = false;
+    /* ★★★ A READ THAT NEVER ANSWERS IS THE ACTUAL FAULT, and it hid behind the error path for two
+     *  days. The screen reported "your saved settings could not be read" with NO REASON attached
+     *  (Stuart's Sony, 2026-09-22, photographed) — and an empty reason is the whole diagnosis:
+     *  nothing threw. `prefsError` was null and `prefsRead` was false, which is only reachable if
+     *  the load never reached either end. AsyncStorage's promises simply never settled.
+     *  ★★ EVERY READ IN THIS PATH IS WRAPPED IN try/catch AND THEREFORE IN NOTHING. getServerName,
+     *     getServerLocationMode and the rest each swallow a REJECTION and return a default — which
+     *     is right — but none of them can do anything about a promise that never settles at all.
+     *     The await simply sits there, the effect never finishes, and the screen looks like a
+     *     server that has no settings rather than one that could not read them.
+     *  ★ So every attempt gets a deadline. A timeout converts an infinite hang into an ordinary
+     *    failure, which the retry and the banner below already know how to handle. Eight seconds
+     *    is far longer than a healthy read (milliseconds) and far shorter than a person's patience.
+     *  ★ It does NOT cancel the underlying read — nothing can — it stops us waiting on it. */
+    /* ★★★ PATIENT, NOT QUICK TO GIVE UP — AND NEVER A SECOND READ QUEUED BEHIND THE FIRST (2026-09-30).
+     *  The deadline was 8 s per attempt and every retry ISSUED NEW READS. AsyncStorage runs on ONE
+     *  serial executor, and the first call of a cold start also opens (and may recover) its SQLite
+     *  file — on Kiko's Moto G (2014 eMMC, Android 5.1) and on Stuart's Sony that alone outlasted 8 s.
+     *  The retries then queued BEHIND the read that was still grinding, so all three "failed", the
+     *  banner went up, and a refresh a minute later "fixed" it because by then the ORIGINAL read had
+     *  finished and the file was warm.
+     *  ★★ AND THE FIRST READ WAS OUTSIDE THE try. getServerName's deadline threw straight out of
+     *     load(), which is called with `void`: no retry, no reason, prefsRead left false — the
+     *     reason-less banner of 2026-09-22/26.
+     *  ★ So one attempt waits on the SAME promise for up to PREFS_HARD_MS (saying "reading slowly"
+     *    after PREFS_SLOW_MS), and only a real REJECTION is retried. A read that settles after we
+     *    gave up re-runs the load by itself (the file is warm by then), so nobody has to find the
+     *    button.
+     *  ★★★ Nothing here ever WRITES. Giving up only keeps start() refusing; the stored settings stay
+     *      the owner's until a read has actually returned them.
+     *  ★ It does NOT cancel the underlying read — nothing can — it stops us waiting on it. */
+    const PREFS_SLOW_MS = 4000, PREFS_HARD_MS = 60000;
+    let gaveUp = false;
+    const patient = <T,>(p: Promise<T>): Promise<T> => {
+      const slow = setTimeout(() => { if (!cancelled) setPrefsSlow(true); }, PREFS_SLOW_MS);
+      let hard: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<T>((_, rej) => {
+        hard = setTimeout(() => {
+          gaveUp = true;
+          // ★ The read may still come back — when it does, read again from a warm file.
+          p.then(() => { if (!cancelled && gaveUp) setPrefsTry((t) => t + 1); }, () => {});
+          rej(new Error(`the settings did not answer in ${PREFS_HARD_MS / 1000} s`));
+        }, PREFS_HARD_MS);
+      });
+      return Promise.race([p, timeout]).finally(() => { clearTimeout(slow); if (hard) clearTimeout(hard); });
+    };
+    const load = async (attempt: number): Promise<void> => {
+      if (!cancelled) { setPrefsLoading(true); setPrefsError(null); }
+      try {
+        /* ★★★ ONE READ, ONE RENDER (2026-10-06) — see src/services/serverPrefs.ts for the measurement.
+         *  This was ~70 getItem calls, most awaited one after another, each followed by its own
+         *  setState. On Lite (React Native 0.73, old architecture) a setState after an await is NOT
+         *  batched: each one re-rendered this whole screen on the spot — 77 renders to show the
+         *  settings, measured on the emulator harness; at the Sony's seconds a render, a minute or more
+         *  (Stuart, 2026-10-06: "the settings issue on VibeServer Lite ... an eternity to load").
+         *  ★ Now: every key in ONE multiGet (one bridge round trip, one SQLite query), then every
+         *    setter inside ONE unstable_batchedUpdates, so the fields arrive in a single render.
+         *  ★★ The reading of each value is UNCHANGED — absent stays "never set" and keeps its own
+         *     default (several are deliberately ON). Only the delivery changed.
+         *  ★ Not storage, so not part of this read and never waited on: the band list and the DAB
+         *    block table (engine), the radio and the benchmark (other effects). */
+        const t0 = Date.now();
+        const v = await patient(readPrefs(AsyncStorage, [NAME_KEY, LOC_KEY, LOCMODE_KEY, LOC_MOVING_KEY, ...Object.values(K)]));
+        if (cancelled) return;
+        const g = (k: string) => v[k] ?? null;     // null = never set
+        const s = (k: string) => v[k] ?? '';       // '' where the old reader used `?? ''`
+        let city = '';
+        try { const raw = g(LOC_KEY); city = raw ? (JSON.parse(raw)?.label ?? '') : ''; } catch { city = ''; }
+        unstable_batchedUpdates(() => {
+          setName(g(NAME_KEY) || (route.params?.name ?? 'VibeSDR'));
+          const p = g(K.proto);
+          if (!vibeServerOnly && (p === 'rtltcp' || p === 'vibeserver')) setProto(p);
+          { const a = g(K.advertise); if (a != null) setAdvertise(a !== '0'); }
+          { const ws = g(K.webServer); if (ws != null) setWebServer(ws !== '0'); }
+          { const apw = g(K.adminPw); if (apw != null) setAdminPw(apw); }
+          { const unc = g(K.uncomp); if (unc === '1' || unc === '2') setUncomp(unc === '1' ? 1 : 2); }
+          // ★ Absent = AGC OFF. An existing server must not come back with the AGC quietly enabled
+          //   by an upgrade — it may raise the gain above what the owner set.
+          { const ragc = g(K.rtlAgc); if (ragc != null) setRtlAgc(ragc === '1'); }
+          { const glk = g(K.gainLocks); if (glk != null) setGainLocks(glk); }
+          { const gsp = g(K.gainSplits); if (gsp != null) setGainSplits(gsp); }
+          { const lim = g(K.limitMin); if (lim != null) setLimitMin(Number(lim) || 0); }
+          { const fm = g(K.advanced); if (fm != null) setAdvanced(fm === '1'); }
+          // — the radio's front end —
+          { const tb = g(K.tunerBwAuto); if (tb != null) setTunerBwAuto(tb === '1'); }
+          setGainCurves(s(K.gainCurves));
+          setIfBwLimits(s(K.ifBwLimits));
+          setPpm(s(K.ppm));
+          { const d = s(K.directSampling); if (d === 'i' || d === 'q') setDirectSampling(d); }
+          setAutoDs(s(K.autoDs) === '1');
+          { const m = s(K.autoDsMhz); if (m) setAutoDsMhz(m); }
+          setConvOffsetMhz(s(K.convOffsetMhz));
+          setConvLoMhz(s(K.convLoMhz));
+          setConvHiMhz(s(K.convHiMhz));
+          setConvDown(s(K.convDown) === '1');
+          // — the server —
+          setLandingMsg(s(K.landingMsg));
+          setLandingUrl(s(K.landingUrl));
+          setLandingLbl(s(K.landingLbl));
+          setLimitSoft(s(K.limitSoft) === '1');
+          setAskFirst(s(K.askFirst) === '1');
+          setIdleKick(Number(s(K.idleKick)) || 0);
+          setBatteryPauseAt(Number(s(K.batteryPauseAt)) || 0);
+          // ★ Absent = never chosen = this device's default (already the initial state), NOT off.
+          { const ka = g(K.keepAlive); if (ka === '1' || ka === '0') setKeepAlive(ka === '1'); }
+          setRawIq(Number(s(K.rawIq)) || 0);
+          setRawIqMax(Number(s(K.rawIqMax)) || 0);
+          setRawIqLanMaxHz(Number(s(K.rawIqLanMaxHz)) || 0);
+          setDecoderMax(Number(s(K.decoderMax)) || 0);
+          setLockedCentre(Number(s(K.lockedCentre)) || 0);
+          // ★ Absent means "never chosen", which must read as the DEFAULT (on) and not as off —
+          //   the same trap as any stored boolean whose default is true.
+          { const z = s(K.zoomSpectrum); if (z) setZoomSpec(z === '1'); }
+          // ★ Absent = refuse, the server's own default — an older install must not read as "allow".
+          { const o = s(K.oneRadioPerIp); if (o) setOneRadioPerIp(o === '1'); }
+          setSpectrogram(s(K.spectrogram) === '1');
+          // ★ Default ON at 300 s — an absent value means "never set", not "off".
+          { const ig = s(K.idleGrace); setIdleGrace(ig === '' ? 300 : (Number(ig) || 0)); }
+          setAntenna(s(K.antenna));
+          setAntennaIcon(s(K.antennaIcon));
+          { const sw = parseSwitchCfg(s(K.antSwitch)); antSwitchSaved.current = sw.enabled; setAntSwitch(sw); }
+          setAntRanges(s(K.antRanges)); setAntFilters(s(K.antFilters));
+          setRadioLabel(s(K.radioLabel));
+          { const ch = s(K.landingDabCh);
+            if (ch !== '' && Number.isFinite(Number(ch))) setLandingDabCh(Number(ch)); }
+          setLandingDabSid(Number(s(K.landingDabSid)) || 0);
+          setLandingDabSvc(s(K.landingDabSvc));
+          { const ru = g(K.radioUse); if (ru === 'locked' || ru === 'single') setRadioUse(ru); }
+          { const lhz = g(K.landingHz); if (lhz != null && Number.isFinite(Number(lhz))) setLandingHz(Number(lhz)); }
+          { const lmd = g(K.landingMode); if (lmd) setLandingMode(lmd); }
+          { const bt = g(K.biasT); if (bt != null) setBiasT(bt === '1'); }
+          { const mu = g(K.maxUsers);
+            if (mu != null) {
+              const n = Math.max(1, Number(mu) || 1);
+              // ★ The box's text follows the stored value — otherwise a saved 10 came back showing "1".
+              setMaxUsers(n); setUsersText(String(n));
+            } }
+          { const alw = g(K.allowRanges); if (alw != null) setAllowRanges(alw); }
+          { const blk = g(K.blockRanges); if (blk != null) setBlockRanges(blk); }
+          { const bmd = g(K.blockedModes); if (bmd != null) setBlockedModes(bmd); }
+          { const dbb = g(K.dabRateBoost); if (dbb != null) setDabRateBoost(dbb === '1'); }
+          { const gl = g(K.gainLimits); if (gl != null) setGainLimits(gl); }
+          // ★ -1 is "leave it alone" and is a REAL value, so no `|| default` here.
+          { const rg = g(K.restGain); if (rg != null && Number.isFinite(Number(rg))) setRestGain(Number(rg)); }
+          { const agl = g(K.agcLock); if (agl != null) setAgcLock(agl === '1'); }
+          { const px = g(K.proxies); if (px != null) setProxies(px); }
+          // ★★★ The retired 'device' mode becomes the MOVING tick, home = the city once typed, if any — the
+          //     same answer vibeServer.migrateDeviceMode() writes back (called below, once, idempotent).
+          { const lm = g(LOCMODE_KEY);
+            if (lm === 'device') {
+              setLocMode(city ? 'manual' : 'off'); setLocMoving(true);
+              void migrateDeviceMode();
+            } else {
+              setLocMode(lm === 'manual' ? 'manual' : 'off'); setLocMoving(g(LOC_MOVING_KEY) === '1');
+            } }
+          setLocCity(city);
+          { const pm = g(K.pinMode); if (pm === 'random' || pm === 'custom' || pm === 'off') setPinMode(pm); }
+          // Restore the saved PIN for BOTH modes so re-opening the server keeps the
+          // same code — it only changes when the user taps refresh (↻) or edits it.
+          { const sp = g(K.pin); if (sp) setPin(sp); }
+          // NB: 0 is a REAL value here (client-controlled), so no `if (r)` / `|| default`
+          // — both would silently turn "client-controlled" back into a pinned 2.4 MHz.
+          { const r = g(K.rate); if (r != null && Number.isFinite(Number(r))) setRate(Number(r)); }
+          { const fp = g(K.fps); if (fp === 'full' || fp === 'half' || fp === 'quarter') setFps(fp); }
+          { const cp = g(K.compress); if (cp != null) setCompress(cp !== '0'); }
+          // ★★★ prefsRead in the SAME batch as the values: start() can never see it true with a
+          //     setting still at its default — the loss prefsRead exists to prevent.
+          setPrefsRead(true);
+          setPrefsLoading(false);
+          setPrefsSlow(false);
+        });
+        console.log(`[server] settings read in ${Date.now() - t0} ms`);
+        if (!g(K.pin)) AsyncStorage.setItem(K.pin, pin);   // first run: persist the generated default
+        // ★ Asked for once, from the shim that enforces them. Failure is silent and harmless —
+        //   see the note by `bands`. Engine, not storage: never part of the read above.
+        void (async () => {
+          try {
+            const raw = await (NativeModules as any).VibeLocalSDR?.getBands?.();
+            if (raw) { const b = JSON.parse(raw); if (Array.isArray(b)) setBands(b); }
+          } catch { /* the band chips simply do not appear */ }
+        })();
+        // ★ The block list comes from the ENGINE's table — the stored value is an index into it.
+        void (async () => {
+          try { setDabBlocks(await getDabBlocks()); }
+          catch (e: any) { setDabScanMsg('Could not read the DAB block list: ' + (e?.message ?? e)); }
+        })();
+      } catch (e: any) {
+        if (cancelled) return;
+        /* ★★★ A READ THAT FAILS MUST NOT LOOK LIKE A SERVER WITH NO SETTINGS (Stuart's Sony, 2026-09-20: "for
+         *  some reason the sony lost all my preferences today"). This swallowed everything, so one failed
+         *  AsyncStorage open — its database had an unflushed 512 kB write-ahead log — left every control at its
+         *  default with nothing said. His settings were still on disk, untouched; the screen simply could not
+         *  read them.
+         *  ★★ AND THE REAL DAMAGE WAS THE NEXT SAVE: starting the server would have written those defaults over
+         *     the settings that were still there, turning a failed read into a genuine loss. Now the screen says
+         *     so and refuses to persist until it has actually read them — see prefsRead. */
+        /* ★★★ AND TRY AGAIN BEFORE GIVING UP, because this failure is TRANSIENT BY NATURE. What
+         *  fails is opening AsyncStorage's SQLite while something else still holds it — an
+         *  unflushed write-ahead log after an unclean shutdown, which is exactly the state a TV
+         *  box is in when it has just been rebooted or had the power pulled. Seconds later it
+         *  opens perfectly. The screen was declaring permanent defeat on a lock that clears
+         *  itself, and it happened on the Sony twice (2026-09-20, 2026-09-22).
+         *  ★★ AND ITS ADVICE WAS IMPOSSIBLE TO FOLLOW THERE. "Close the app and open it again" —
+         *     on a TV with no recents and, until today, no close button (see the Cancel note far
+         *     below), that instruction could not be carried out by any means the remote has.
+         *  ★ Three goes, widening: a lock that is going to clear does so in a second or two, and
+         *    a lock that is not going to clear is not helped by hammering it. Only after the last
+         *    one does the banner appear — and it now offers to try again, rather than naming an
+         *    action the device may not be able to perform. */
+        // ★ A TIMEOUT is not retried: a fresh read would only queue behind the one still running.
+        //   `patient` re-runs the load by itself if that read ever comes back.
+        if (!gaveUp && attempt < 2) { await new Promise(r => setTimeout(r, 800 * (attempt + 1))); return load(attempt + 1); }
+        if (cancelled) return;
+        setPrefsError(e?.message ? String(e.message) : 'the settings could not be read');
+        setPrefsLoading(false);
+        setPrefsSlow(false);
+      }
+    };
+    void load(0);
+    return () => { cancelled = true; };
+  }, [prefsTry]);
+
+  /* ★★★ LEAVING STOPS THE SERVER — UNLESS YOU ASKED IT NOT TO.
+   *
+   *  Tearing down on unmount is the right default: the dongle is one physical resource and
+   *  walking away from this screen normally means you are done with it.
+   *
+   *  ★ "Return to browse — server remains active" is the deliberate exception, and it has to be
+   *    honoured HERE rather than by not navigating, because this cleanup runs on ANY unmount and
+   *    cannot tell one exit from another. The ref is set immediately before the navigate; it
+   *    cannot leak into a LATER exit because that navigate pops this screen, so the ref dies with
+   *    it and coming back builds a fresh false one.
+   */
+  useEffect(() => () => {
+    if (runningRef.current && !keepServingRef.current) { stopAdvertiseRtlTcp(); stopVibeServer(); }
+  }, []);
+
+  /** ★★★ ADOPT A SERVER THAT IS ALREADY RUNNING. `running` was set in exactly ONE place — after
+   *  the user pressed START — so the screen only ever knew about a server IT had started. The
+   *  foreground service outlives the JS process: it is START_STICKY and VibeServerRestore rebuilds
+   *  the radio behind it, which is the whole point. Come back to a phone that has restarted the
+   *  app and the server is serving, the browser is connected, and this screen says nothing is
+   *  happening (Stuart, 2026-08-19: "the server status screen on the phone itself is not showing
+   *  any connection").
+   *
+   *  ★★★ AND ARMING AUTO-RESTORE PERMANENTLY MADE IT MORE LIKELY, not less — that change removed
+   *      the one case where a dead app meant a dead server, so from now on the UI and the service
+   *      disagree far more often. A recovery feature that the interface cannot see is
+   *      indistinguishable from a broken server.
+   *
+   *  ★ Native is the authority, asked once on mount: it knows whether the radio is open, which is
+   *    the only thing that settles it. `ip`/`port` come back with the status, so the screen can
+   *    rebuild everything it would have had from start().
+   */
+  useEffect(() => {
+    if (running) return;                    // we started it ourselves; nothing to adopt
+    let cancelled = false;
+    // ★★★ KEEP LOOKING, DO NOT ASK ONCE. A single check on mount loses every race there is: the
+    //     service may still be rebuilding the radio, the USB permission may not have landed, or
+    //     the screen may simply have opened first. Miss it and this effect NEVER runs again —
+    //     `running` cannot change, so its own dependency cannot retrigger it — and the screen
+    //     shows dashes for ever while the server serves happily and the admin page in a browser
+    //     shows every detail correctly (Stuart, 2026-08-19: "0 and dashes", with a perfect admin
+    //     page on the same server).
+    // ★★ That asymmetry is the tell: a fault that shows in ONE of two readers of the same state
+    //    is in the reading, not the state. The server was never wrong here.
+    // ★ Stops the moment it adopts — setRunning re-runs this effect, which returns at the guard.
+    const look = async () => {
+      // ★★ Not while a quick scan holds the radio: its private loopback engine reports running too.
+      if (scanningRef.current) return;
+      const s = await getVibeServerStatus();
+      if (cancelled || !s?.running || scanningRef.current) return;
+      unstable_batchedUpdates(() => {   // ★ one render — see ONE READ, ONE RENDER on the settings load
+        setRunning({ ip: s.ip || '', port: s.port || 0, name });
+        setStatus(s);
+      });
+      // ★★ An adopted server was restored natively with LAST time's location and no 15-minute check.
+      watchLocationWhileServing();
+    };
+    void look();
+    const t = setInterval(look, 2000);
+    return () => { cancelled = true; clearInterval(t); };
+    // ★ `name` deliberately not a dependency: this is a one-shot adoption on mount, and re-running
+    //   it every time the owner types a character in the name box would be absurd.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [running]);
+
+  // Poll live status once serving.
+  useEffect(() => {
+    if (!running) return;
+    const t = setInterval(async () => {
+      const s = await getVibeServerStatus();
+      /* ★★★ THE SERVER CAN STOP WITHOUT THIS SCREEN STOPPING IT. Its radio gone for more than five
+       *     minutes stops it natively (VibeServerRestore.RADIO_BLIP_WINDOW_MS — Stuart, 2026-09-29: an
+       *     owner who unplugged it for a while may have forgotten they were serving). Only an explicit
+       *     `running:false` counts — a failed read (null) says nothing — and only TWICE in a row, so the
+       *     moment inside a restart (a settings save stops and starts the engine) is not mistaken for it.
+       *     The screen then goes back to the settings and Start, saying why, rather than showing a live
+       *     server that is not there. Applies to an ADOPTED server too, hence `running`, not runningRef. */
+      stoppedReads.current = s && s.running === false ? stoppedReads.current + 1 : 0;
+      if (stoppedReads.current >= 2) {
+        stoppedReads.current = 0;
+        runningRef.current = false;
+        setRunning(null);
+        setError('The server has stopped. If its radio was unplugged for more than 5 minutes it is not '
+          + 'restarted on its own — plug it in and press Start to serve again.');
+        return;
+      }
+      /* ★★ ONLY A CHANGED STATUS RE-RENDERS (2026-10-06). getVibeServerStatus answers a NEW object
+       *  every time, so this re-rendered the whole screen every 1.5 s even when nothing had moved — and
+       *  on Lite (old architecture, unbatched) a render costs the Sony seconds, which kept its JS thread
+       *  busy for as long as the server ran. An identical reading keeps the previous object. */
+      if (s) setStatus((prev) => (prev && JSON.stringify(prev) === JSON.stringify(s) ? prev : s));
+      // ★★★ THE LISTING CAN COME BACK WITHOUT THE SCREEN ASKING IT TO. Turning the server on
+      //     re-establishes a listing that was left on, and that happens on its own, seconds later,
+      //     down in the service — so the switch showed ON with NO ADDRESS under it, which reads as
+      //     a listing that half-worked (Stuart, 2026-08-22: "with this auto toggle it is not
+      //     showing the friendly address anymore like it did when i toggled it manually").
+      //  ★★ Read on the same beat as everything else rather than at one moment on mount: the
+      //     tunnel takes several seconds to be given a hostname, and there is no event to wait
+      //     for from here. The address simply appears when it exists.
+      try {
+        const st = await (NativeModules as any).VibeLocalSDR?.tunnelStatus?.();
+        if (st) {
+          const j = JSON.parse(st);
+          // ★ One render for the lot — see the ONE READ, ONE RENDER note on the settings load.
+          unstable_batchedUpdates(() => {
+            setPublicOn(!!j.running);
+            setPublicAddr(j.address || '');
+            // ★ The share's real end (see publicUntil). Only while listed: an unlisted server has none.
+            const until = j.running ? Number(j.until) || 0 : 0;
+            const live = until > Date.now() / 1000;
+            setPublicUntil(live ? until : 0);
+            if (j.running && live !== publicTempRef.current && Date.now() - tempTouchedAt.current > 8000) { tempFromStatus.current = true; setPublicTemp(live); }
+            // ★ CLEARED as well as set — this only ever set it, so one transient failure stuck to
+            //   the switch permanently. The status is the whole truth each time it is read.
+            setPublicErr(j.error || '');
+          });
+        }
+      } catch { /* the switch simply keeps whatever it last knew */ }
+    }, 1500);
+    return () => clearInterval(t);
+  }, [running]);
+
+  /**
+   * ★★★ THE PUBLIC NAME PERSISTS ON ITS OWN, and deliberately NOT via the big Start callback.
+   *     That callback carries a twenty-entry dependency list, and this project has already paid
+   *     for it twice: one stale closure wrote an empty password over a real one AND made the field
+   *     come back blank, and another reverted twelve settings on every start. A list you have to
+   *     remember is a list that will eventually be wrong, so a setting that can look after itself
+   *     should. (Left as component state it was simply LOST on leaving the screen — 2026-08-22.)
+   */
+  useEffect(() => {
+    let cancelled = false;
+    AsyncStorage.getItem(K.publicName)
+      .then((v) => { if (!cancelled && v != null) setPublicName(v); })
+      .catch(() => { /* a missing name is not an error; the box just starts empty */ });
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    // ★ Written as typed. There is no Save button on this screen and there should not be one.
+    AsyncStorage.setItem(K.publicName, publicName).catch(() => {});
+  }, [publicName]);
+
+  /**
+   * ★★★ CHANGING THE OFFER WHILE LISTED, rather than making somebody delist to do it.
+   *
+   *     These controls were locked once the switch was on, reasoning that altering an offer under
+   *     people already relying on it should be deliberate. That was wrong in practice: the listing
+   *     RESTORES ITSELF on start, so the lock meant the only way to set a share was to turn
+   *     listing off first — which delists, clears the stored id, and loses the listing (Stuart,
+   *     2026-08-22: "by default the public mode automatically enables and I have to disable it
+   *     straight away to be able to flip the temporary toggle").
+   *
+   * ★★ ONLY ON A DELIBERATE CHANGE. The periodic refresh sends "unchanged" for the share window,
+   *    so it can never extend an offer by accident — an offer that renewed itself every couple of
+   *    minutes would never end, which is the one thing a temporary share must not do.
+   * ★ Skips the first run: mounting is not somebody changing their mind.
+   */
+  const shareTouched = useRef(false);
+  useEffect(() => {
+    if (!shareTouched.current) { shareTouched.current = true; return; }
+    // ★ The toggle was moved to MATCH the server (publicUntil) — nobody changed their mind.
+    if (tempFromStatus.current) { tempFromStatus.current = false; return; }
+    if (!publicOn || !running?.port) return;
+    const nm = (publicName || name || '').trim();
+    if (nm.length < 2) return;
+    void (async () => {
+      try {
+        const where = await getResolvedServerLocation();
+        const cov = (allowRanges || '').split(',').map((t) => t.trim()).filter(Boolean)
+                      .map((t) => bands.find((b) => b.id === t)?.label || t).join(', ');
+        await (NativeModules as any).VibeLocalSDR?.tunnelRepublish?.(
+          nm, where?.grid || '', running.port, radioLabel.trim() || radio?.model || '', radio?.driver || '',
+          (antenna || '').trim(), cov, radioUse === 'locked',
+          publicTemp ? shareSeconds() : 0);
+      } catch { /* the listing keeps the window it had */ }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [publicTemp, publicForN, publicForU]);
+
+  /**
+   * ★★★ CORRECT A LISTING THAT RESTORED ITSELF. When the server comes back on its own the tunnel
+   *     is re-established from values stored the last time the switch was flicked BY HAND — there
+   *     is no UI to ask, which is exactly what makes a headless restore possible. The cost is that
+   *     the entry can describe the server as it WAS: Stuart's listing still said "fm" hours after
+   *     the app had learned to say "FM Broadcast Band" (2026-08-22), and a changed aerial or band
+   *     limit would be equally stale.
+   *  ★★ So once there IS a screen, it says the current truth once. It is the ordinary ping with
+   *     fresh arguments — no tunnel restart, so nobody listening is disturbed.
+   *  ★ Deliberately not on every render: it runs when the listing is up and the values it would
+   *    send have actually changed.
+   */
+  const republished = useRef('');
+  useEffect(() => {
+    if (!publicOn || !running?.port) return;
+    const nm = (publicName || name || '').trim();
+    if (nm.length < 2) return;
+    const cov = (allowRanges || '').split(',').map((t) => t.trim()).filter(Boolean)
+                  .map((t) => bands.find((b) => b.id === t)?.label || t).join(', ');
+    void (async () => {
+      try {
+        const where = await getResolvedServerLocation();
+        // ★★★ THE LOCATOR IS PART OF WHAT MIGHT HAVE CHANGED. A receiver can be CARRIED — take the
+        //     phone away for a week and the map should follow it, which it cannot do if the
+        //     position is only read when some other setting is edited (Stuart, 2026-08-22: "if I
+        //     were to take my moto and say set it up from a holiday destination would the map move
+        //     with it"). Resolved first, then compared, so a move is a change like any other.
+        const sig = [nm, cov, (antenna || '').trim(), radioLabel.trim() || radio?.model, radio?.driver,
+                     radioUse === 'locked', where?.grid || ''].join('|');
+        if (republished.current === sig) return;
+        republished.current = sig;
+        // ★★ AND THE NAME THE RECEIVER ANSWERS TO FOLLOWS THE PUBLIC ONE. publishLocation() runs
+        //    at server start and on a location change, so editing the public name left the page
+        //    calling itself by the old one until a restart — and the whole point of the public
+        //    name is that it is what a stranger arriving from the directory was promised.
+        try { await publishLocation(); } catch {}
+        await (NativeModules as any).VibeLocalSDR?.tunnelRepublish?.(
+          // ★ The owner's "SDR display name" when set, else the USB port's name exactly as before.
+          nm, where?.grid || '', running.port, radioLabel.trim() || radio?.model || '', radio?.driver || '',
+          // ★★ -1 = leave the share window alone. It was 0, which the server reads as "make this
+          //    PERMANENT" — so this correction, which exists only to refresh the aerial and the
+          //    band names, would have wiped the end off a temporary share every time it ran.
+          //  ★ This runs on a timer: an offer that renewed itself would never end.
+          (antenna || '').trim(), cov, radioUse === 'locked', -1);
+      } catch { /* the listing simply keeps what it had */ }
+    })();
+    // ★★ AND CHECK AGAIN ON A SLOW BEAT. Every other input here changes because somebody typed
+    //    something, so a render tells us to look; a phone being carried changes NOTHING on screen.
+    //    Two minutes is far below the 15-minute ping and costs one location read.
+    const t = setInterval(() => { republished.current = ''; }, 120_000);
+    return () => clearInterval(t);
+  }, [publicOn, running, publicName, name, allowRanges, antenna, bands, radio, radioUse, radioLabel]);
+
+  /**
+   * Can this build tunnel at all, and are we already listed?
+   *
+   * ★★★ ITS OWN EFFECT, AND DELIBERATELY NOT GATED ON `running`. This first lived inside the mDNS
+   *     hostname effect, which begins `if (!running) return` — correct there, because a .local
+   *     name only exists once the responder is up. But a CAPABILITY question has to be answerable
+   *     while the server is still being SET UP, which is exactly when somebody goes looking for
+   *     the switch. Gated that way, publicSupported stayed false and the whole section rendered as
+   *     NOTHING — no error, no log, just an absent control (2026-08-22).
+   * ★ Which is the same shape as the missing-@ReactMethod bug: the failure of an optional call is
+   *   silence, so anything that decides whether a control EXISTS must be checked on its own.
+   */
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const Local = (NativeModules as any).VibeLocalSDR;
+      try {
+        const ok = !!(await Local?.tunnelSupported?.());
+        if (!cancelled) setPublicSupported(ok);
+      } catch { if (!cancelled) setPublicSupported(false); }
+      try {
+        const st = await Local?.tunnelStatus?.();
+        if (!cancelled && st) {
+          const j = JSON.parse(st);
+          // ★ One render, not three — see the ONE READ, ONE RENDER note on the settings load.
+          unstable_batchedUpdates(() => {
+            setPublicOn(!!j.running); setPublicAddr(j.address || ''); setPublicErr(j.error || '');
+          });
+        }
+      } catch { /* status is a nicety — never let it break the screen */ }
+    })();
+    return () => { cancelled = true; };
+  }, [running]);
+
+  // The NAME the mDNS responder took. Asked for once the server is up, and RETRIED for a
+  // few seconds: the responder probes the network for a clash before it commits to a
+  // name (that's how a second phone ends up as "-2"), so the answer is not ready the
+  // instant the server starts.
+  useEffect(() => {
+    if (!running) { setMdnsHost(''); return; }
+    let cancelled = false;
+    let tries = 0;
+    const ask = async () => {
+      const Local = (NativeModules as any).VibeLocalSDR;
+      try {
+        const h = await Local?.getMdnsHostname?.();
+        if (cancelled) return;
+        if (h) { setMdnsHost(String(h)); return; }
+      } catch { /* not serving, or no responder on this platform */ }
+      if (!cancelled && ++tries < 8) setTimeout(ask, 700);
+    };
+    void ask();
+    return () => { cancelled = true; };
+  }, [running]);
+
+
+
+  /** ★★ FETCH THE SHORTWAVE SCHEDULE ON DEMAND. It already happens at start-up; this only makes
+   *  it visible and repeatable, because a silent step is indistinguishable from a broken one —
+   *  nobody could tell "no schedule" from "the phone had no signal that day".
+   *  ★ Reports the COUNT, not just success: a schedule that downloads and parses to nothing is
+   *    the failure worth catching, and it looks identical to working from the outside. */
+  const onRefreshEibi = useCallback(async () => {
+    setEibiBusy(true);
+    setEibiMsg('');
+    try {
+      const list = await loadActiveEibi();
+      const Local = (NativeModules as any).VibeLocalSDR;
+      if (list.length) Local?.setStationsJson?.(JSON.stringify(list));
+      // ★★ eibiStatusNote(): "EiBi hasn't published the B26 (winter) schedule yet — using A26 until
+      //    it appears." — said plainly, because an unpublished season is not a broken download.
+      const note = eibiStatusNote();
+      setEibiMsg(list.length
+        ? `${list.length} stations loaded — clients will see these names.` + (note ? ` ${note}` : '')
+        : note || 'Nothing came back. Check the device has a connection and try again.');
+    } catch (e: any) {
+      setEibiMsg(e?.message ?? 'Could not download the schedule');
+    } finally {
+      setEibiBusy(false);
+    }
+  }, []);
+
+  const effectivePin = pinMode === 'off' ? '' : pin;
+  /** ★★★ ADVANCED MODE DOES NOT START WITHOUT AN ADMIN PASSWORD (Stuart, 2026-08-12). It exposes
+   *  the admin page — banning, the connection log, per-address monitoring — and every one of those
+   *  is decoration if a stranger can reach the page that operates them. Simple mode asks for
+   *  nothing and only warns: a home receiver on a home network is a fair thing to run. */
+  /**
+   * ★★★ NO ADMIN PASSWORD, NO SERVER — IN EITHER MODE. This was `advanced && !adminPw.trim()`, so
+   *     Simple mode would start wide open: anybody who could reach the page could change the
+   *     radio's hardware settings, and the only thing standing between a Simple server and the
+   *     internet was the owner remembering not to put it there.
+   * ★★ Stuart, 2026-08-17: make the user set one either way and "simple is basically ready to
+   *    serve to the web straight away". The cost is exactly one field; what it buys is a mode that
+   *    is safe to expose by DEFAULT rather than safe only on a trusted LAN.
+   * ★ Still typed by the owner, never generated — a password minted silently and shown to nobody
+   *   is what issue #19 was, and it leaves a stranger being asked for something that does not
+   *   exist anywhere they can read it.
+   */
+  const needsAdminPw = !adminPw.trim();
+
+  /**
+   * Warn if the OS has BACKGROUND-RESTRICTED us, before we start serving.
+   *
+   * SDRScreen already checks this — but only for local LISTENING, and it never mounts
+   * when you go straight to "Use as server". So a fresh install on a phone that
+   * restricts by default (Motorola does) starts a server the OS then quietly starves,
+   * with nothing on screen to explain it. That's worse for a server than for audio:
+   * nobody is watching it, so the only symptom is "my receiver stopped answering".
+   *
+   * Resolves true if we should go ahead and start.
+   */
+  const checkBackgroundAllowed = useCallback(async (): Promise<boolean> => {
+    const Local = (NativeModules as any).VibeLocalSDR;
+    if (!Local?.isBackgroundRestricted) return true;
+    let restricted = false;
+    try { restricted = await Local.isBackgroundRestricted(); } catch { return true; }
+    if (!restricted) return true;
+
+    return new Promise<boolean>(resolve => {
+      Alert.alert(
+        'Allow background usage',
+        "This device restricts VibeSDR when it isn't on screen, which will starve the server — clients drop out or stop connecting.\n\n" +
+        "To fix it:\n" +
+        "1. Tap “Open Settings”.\n" +
+        "2. Open “App battery usage” (or “Battery”) and turn ON “Allow background usage” (some devices call it “Unrestricted” / “Don't optimise”).\n" +
+        "3. Come back and start the server.",
+        [
+          { text: 'Open Settings', onPress: () => { Local?.openAppSettings?.(); resolve(false); } },
+          { text: 'Start anyway', style: 'destructive', onPress: () => resolve(true) },
+        ],
+        { cancelable: true, onDismiss: () => resolve(false) },
+      );
+    });
+  }, []);
+
+  // ★★★ EVERY VALUE THIS CALLBACK PERSISTS, READ FRESH — because a dependency list is a list you
+  //     must remember to update, and it will be wrong. `start()` writes what it is about to send,
+  //     so anything missing from its deps was captured STALE and written back over the user's
+  //     change: the setting reverted the moment the server started, which looks exactly like a
+  //     save bug. Stuart, 2026-08-21: "the hard/soft limit always reverts back and is not
+  //     remembered" — and TWELVE settings were in that state, not one (limitSoft, idleKick,
+  //     lockedCentre, zoomSpec, spectrogram, idleGrace, antenna, antennaIcon and the
+  //     three landing fields).
+  //  ★★★ THE FILE HAD ALREADY LEARNED THIS AND FORGOTTEN IT. The note by the deps array describes
+  //      the same fault with the admin password — "one stale closure, two symptoms, and an evening
+  //      of looking at the server for a fault that was three lines above it". It came back because
+  //      the fix was "add the name to the list", and the list grew.
+  //  ★ A ref is assigned on every render, so it cannot be stale by construction and a setting added
+  //    later is carried without anyone remembering anything. Same reasoning as VibeServerBoot
+  //    carrying the whole config rather than a hand-maintained subset.
+  /* ── ★★★ THE DAB LANDING STATION (Stuart, 2026-09-28) ──────────────────────────────────────── */
+  const setDabLanding = (ch: number, sid: number, svc: string) => {
+    setLandingDabCh(ch); setLandingDabSid(sid); setLandingDabSvc(svc);
+    AsyncStorage.multiSet([[K.landingDabCh, String(ch)], [K.landingDabSid, String(sid)], [K.landingDabSvc, svc]]);
+  };
+  const plainLandingWords = () => {
+    const m = (landingMode || 'wfm').toUpperCase();
+    if (!(landingHz > 0)) return `the radio's own frequency in ${m}`;
+    const f = landingHz >= 1e6 ? `${(landingHz / 1e6).toFixed(4).replace(/0+$/, '').replace(/\.$/, '')} MHz`
+                               : `${Math.round(landingHz / 1000)} kHz`;
+    return `${f} ${m}`;
+  };
+  /** ★★ ONLY ON A RADIO THAT CAN DO DAB (AGENTS.md: never a control that cannot act). The Airspy HF+
+   *   tops out below 2.048 MS/s; a locked centre with its own VFOs cannot move onto a multiplex; a
+   *   rate pinned below 2.048 MS/s cannot carry one unless DAB may borrow the rate. The engine
+   *   checks all of this again at the moment of landing and falls back to the frequency above. */
+  const dabLandCapable = !!radio && radio.driver !== 'airspyhf' && dabBlocks.length > 0
+    && !(advanced && radioUse === 'locked' && maxUsers > 1)
+    && (rate === 0 || rate >= 2_048_000 || dabRateBoost);
+  const dabLandOffered = dabLandCapable && !dabBlockedNow(blockedModes);
+  const dabLandOn = dabLandOffered && landingDabCh >= 0 && landingDabCh < dabBlocks.length;
+  const runDabScan = async () => {
+    const ch = landingDabCh;
+    const b = dabBlocks[ch];
+    if (!b || dabScanBusy) return;
+    setDabScanBusy(true); setDabScanSecs(0); setDabScanMsg(''); setDabScanStage('');
+    scanningRef.current = true;
+    const t0 = Date.now();
+    /* ★★★ ONE ENDING, THREE WAYS TO REACH IT, AND A CEILING (2026-10-06). Stuart's Sony: the scan
+     *  finished natively in 4.7 s ("11A — 30 station(s) (complete)", "+4744 ms — done") while this
+     *  screen counted "SCANNING 11A… 38 s" under a line promising 15 s, and went on to 86 s — "well we
+     *  are telling a blatant lie". The promise was the only road back and nothing bounded the wait.
+     *  ★ Now it ends at the FIRST of: the promise; the outcome the native side keeps (read on the
+     *    progress poll, so a lost promise cannot hold the screen); or DAB_SCAN_LIMIT_S, after which it
+     *    says plainly that no answer came, and offers the button again.
+     *  ★ A real answer that arrives after the ceiling is still shown — the stations are worth having. */
+    let ended = false;
+    let timedOut = false;
+    const show = (j: DabScanResult) => {
+      if (!j.ok) { setDabScanMsg('Scan not done: ' + (j.why || 'the radio refused')); return; }
+      const list = Array.isArray(j.services) ? j.services : [];
+      setDabStations((prev) => ({ ...prev, [ch]: list }));
+      const n = list.length;
+      setDabScanMsg(j.cancelled
+        ? 'A listener arrived, so the scan stopped and handed them the radio. Try again when it is free.'
+        : !j.locked ? `Nothing found on ${b.name} — no multiplex locked in ${j.secs} s. Try another block.`
+        : n ? `${n} station${n === 1 ? '' : 's'} on ${b.name}${j.ensemble ? ` (${j.ensemble})` : ''}`
+              + (j.complete ? '.' : ' — the ensemble had not listed everything yet; scan again for the rest.')
+        : `${b.name} locked but named no stations in ${j.secs} s. Scan again, or check the aerial.`);
+    };
+    const end = (apply: () => void, isTimeout = false) => {
+      if (ended) {
+        // ★ Late, after the ceiling: a real answer still lands; a second timeout or failure does not.
+        if (timedOut && !isTimeout) { scanningRef.current = false; unstable_batchedUpdates(apply); }
+        return;
+      }
+      ended = true; timedOut = isTimeout;
+      clearInterval(tick);
+      // ★ After the ceiling the private engine may still be winding down — keep the adoption poll off it
+      //   a little longer (a late answer clears this at once).
+      if (isTimeout) setTimeout(() => { scanningRef.current = false; }, 30_000);
+      else scanningRef.current = false;
+      unstable_batchedUpdates(() => { apply(); setDabScanBusy(false); setDabScanStage(''); });
+    };
+    // ★ Progress, because it takes a while: the radio is opened and a receiver started around the
+    //   scan itself, then locking a multiplex is 3-6 s and the names follow it. The PHASE is shown
+    //   with the seconds, so a slow step is named rather than looking like a hang.
+    const tick = setInterval(() => {
+      const secs = Math.round((Date.now() - t0) / 1000);
+      if (secs >= DAB_SCAN_LIMIT_S) {
+        end(() => setDabScanMsg(`No answer from the scan after ${DAB_SCAN_LIMIT_S} s, so this screen stopped `
+          + 'waiting. The radio may still be busy for a moment — press the button to scan again.'), true);
+        return;
+      }
+      setDabScanSecs(secs);
+      dabScanPhase().then(setDabScanStage).catch((e) => console.warn('[server] scan phase:', e));
+      // ★ Only an outcome NEWER than the one standing before this scan began — never the last scan's.
+      if (before !== undefined) dabScanOutcome().then((o) => {
+        if (!o || o.seq === before) return;
+        end(() => (o.ok ? show(o.result) : setDabScanMsg('Scan failed: ' + o.why)));
+      }).catch(() => { /* the promise and the ceiling still end it */ });
+    }, 500);
+    // ★ Read AFTER the ticker is running, so even this read hanging cannot take the ceiling away.
+    let before: number | undefined;
+    try { before = (await dabScanOutcome())?.seq ?? 0; } catch { before = undefined; }
+    try {
+      // ★ known=false: the settings are only on screen while the server is stopped, when there is no
+      //   running engine holding a memory of heard stations — so it is always a real scan here.
+      // ★★ The owner's full config, so a scan with the server stopped runs the radio as the server would.
+      const j = await dabQuickScan(b.name, false, serverConfigRef.current(name.trim() || 'VibeSDR'));
+      end(() => show(j));
+    } catch (e: any) {
+      end(() => setDabScanMsg('Scan failed: ' + (e?.message ?? String(e))));
+    }
+  };
+
+  const live = useRef<any>({});
+  live.current = {
+    limitSoft, askFirst, idleKick, lockedCentre, zoomSpec, spectrogram, idleGrace,
+    antenna, antennaIcon, landingMsg, landingUrl, landingLbl, rawIq, rawIqMax, rawIqLanMaxHz,
+    landingDabCh, landingDabSid, landingDabSvc, radioLabel, decoderMax, antSwitch, antRanges, antFilters,
+  };
+
+  /* ★★★ THE CONFIG THE SERVER STARTS WITH, BUILT IN ONE PLACE (2026-09-29). Start sends it, and so does
+   *  the DAB quick scan, whose private engine must run the owner's radio exactly as a server would —
+   *  bias-T, ppm, AGC, gain rules (Stuart: "the full set hardware is enabled as Bias-t may be needed to
+   *  power an antenna"). Read through a ref, so the Start callback's long dependency list cannot freeze
+   *  a stale copy of it. */
+  const serverConfig = (n: string): VibeServerConfig => ({
+    name: n,
+    // rate 0 = client-controlled: start at the full span and let the client
+    // narrow it. Anything else both starts AND pins there.
+    sampleRate: rate || 2_400_000,
+    lockedRate: rate,
+    // ★★ WHERE A LISTENER LANDS. 0 = say nothing and let the server keep its own default,
+    //    rather than asserting a frequency the owner never chose.
+    ...(landingHz > 0 ? { centerFreq: landingHz, mode: landingMode } : {}),
+
+    pin: effectivePin,
+    maxFftRate: fpsForTier(fps),
+    compressAudio: compress,
+    adminPassword: adminPw,
+    uncompressedAudio: uncomp,
+    sessionLimitMin: limitMin,
+    webServer,
+    advertise,
+    // ★ Always. See the note where the switch used to be.
+    autoRestore: true,
+    advanced,
+    maxUsers, allowRanges, blockRanges,
+    // ★ Not gated on `advanced`: what this aerial is good for is a property of the RADIO,
+    //   like the resting gain, not of sharing — see the note in VibeServerBoot.
+    blockedModes, dabRateBoost,
+    // ★★★ THE DAB LANDING STATION — never sent beside a DAB block (the engine refuses it too).
+    ...(dabBlockedNow(blockedModes) || live.current.landingDabCh < 0
+      ? { landingDabChannel: -1, landingDabSid: 0, landingDabService: '' }
+      : { landingDabChannel: live.current.landingDabCh, landingDabSid: live.current.landingDabSid,
+          landingDabService: live.current.landingDabSvc }),
+    radioLabel: live.current.radioLabel,
+    /* ★★★ NO LONGER A CONDITIONAL SPREAD, and that is the point rather than a tidy-up. A
+     *  `...(cond ? {x} : {})` inside an object literal suppresses TypeScript's excess-property
+     *  check for the WHOLE literal, so every setting here could be misspelled or unknown to
+     *  VibeServerConfig and nothing would say a word — which is precisely how five settings
+     *  came to be sent to a function that does not forward them. Sent plainly, the compiler
+     *  checks them; the value is -1 ("decide from the measurement") where there is no control
+     *  to set it, which is what absent meant anyway. */
+    dabScanLabels,
+    // ★ The rest of the server's settings — the phone runs the same server, one radio at a
+    //   time, so everything the desktop can set is set from here.
+    sessionLimitSoft: live.current.limitSoft,
+    askBeforeTuning: live.current.askFirst,
+    idleKickMin: live.current.idleKick,
+    batteryPauseAt, batteryResumeAt: batteryPauseAt > 0 ? batteryPauseAt + 20 : 40,
+    keepRadioAlive: keepAlive,
+    // ★ Raw IQ out. Default OFF, like uncompressed audio. Sent as set; the SERVER refuses it
+    //   on a shared dial, so the card stays visible everywhere (Stuart, 2026-09-09: "the card
+    //   should be in the GUI on the app screen on the phone").
+    rawIq: (advanced && maxUsers > 1 && radioUse !== 'locked') ? 0 : live.current.rawIq,
+    // ★ One stream on a one-listener radio; the count only means something on a locked window.
+    rawIqMax: radioUse === 'locked' ? live.current.rawIqMax : (live.current.rawIq > 0 ? 1 : 0),
+    rawIqLanMaxHz: radioUse !== 'locked' ? live.current.rawIqLanMaxHz : 0,
+    // ★ Decoders at once — the benchmark's figure unless the owner chose another; 0 = the default.
+    decoderMax: live.current.decoderMax,
+    idleGraceSec: live.current.idleGrace,
+    antenna: live.current.antenna, antennaIcon: live.current.antennaIcon,
+    // ★ The external antenna switch: antennaSwitch / antennaMap / antennaLocked — VibeServerBoot applies them.
+    ...serverFields(live.current.antSwitch),
+    antennaRanges: live.current.antRanges, antennaFilters: live.current.antFilters,
+    landingMessage: live.current.landingMsg, landingLinkUrl: live.current.landingUrl, landingLinkLabel: live.current.landingLbl,
+    // ★★ Locked mode only. In single-user mode the centre follows the listener, which is what
+    //    the phone has always done and is right for one person retuning the radio themselves.
+    ...(advanced && radioUse === 'locked'
+      ? { lockedCentre: live.current.lockedCentre, spectrogram: live.current.spectrogram }
+      : {}),
+    // ★ Sent in EVERY mode — see the ZOOM DETAIL card's note.
+    zoomSpectrum: live.current.zoomSpec,
+    gainLimits, gainLocks, gainSplits, gainCurves, restGain, agcLock,
+    // ★ The per-band IF filter — only a dongle has the filter it sets, so nothing is sent for others.
+    ifBwLimits: isRtl ? ifBwLimits : '',
+    /* ★★★ THE SCREEN ALREADY SAID "PINNED — listeners cannot change it" whenever a rate was
+     *   chosen, and the server only ever treated `lockedRate` as a CEILING: anything narrower
+     *   was allowed. So the words on this screen have been ahead of the behaviour. rateLock
+     *   makes the claim true, and it is derived rather than a second switch — the app's model
+     *   is already "0 = listener's choice, anything else = pinned". */
+    rateLock: rate > 0,
+    trustedProxies: proxies, oneRadioPerIp,
+    rtlAgc,
+    tunerBwAuto,
+    // ★ The front end (see the state block). Absent/0 = leave the radio alone, as on Linux.
+    ...(ppm.trim() !== '' && Number.isFinite(Number(ppm)) ? { ppm: Math.round(Number(ppm)) } : {}),
+    directSampling: directSampling === 'i' ? 1 : directSampling === 'q' ? 2 : 0,
+    autoDirectSampling: autoDs,
+    directSamplingBelowHz: (Number(autoDsMhz) || 24) * 1e6,
+    // ★ Sign as the setup page stores it: an UP-converter (HF moved up to the tuner) is NEGATIVE,
+    //   a down-converter (LNB, transverter block) positive — see vibe_setup_page.h's convDown.
+    converterOffsetHz: (convDown ? 1 : -1) * (Number(convOffsetMhz) || 0) * 1e6,
+    converterInputLoHz: (Number(convLoMhz) || 0) * 1e6,
+    converterInputHiHz: (Number(convHiMhz) || 0) * 1e6,
+    // ★★ The bias-T now travels with the rest (it was a separate call after start, so a restore, an
+    //    attach resume and the scan engine all ran with no DC on the aerial). Radios with none send nothing.
+    biasT: hasHwSetup ? biasT : undefined,
+  });
+  const serverConfigRef = useRef(serverConfig);
+  serverConfigRef.current = serverConfig;
+
+  const start = useCallback(async () => {
+    /* ★★★ NEVER WRITE DEFAULTS OVER SETTINGS WE COULD NOT READ. If the load failed, every control on this
+     *  screen is a default rather than the owner's choice, and this multiSet would make that permanent — which
+     *  is how "it lost my preferences" becomes true instead of merely looking true. */
+    if (!prefsRead && prefsLoading) {
+      // ★ Still reading, not failed — the same split the banner makes. Refused all the same.
+      Alert.alert('Still reading your saved settings',
+        'This device\'s storage is slow to answer. Start will work as soon as your settings have loaded.');
+      return;
+    }
+    if (!prefsRead) {
+      /* ★★ ONE RULE, TWO READERS — this Alert and the banner at the top of the screen say the same
+       *  thing, and only the banner was corrected. It still told a TV owner to close and reopen an
+       *  app that had no close button, and it still implied the settings were in danger from the
+       *  failure rather than from pressing Start. Both now point at the button that re-reads. */
+      Alert.alert('Your saved settings could not be read',
+        (prefsError ? prefsError + '\n\n' : '')
+        + 'Everything here is a default, so starting now would overwrite what is still stored on this '
+        + 'device — which is untouched. Use "Try reading them again" at the top of this screen.');
+      return;
+    }
+    if (!(await checkBackgroundAllowed())) return;
+    setError(null);
+    setStarting(true);
+    const n = name.trim() || 'VibeSDR';
+    saveServerName(n);
+    await AsyncStorage.multiSet([
+      [K.proto, proto], [K.advertise, advertise ? '1' : '0'],
+      [K.pinMode, pinMode], [K.pin, pin], [K.rate, String(rate)],
+      [K.fps, fps], [K.compress, compress ? '1' : '0'],
+      [K.webServer, webServer ? '1' : '0'],
+      [K.adminPw, adminPw], [K.uncomp, String(uncomp)], [K.limitMin, String(limitMin)],
+      [K.advanced, advanced ? '1' : '0'], [K.maxUsers, String(maxUsers)],
+      [K.landingMsg, live.current.landingMsg], [K.landingUrl, live.current.landingUrl], [K.landingLbl, live.current.landingLbl],
+      [K.limitSoft, live.current.limitSoft ? '1' : '0'], [K.askFirst, live.current.askFirst ? '1' : '0'], [K.idleKick, String(live.current.idleKick)], [K.batteryPauseAt, String(batteryPauseAt)],
+      [K.keepAlive, keepAlive ? '1' : '0'],
+      [K.rawIq, String(live.current.rawIq)], [K.rawIqMax, String(live.current.rawIqMax)], [K.rawIqLanMaxHz, String(live.current.rawIqLanMaxHz)],
+      [K.decoderMax, String(live.current.decoderMax)],
+      [K.lockedCentre, String(live.current.lockedCentre)],
+      [K.zoomSpectrum, live.current.zoomSpec ? '1' : '0'], [K.spectrogram, live.current.spectrogram ? '1' : '0'],
+      [K.idleGrace, String(live.current.idleGrace)], [K.antenna, live.current.antenna], [K.antennaIcon, live.current.antennaIcon], [K.antSwitch, JSON.stringify(live.current.antSwitch)], [K.antRanges, live.current.antRanges], [K.antFilters, live.current.antFilters],
+      [K.allowRanges, allowRanges], [K.blockRanges, blockRanges],
+      [K.blockedModes, blockedModes], [K.dabRateBoost, dabRateBoost ? '1' : '0'],
+      [K.gainLimits, gainLimits], [K.gainLocks, gainLocks], [K.gainSplits, gainSplits],
+      [K.gainCurves, gainCurves], [K.ifBwLimits, ifBwLimits],
+      [K.restGain, String(restGain)],
+      [K.rtlAgc, rtlAgc ? '1' : '0'],
+      [K.tunerBwAuto, tunerBwAuto ? '1' : '0'],
+      [K.ppm, ppm], [K.directSampling, directSampling], [K.autoDs, autoDs ? '1' : '0'], [K.autoDsMhz, autoDsMhz],
+      [K.convOffsetMhz, convOffsetMhz], [K.convLoMhz, convLoMhz], [K.convHiMhz, convHiMhz], [K.convDown, convDown ? '1' : '0'],
+      [K.agcLock, agcLock ? '1' : '0'], [K.proxies, proxies],
+      [K.oneRadioPerIp, oneRadioPerIp ? '1' : '0'],
+      [K.landingDabCh, String(live.current.landingDabCh)], [K.landingDabSid, String(live.current.landingDabSid)],
+      [K.landingDabSvc, live.current.landingDabSvc], [K.radioLabel, live.current.radioLabel],
+    ]);
+    if (Platform.OS === 'android' && Platform.Version >= 33) {
+      try { await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS); } catch {}
+    }
+
+    // Resolve the location BEFORE starting, so the very first client to connect
+    // already sees it. A typed city is geocoded once, here — never per client.
+    if (locMode === 'manual') {
+      const city = locCity.trim();
+      const known = await getManualServerLocation();
+      if (city && known?.label !== city) {
+        const geo = await resolveLocation(city);
+        if (!geo) {
+          setStarting(false);
+          setError(`Couldn't find "${city}". Check the spelling, or enter a Maidenhead locator (e.g. IO92nh) — that needs no internet.`);
+          return;
+        }
+        await setManualServerLocation(geo);
+      }
+    }
+    await setServerLocationMode(locMode);
+
+    try {
+      const info = await startVibeServer(serverConfigRef.current(n));
+      setRunning(info);
+      runningRef.current = true;
+      setStarting(false);
+      // ★★★ BIAS-T THE MOMENT THE RADIO IS UP — now carried IN the config (serverConfig) and applied by
+      //     VibeServerBoot once the radio is open, on every start path, not only this one.
+      if (advertise) advertiseServer(n, info.port, 'vibeserver', effectivePin !== '');
+    } catch (e: any) {
+      setStarting(false);
+      setError(e?.message ?? 'Could not start VibeServer. Is a supported SDR plugged in via USB OTG?');
+    }
+  // ★★★ EVERY PIECE OF STATE THIS READS MUST BE LISTED. adminPw, uncomp and limitMin were
+  // missing, so `start` was frozen with their INITIAL values — '' and 0 — and no amount of
+  // typing changed what it sent. The server dutifully applied an empty password and no limit,
+  // and reported exactly that.
+  // ★★ IT ALSO ATE THE SETTINGS. This callback persists what it is about to send, so every
+  // Start wrote the STALE '' over the real password in storage — which is why the field came
+  // back BLANK next time and made it look like a save bug. One stale closure, two symptoms,
+  // and an evening of looking at the server for a fault that was three lines above it
+  // (Stuart, 2026-07-27).
+  // ★★ prefsRead/prefsLoading/prefsError were MISSING (2026-09-30): start() is the one reader that must
+  //    see the read land, and a load whose values all equalled the defaults changed no other dependency,
+  //    so start kept refusing on the initial `false` it was created with.
+  }, [prefsRead, prefsLoading, prefsError,
+      name, proto, advertise, pinMode, pin, rate, fps, compress, effectivePin,
+      webServer, locMode, locCity, checkBackgroundAllowed,
+      adminPw, uncomp, limitMin, advanced, maxUsers, allowRanges, blockRanges,
+      blockedModes, dabRateBoost, dabScanLabels, isLite,
+      gainLimits, gainLocks, gainSplits, gainCurves, ifBwLimits, isRtl, restGain, agcLock, proxies, rtlAgc, tunerBwAuto,
+      oneRadioPerIp, ppm, directSampling, autoDs, autoDsMhz, convOffsetMhz, convLoMhz, convHiMhz, convDown,
+      keepAlive]);
+
+  const stopAndBack = useCallback(() => {
+    stopAdvertiseRtlTcp();
+    stopVibeServer();
+    runningRef.current = false;
+    navigation.goBack();
+  }, [navigation]);
+
+  /* ★★ STOPPING THE SERVER IS NOT ONE INTENTION — hence two exits, not one.
+   *
+   *  There was only "stop & back to servers", and it is the WRONG one for the commonest reason to
+   *  stop: you want to change a setting and start again. That was reachable only by stopping,
+   *  landing on the picker, re-entering Server mode and scrolling the whole settings page back
+   *  down to Start — exactly the walk it took to restart this phone after a test.
+   *  ★ Named for where they LAND, not for what they stop: the stop is the same in both and the
+   *    destination is the entire difference.
+   */
+  const stopAndSetup = useCallback(() => {
+    stopAdvertiseRtlTcp();
+    stopVibeServer();
+    runningRef.current = false;
+    // ★ Stay on this screen: `running` is what chooses the status view over the config form, so
+    //   clearing it drops straight back into the settings with everything as it was.
+    setRunning(null);
+  }, []);
+
+  /* ★★★ THE ONE EXIT THAT LEAVES THE RECEIVER ON.
+   *
+   *  Discovered by accident on the Xcover (2026-09-03): serving and listening on one phone is
+   *  already within budget. Measured — serving alone 82% of 800% available, serving AND listening
+   *  to itself 277%, iqDrops 0 throughout, on a mid-range Android 11 handset. Stuart: "running a
+   *  server and listening to it on the same phone is childs play."
+   *
+   *  ★ Not the default: stopping stays the ordinary way out for a phone that is warm or on
+   *    battery. This one says what it does before the press, because it is the only exit here
+   *    that does not free the dongle.
+   */
+  const keepServingAndBrowse = useCallback(() => {
+    keepServingRef.current = true;
+    navigation.navigate('InstancePicker', { noAutoConnect: true } as never);
+  }, [navigation]);
+
+  const toggleCompress = useCallback((on: boolean) => {
+    setCompress(on);
+    if (runningRef.current) setVibeServerCompressAudio(on);   // live toggle
+  }, []);
+
+  const regenPin = useCallback(() => {
+    const p = randomPin(Date.now());
+    setPin(p);
+    AsyncStorage.setItem(K.pin, p);   // persist immediately so it survives re-open
+  }, []);
+
+  if (Platform.OS !== 'android' || !vibeServerSupported) {
+    return (
+      <SafeAreaView style={[styles.root, { backgroundColor: C.bg }]}>
+        <ScrollView contentContainerStyle={{ padding: 18 }}>
+          <Text style={[styles.h1, { color: C.text, fontFamily: F }]}>Server mode</Text>
+          <Text style={[styles.sub, { color: C.textDim, fontFamily: F }]}>
+            Sharing a local USB dongle isn&rsquo;t available on this device.
+          </Text>
+          <TouchableOpacity style={[styles.stopBtn, { borderColor: C.border }]} onPress={() => navigation.goBack()}>
+            <Text style={{ color: C.key, fontFamily: F, fontSize: 16 }}>‹ Back</Text>
+          </TouchableOpacity>
+        </ScrollView>
+      </SafeAreaView>
+    );
+  }
+
+  // ── Running view (live telemetry) ─────────────────────────────────────────
+  if (running) {
+    const spec = status?.specBytesPerSec ?? 0;
+    const aud = status?.audioBytesPerSec ?? 0;
+    const client = status?.client;
+    const listeners = status?.listeners ?? 0;
+    const maxUsers = status?.maxUsers ?? 1;
+    return (
+      <SafeAreaView style={[styles.root, { backgroundColor: C.bg }]}>
+        <ScrollView contentContainerStyle={{ padding: 18, paddingBottom: 40 }}>
+          <Text style={[styles.h1, { color: C.text, fontFamily: F }]}>VibeServer</Text>
+          <Text style={[styles.sub, { color: C.textDim, fontFamily: F }]}>
+            {`Serving this device's ${radio?.model ?? 'SDR'} with server-side DSP.`} Leaving this screen
+            stops the server and frees the dongle — except with "Return to browse", which leaves it
+            running so you can listen to it yourself over loopback.
+          </Text>
+
+          <View style={[styles.card, { borderColor: C.borderBright }]}>
+            {/* BOTH WAYS IN. The IP is the one that always works; the NAME is the one a
+                human can actually retype, and it survives the router handing this phone a
+                different address tomorrow — which the IP does not. Showing only the IP
+                hid the better of the two. */}
+            <Row C={C} F={F} k="ADDRESS" v={`${running.ip}:${running.port}`} vc={C.text} />
+            {!!mdnsHost && (
+              <Row C={C} F={F} k="NAME" v={`${mdnsHost}.local:${running.port}`} vc={C.text} />
+            )}
+            <Row C={C} F={F} k="ACCESS" v={effectivePin ? `PIN ${effectivePin}` : 'Open (no PIN)'} vc={effectivePin ? C.ok : C.warn} />
+            {/* ★★ A RADIO THAT NEEDS A HAND ON THE CABLE (2026-10-05) — a wedged Airspy HF+ that no fresh
+                USB handle will open. The engine's own sentence; shown only while it is true. Its own
+                wrapping line rather than a Row: a Row's value is one line, and this is a sentence. */}
+            {!!status?.radioProblem && (
+              <Text style={[styles.value, { ...meaningText(C.m, C.bad), fontFamily: F, marginTop: 8 }]}>
+                {status.radioProblem}
+              </Text>
+            )}
+          {/* ─── ADVERTISE ON VIBESDR.NET ──────────────────────────────────────────────────
+              ★★★ TWO FIELDS AND NOTHING ELSE (Stuart, 2026-08-22): a public name, and the switch.
+                  Everything else the directory needs — the locator, the place, the radios — the
+                  server already holds, so asking again would be asking twice.
+              ★★ VibeServer only: RTL-TCP has no landing page, no PIN and no session limits, so it
+                 has nothing to put in front of the public. */}
+            {publicSupported && protoEff === 'vibeserver' ? (
+            <View style={[styles.card, { borderColor: C.border, marginTop: 14 }]}>
+              <Text style={[styles.section, { color: C.section, fontFamily: F, marginTop: 0 }]}>
+                ADVERTISE ON VIBESDR.NET
+              </Text>
+              <TextInput value={publicName} onChangeText={setPublicName}
+                editable={!publicOn}
+                placeholder={name || 'My VibeServer'} placeholderTextColor={C.placeholder}
+                style={[styles.input, { color: C.text, borderColor: C.border, fontFamily: F }]} />
+              {/* ★★★ A SHARE THAT ENDS. "Hans is lending me his laptop for two hours" and a club
+                  server up for the week of a contest are one idea: an offer with a deadline, which
+                  expires on its own so nobody has to remember to take it down (Stuart, 2026-08-22).
+                  ★★ Permanent stays the default — an exception should have to be chosen — and the
+                     controls lock once listed, because changing the offer under people who are
+                     already relying on it is a different act from making one. */}
+              <View style={[styles.rowBetween, { marginTop: 12 }]}>
+                <Text style={[styles.value, { color: C.text, fontFamily: F, flex: 1, paddingRight: 12 }]}>
+                  Temporary — ends by itself
+                </Text>
+                <Switch value={publicTemp} disabled={publicBusy} onValueChange={(v) => { tempTouchedAt.current = Date.now(); setPublicTemp(v); }}
+                  trackColor={{ false: C.trackOff, true: C.trackOn }} thumbColor={C.thumb} />
+              </View>
+              {publicTemp && publicUntil > 0 ? (
+                <Text style={[styles.value, { color: C.textMuted, fontFamily: F, marginTop: 6 }]}>
+                  {`Ends ${new Date(publicUntil * 1000).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' })} \u2014 switch off to keep it listed`}
+                </Text>
+              ) : null}
+              {publicTemp ? (
+                <View style={{ flexDirection: 'row', gap: 8, marginTop: 8, alignItems: 'center' }}>
+                  <TextInput value={publicForN} onChangeText={setPublicForN}
+                    editable={!publicBusy} keyboardType="number-pad"
+                    placeholder="1" placeholderTextColor={C.placeholder}
+                    style={[styles.input, { flex: 1, color: C.text, borderColor: C.border, fontFamily: F }]} />
+                  {/* ★ Pills, not a native picker: five choices, and a picker would be the only one
+                      of its kind on this screen. */}
+                  <View style={{ flex: 3, flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                    {(['minutes', 'hours', 'days', 'weeks', 'months'] as const).map((u) => (
+                      <Pill key={u} C={C} F={F} active={publicForU === u} label={u}
+                        onPress={() => { if (!publicBusy) setPublicForU(u); }} />
+                    ))}
+                  </View>
+                </View>
+              ) : null}
+              <View style={[styles.rowBetween, { marginTop: 12 }]}>
+                <Text style={[styles.value, { color: C.text, fontFamily: F, flex: 1, paddingRight: 12 }]}>
+                  {publicBusy ? 'Working\u2026' : 'List this server publicly'}
+                </Text>
+                <Switch value={publicOn} disabled={publicBusy || !running.port}
+                  onValueChange={async (v) => {
+                    const Local = (NativeModules as any).VibeLocalSDR;
+                    setPublicBusy(true); setPublicErr('');
+                    try {
+                      if (v) {
+                        const nm = (publicName || name || '').trim();
+                        // ★★ An unnamed server must not be listed: the directory would have to fall
+                        //    back to "vibeserver", and every unnamed server would collide on it.
+                        if (nm.length < 2) {
+                          setPublicErr('Give this server a public name first.');
+                          setPublicBusy(false); return;
+                        }
+                        // ★★★ ASK FOR THE RESOLVED LOCATION, NEVER THE RAW BOX. This read locCity,
+                        //     which is EMPTY on the device path (there is no locator box at all in
+                        //     that mode) and holds a TOWN on the manual one — so listing was refused
+                        //     with "a valid Maidenhead locator is required" by a server that knew
+                        //     exactly where it was. getResolvedServerLocation() is the same
+                        //     resolution publishLocation() has always done: device fix or city,
+                        //     coarsened, then latLonToGrid(). ★ And it is why a CITY works — it
+                        //     becomes coordinates here, so the directory never geocodes anything.
+                        const where = await getResolvedServerLocation();
+                        if (!where?.grid) {
+                          // ★ Opted out of publishing a location, or no fix yet. Say which thing to
+                          //   go and do — a bare refusal here would be a puzzle.
+                          setPublicErr('Set this receiver\u2019s location first (Where this receiver is, above) \u2014 the directory places servers on a map.');
+                          setPublicBusy(false); return;
+                        }
+                        // ★★★ THE REAL PORT, AND ONLY WHILE THE SERVER IS UP. This passed 0, so
+                        //     cloudflared was told to reach http://127.0.0.1:0 — the tunnel came up
+                        //     perfectly, the listing appeared on the map, and every visitor got a
+                        //     502 from a receiver that was never on the other end (2026-08-22).
+                        //  ★★ A tunnel to a stopped server can ONLY 502, so the switch requires a
+                        //     running one rather than publishing a dead address.
+                        if (!running.port) {
+                          setPublicErr('Start the server first — the listing points at a receiver that has to be running.');
+                          setPublicBusy(false); return;
+                        }
+                        // ★★ WHAT THE LISTING ACTUALLY SAYS ABOUT THIS RECEIVER. The antenna and the
+                        //    tuning range are the two things a listener judges a server on before
+                        //    clicking, and both are already configured here — the directory should
+                        //    not be the one place they are missing. The machine it runs on is added
+                        //    natively, where Build.MODEL and the SoC live.
+                        const st = await Local?.tunnelStart?.(nm, where.grid, running.port, '',
+                                                            radioLabel.trim() || radio?.model || '', radio?.driver || '',
+                                                            (antenna || '').trim(),
+                                                            // ★★★ THE BANDS IN WORDS, FROM THE
+                                                            //   SERVER'S OWN PLAN. allowRanges is
+                                                            //   the owner's shorthand — "fm" — and
+                                                            //   publishing that made the directory
+                                                            //   read "fm" where the receiver's own
+                                                            //   landing page says "FM broadcast"
+                                                            //   (Stuart, 2026-08-22). `bands` comes
+                                                            //   from vibe_bands.h via getBands, so
+                                                            //   this is the SAME vocabulary, not a
+                                                            //   second copy that can drift.
+                                                            // ★ An id with no match is passed
+                                                            //   through: an owner's arbitrary range
+                                                            //   is real and unnameable, and its
+                                                            //   figures beat a vague label.
+                                                            (allowRanges || '').split(',')
+                                                              .map((t) => t.trim()).filter(Boolean)
+                                                              .map((t) => bands.find((b) => b.id === t)?.label || t)
+                                                              .join(', '),
+                                                            // ★ 'locked' = each listener gets their
+                                                            //   own VFO in a fixed window; anything
+                                                            //   else with room for several is ONE
+                                                            //   shared dial.
+                                                            radioUse === 'locked',
+                                                            // ★★★ HOW LONG THE SHARE IS OFFERED
+                                                            //   FOR, in seconds — 0 = permanent.
+                                                            //   Converted here where the words
+                                                            //   are, so the wire carries one
+                                                            //   number and no vocabulary to keep
+                                                            //   in step at both ends.
+                                                            publicTemp ? shareSeconds() : 0);
+                        const j = st ? JSON.parse(st) : {};
+                        setPublicOn(!!j.address); setPublicAddr(j.address || ''); setPublicErr(j.error || '');
+                      } else {
+                        const st = await Local?.tunnelStop?.('');
+                        const j = st ? JSON.parse(st) : {};
+                        setPublicOn(false); setPublicAddr(''); setPublicErr(j.error || '');
+                      }
+                    } catch (e: any) {
+                      setPublicOn(false);
+                      setPublicErr(String(e?.message || e));
+                    } finally { setPublicBusy(false); }
+                  }}
+                  trackColor={{ false: C.trackOff, true: C.trackOn }} thumbColor={C.thumb} />
+              </View>
+              {publicOn && publicAddr ? (
+                <Text style={[styles.hint, { color: C.good, fontFamily: F, marginTop: 8 }]}>
+                  Anyone can listen at {publicAddr} — share that address, it stays the same.
+                </Text>
+              ) : (
+                <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 8 }]}>
+                  Publishes this receiver on vibesdr.net so anyone can find it and listen. Your home
+                  address is never published — listeners reach it through a Cloudflare tunnel.
+                </Text>
+              )}
+              {publicErr ? (
+                <Text style={[styles.hint, { ...meaningText(C.m, C.badPublish), fontFamily: F, marginTop: 8 }]}>
+                  {publicErr}
+                </Text>
+              ) : null}
+            </View>
+          ) : null}
+
+            {/* ★★ SAY HOW MANY, not just yes/no — a shared receiver has a number, and this row is
+                   the host's whole view of who is on. `listeners` and `client` come from the same
+                   count in the shim (specListenerCount), so they cannot disagree with the admin
+                   page the way the old spectrum-socket test did. */}
+            <Row C={C} F={F} k="STATUS"
+              v={client
+                   ? (listeners > 1
+                        ? `${listeners} listening${maxUsers > 1 ? ` of ${maxUsers}` : ''}`
+                        : (status?.clientAddr ? `Connected: ${status.clientAddr}` : 'Client connected'))
+                   : 'Waiting for a client…'}
+              vc={client ? C.ok : C.textMuted} />
+            <Row C={C} F={F} k="WATERFALL" v={`${fmtRate(spec)}`} vc={client ? C.text : C.textMuted} />
+            <Row C={C} F={F} k="AUDIO" v={`${fmtRate(aud)}${status?.compressed ? '' : ' (raw)'}`} vc={client ? C.text : C.textMuted} />
+            {/* The client drives the capture rate (and the frame rate) live. Showing
+                them here is how the HOST sees the server answering the client —
+                otherwise a remote change is invisible from this end. */}
+            <Row C={C} F={F} k="SAMPLE RATE"
+              v={status?.sampleRate ? `${(status.sampleRate / 1e6).toFixed(3).replace(/0+$/, '').replace(/\.$/, '')} MS/s` : '—'}
+              vc={client ? C.text : C.textMuted} />
+            <Row C={C} F={F} k="FRAME RATE"
+              v={status?.fftRate ? `${Math.round(status.fftRate)} fps` : '—'}
+              vc={client ? C.text : C.textMuted} />
+            {/* CPU — a phone serving on a shelf for hours invites "what is this costing me",
+                and the honest answer beats guessing from how warm it feels. Percent of ONE
+                core, so it stays comparable with the DSP benchmark figures; the core count is
+                shown alongside so 120% reads as "1.2 of 8" rather than as an error. */}
+            <Row C={C} F={F} k="CPU"
+              v={status?.cpu ? `${status.cpu.toFixed(0)}% of 1 core${status?.cores ? ` (of ${status.cores})` : ''}` : '—'}
+              vc={client ? C.text : C.textMuted} />
+          </View>
+
+          <Text style={[styles.hint, { color: C.textDim, fontFamily: F }]}>
+            The PIN protects tuning control — it is not audio encryption. Use a VPN
+            for privacy on untrusted networks.
+          </Text>
+
+          {/* ★ The live compressed-audio toggle went with the one in the settings form — see the
+              note there. Uncompressed audio is the setting that decides this now. */}
+
+          {/* ★★ TWO WAYS OUT, NOT THREE. The stop is identical in both; the DESTINATION is the
+              whole difference, so each is named for where it lands.
+              ★ There were briefly three: "back to servers" and "browse the directory" both went
+                to the picker — the second merely opened a sheet on arrival — so the screen offered
+                the same exit twice under two names. Stuart spotted the duplicate on the device.
+              ★ Setup is first because it is the one you want mid-session (change a setting, start
+                again); the red one is "I have finished serving, take me back to listening". */}
+          {/* ★★★ THREE EXITS, and the THIRD is the whole of serve-and-listen. Wording and order
+              are Stuart's (2026-09-03). The first two stop the server and differ only in where
+              they land; the third leaves the receiver ON, so it is green and its label does not
+              begin with "Stop" — it must not read as a third variety of stopping. */}
+          <TouchableOpacity style={[styles.stopBtn, { borderColor: C.keyBorderAct }]} onPress={stopAndSetup}>
+            <Text style={{ color: C.keyAct, fontFamily: F, fontSize: 16 }}>■ Stop server & return to config</Text>
+          </TouchableOpacity>
+
+          {/* ★★ LITE IS A SERVER AND NOTHING ELSE — there is no browser to return to, so its exits are the
+              server's own (Stuart, 2026-09-19): stop and close, or leave it running and get out of the way. */}
+          {isLite ? (<>
+            <TouchableOpacity style={[styles.stopBtn, { borderColor: C.danger, marginTop: 10 }]}
+                              onPress={() => { stopAdvertiseRtlTcp(); stopVibeServer(); runningRef.current = false; BackHandler.exitApp(); }}>
+              <Text style={{ color: C.danger, fontFamily: F, fontSize: 16 }}>■ Stop server & close app</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={[styles.stopBtn, { borderColor: C.ok, marginTop: 10 }]}
+                              onPress={() => { (NativeModules as any).VibeLocalSDR?.minimise?.(); }}>
+              <Text style={{ color: C.ok, fontFamily: F, fontSize: 16 }}>▶ Run server in the background — minimise app</Text>
+            </TouchableOpacity>
+          </>) : (<>
+          <TouchableOpacity style={[styles.stopBtn, { borderColor: C.danger, marginTop: 10 }]}
+                            onPress={stopAndBack}>
+            <Text style={{ color: C.danger, fontFamily: F, fontSize: 16 }}>■ Stop server & return to browse</Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity style={[styles.stopBtn, { borderColor: C.ok, marginTop: 10 }]}
+                            onPress={keepServingAndBrowse}>
+            <Text style={{ color: C.ok, fontFamily: F, fontSize: 16 }}>▶ Return to browse — server remains active</Text>
+          </TouchableOpacity>
+          </>)}
+          {/* ★★ EXPORT LOGS ON THE SERVER SCREEN (2026-10-07) — here and on the setup view below, in the main
+              app AND Lite (which renders this screen). The phone that crashed is the one that HOSTS the
+              server; NickB's report came from his listener phone because About was the only door.
+              `server` adds the server section (version, radio, uptime) even when it is stopped. */}
+          <ExportLogsLink color={C.keyQuiet} fontFamily={F} style={{ marginTop: 14 }} />
+          <LiteUpdate C={C} F={F} />
+        </ScrollView>
+      </SafeAreaView>
+    );
+  }
+
+  // ── Config view ───────────────────────────────────────────────────────────
+  return (
+    <SafeAreaView style={[styles.root, { backgroundColor: C.bg }]}>
+      <ScrollView contentContainerStyle={{ padding: 18, paddingBottom: 40 }}>
+        <Text style={[styles.h1, { color: C.text, fontFamily: F }]}>Server mode</Text>
+        <Text style={[styles.sub, { color: C.textDim, fontFamily: F }]}>
+          {`Share this device's ${radio?.model ?? 'SDR'} over your network.`}
+        </Text>
+
+        {/* ★★★ WHAT THIS BOX CAN CARRY — at the top, because every setting below is a promise about work this
+            device will have to do (Stuart, 2026-09-19). Lite measures ITSELF the first time; the main app
+            offers the button, since a phone big enough to run the app is assumed to cope.
+            ★★ It costs the radio about two minutes off the air, so the panel says so before it is pressed. */}
+        {/* ★★★ THE SAME CONDITION AS THE ALERT IN start(), AND IT WAS NOT. The Alert fires on
+            `!prefsRead`; this banner rendered on `!!prefsError`. Those are DIFFERENT failures: a read
+            that never settles leaves prefsError NULL (see the deadline note on the load effect), so the
+            Alert told the owner to press "Try reading them again" and the banner holding that button was
+            never drawn at all. Stuart's Sony, 2026-09-26: *"it says reread your settings from the top of
+            the screen there is no button to do that"* — and his photograph proves the case, because the
+            dialog carried NO reason before "Everything here is a default", which only happens when
+            prefsError is null.
+            ★★ ONE RULE, TWO READERS, for the THIRD time in this one pair — the comment in start() already
+               records correcting the wording in both places and still left the CONDITIONS apart. Wording
+               is not the rule; the rule is "the read failed". ✗ Whoever changes one of these changes both.
+            ★ `!prefsRead` is the authority: it is what start() refuses on, so it is what must offer the
+              way out. prefsError, when there is one, only adds the reason.
+            ★★★ BUT NOT WHILE THE READ IS STILL RUNNING (2026-09-30) — prefsRead starts false, so this
+               drew "could not be read" on every cold start until the read landed; on slow storage that
+               was seconds. start() splits the same two cases the same way. */}
+        {!prefsRead && prefsLoading && prefsSlow && (
+          <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginBottom: 12 }]}>
+            {'Reading your saved settings — this device\'s storage is slow to answer. Start will work as '
+             + 'soon as they have loaded.'}
+          </Text>
+        )}
+        {!prefsRead && !prefsLoading && (
+          <View style={{ borderLeftWidth: 3, borderLeftColor: C.badSoft, paddingLeft: 10, marginBottom: 12 }}>
+            <Text style={[styles.hint, { ...meaningText(C.m, C.badSoft), fontFamily: F, marginBottom: 0 }]}>
+              {`Your saved settings could not be read${prefsError ? ` (${prefsError})` : ''}. What you see `
+               + `below are DEFAULTS — your settings are still stored on this device and have not been `
+               + `touched, so do not start the server until this is fixed, or they will be overwritten.`}
+            </Text>
+            {/* ★★ AN ACTION, not an instruction the device may be unable to carry out. It already
+                retried three times on its own; this is for the case where something was genuinely
+                holding the database and has since let go. */}
+            <TouchableOpacity onPress={() => setPrefsTry((n) => n + 1)}
+                              style={{ marginTop: 8, alignSelf: 'flex-start', paddingVertical: 6,
+                                       paddingHorizontal: 14, borderWidth: 1, borderColor: C.badSoft,
+                                       borderRadius: 6 }}>
+              <Text style={{ ...meaningText(C.m, C.badSoft), fontFamily: F, fontSize: 14 }}>↻ Try reading them again</Text>
+            </TouchableOpacity>
+          </View>
+        )}
+        <Text style={[styles.section, { color: C.section, fontFamily: F }]}>WHAT THIS DEVICE CAN CARRY</Text>
+        {/* ★★★ A TV SCROLLS BY MOVING FOCUS, so a block of text ABOVE the first focusable thing on
+            the page is unreachable with a remote: the results sat over the Measure button and the
+            D-pad had nothing to travel to, so nobody using the app the way it is meant to be used
+            on a TV could read their own measurement (Stuart, 2026-09-22: "I cannot scroll up
+            further than the measure again button so i cannot see the results" — and the diagnosis
+            is his: "if there is no selectable option above the block of text ... the remote has
+            nothing to move the scroll on").
+            ★★ So the results become a focusable element in their own right. `focusable` makes the
+               D-pad able to land on them, and landing is what makes the ScrollView bring them into
+               view — the scrolling is a consequence of the focus, not something asked for
+               separately. It is not a button and does nothing when pressed; it only needs to be a
+               place focus can rest.
+            ★ Harmless on a phone: `focusable` does nothing to a touch scroll, which was never
+              the broken case. */}
+        {benchRows.length > 0 && (
+          <View focusable={Platform.OS === 'android'} accessible
+                accessibilityLabel="Measurement results"
+                style={{ marginBottom: 8 }}>
+            {benchRows.map((r: any) => (
+              <View key={r.id} style={{ flexDirection: 'row', justifyContent: 'space-between', paddingVertical: 2 }}>
+                <Text style={[styles.hint, { color: C.textDim, fontFamily: F, flex: 1, marginBottom: 0 }]}
+                      numberOfLines={1}>{r.label || r.id}</Text>
+                <Text style={[styles.hint, { fontFamily: F, marginBottom: 0,
+                              ...meaningText(C.m, r.grade === 'red' ? C.badSoft : r.grade === 'amber' ? C.gradeWarn
+                                   : r.grade === 'none' ? C.textDim : C.gradeGood) }]}>
+                  {r.grade === 'none' ? 'not measured' : `${Math.round(r.pct)}% of a core`}
+                </Text>
+              </View>
+            ))}
+          </View>
+        )}
+        {/* ★ The bar, while it runs — see runBench. Steps rather than seconds, because the engine
+            counts steps and a made-up time estimate on an unknown box would be a guess presented
+            as a measurement. Falls back to an indeterminate-looking full-width track until the
+            first reading arrives, so it never flashes empty. */}
+        {benchBusy && !!benchProg && benchProg.steps > 0 && (
+          <View style={{ marginBottom: 8 }}>
+            <View style={{ height: 6, borderRadius: 3, backgroundColor: C.border, overflow: 'hidden' }}>
+              <View style={{ height: 6, borderRadius: 3, backgroundColor: C.fill,
+                             width: `${Math.max(2, Math.min(100, (benchProg.step / benchProg.steps) * 100))}%` }} />
+            </View>
+            <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 4, marginBottom: 0 }]}
+                  numberOfLines={1}>
+              {`${benchProg.step} of ${benchProg.steps}${benchProg.label ? ' — ' + benchProg.label : ''}`}
+            </Text>
+          </View>
+        )}
+        <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginBottom: 8 }]}>
+          {benchBusy
+            ? 'Measuring this device with the real receiver. About two minutes — leave it be.'
+            : benchNote || 'Measures this device with the real receiver, so the settings below match what it '
+              + 'can keep up with. The radio is off the air while it runs (about two minutes).'}
+        </Text>
+        <OptRow C={C} F={F} active={false}
+          label={benchBusy ? 'Measuring…' : (benchRows.length ? 'Measure again' : 'Measure this device')}
+          onPress={() => {
+            if (benchBusy) return;
+            /* ★★ NOT WHILE IT IS SERVING. The measurement needs the cores to itself — sharing them measures the
+             *  two fighting each other — and it would break every listener's audio for two minutes. */
+            if (running) {
+              Alert.alert('Stop the server first',
+                'Measuring needs the radio to itself. Stop the server, measure, then start it again.');
+              return;
+            }
+            runBench(true);
+          }} />
+
+        {/* Protocol picker — absent in a VibeServer-only build (see vibeServerOnly) */}
+        {vibeServerOnly ? null : (<>
+        <Text style={[styles.section, { color: C.section, fontFamily: F }]}>PROTOCOL</Text>
+        {/* ★★★ PERSISTED THE MOMENT IT IS CHOSEN, not only when the server starts.
+             Every other setting on this screen is written by start()'s multiSet, which means a
+             choice you make and do not start is simply lost — and the hint two hundred lines
+             below says "Settings are saved as you change them", which was not true of any of
+             them. It matters most for the PROTOCOL because that is the one the owner rarely
+             revisits: a public receiver that comes back on the wrong protocol is off the air in
+             a way nothing on the phone reports (Stuart, 2026-08-27: "it should remember it
+             always did").
+             ★★ It also removes a dependence on surviving the start handoff. start() writes and
+                then hands over to the foreground service; a write that has resolved but not yet
+                been committed by AsyncStorage's SQLite when the process churns is lost, which
+                fits the one start tonight that did not stick while the next one did. Writing on
+                selection means the value is already on disk long before any of that. */}
+        <ProtoCard C={C} F={F} active={protoEff === 'vibeserver'}
+          onPress={() => { setProto('vibeserver'); void AsyncStorage.setItem(K.proto, 'vibeserver'); }}
+          title="VibeServer" tag="Recommended"
+          desc="More secure, less data. Server-side DSP, compressed audio + waterfall, PIN protected." />
+        {!rtlTcpRadio ? (
+          <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 0, marginBottom: 8 }]}>
+            {`RTL-TCP shares an RTL-SDR dongle only, so it is not offered for ${radio?.model || 'this radio'}. ` +
+             'For SDR#, SDR++ or SDR Console, use VibeServer and set RAW IQ OUT (under Uncompressed audio) to Local only, ' +
+             'then turn IQ on in the web page\'s audio menu — it is the same rtl_tcp stream.'}
+          </Text>
+        ) : (
+        <ProtoCard C={C} F={F} active={proto === 'rtltcp'}
+          onPress={() => { setProto('rtltcp'); void AsyncStorage.setItem(K.proto, 'rtltcp'); }}
+          title="RTL-TCP" tag="Compatible"
+          desc="Raw IQ, maximum compatibility. Needs a fast, stable network. No PIN." />
+        )}
+        </>)}
+
+        {/* ★★ "LOCAL NAME", not "advertised name" — it names this server ON THIS NETWORK, and
+            the .local address is derived from it. It was renamed when public listing arrived
+            (Stuart, 2026-08-22): with a PUBLIC name a few rows below, "advertised" no longer said
+            WHICH audience, and two name boxes that both claim to be the advertised one is exactly
+            the ambiguity that makes somebody type their callsign into the wrong one. */}
+        <Text style={[styles.section, { color: C.section, fontFamily: F }]}>LOCAL NAME</Text>
+        <TextInput value={name} onChangeText={setName}
+          placeholder="VibeSDR" placeholderTextColor={C.placeholder}
+          style={[styles.input, { color: C.text, borderColor: C.border, fontFamily: F }]} />
+
+        {/* Shared: auto-discovery */}
+        <View style={[styles.card, { borderColor: C.border, marginTop: 14 }]}>
+          <View style={styles.rowBetween}>
+            <Text style={[styles.value, { color: C.text, fontFamily: F, flex: 1, paddingRight: 12 }]}>
+              Server auto-discovery
+            </Text>
+            <Switch value={advertise} onValueChange={setAdvertise}
+              trackColor={{ false: C.trackOff, true: C.trackOn }} thumbColor={C.thumb} />
+          </View>
+          <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 8 }]}>
+            {advertise
+              ? 'This server appears automatically on other VibeSDR devices on the network.'
+              : "Hidden — clients must enter this device's address by hand. Good on a public hotspot" +
+                (protoEff === 'rtltcp' ? ' (RTL-TCP has no PIN).' : '.')}
+          </Text>
+        </View>
+
+        {protoEff === 'vibeserver' ? (
+          <>
+            {/* ─── SERVER SETTINGS ───────────────────────────────────────────────────────────
+                ★★ Everything from here to RADIO SETTINGS belongs to the SERVER — who may reach it,
+                   what it calls itself, what it costs the uplink. The radio in front of it is a
+                   separate group below, because they are separate ideas and eighteen sections in
+                   one undifferentiated scroll made them look like one. */}
+            <Text style={[styles.section, { color: C.heading, fontFamily: F, marginTop: 22 }]}>
+              SERVER SETTINGS
+            </Text>
+
+            {/* ★★ SECURITY — the PIN and the admin password TOGETHER, because they are two
+                secrets with two different jobs and having them in separate parts of the screen
+                invited the reading that one replaces the other (Stuart, 2026-07-27).
+                The distinction in one line each: the PIN is the DOOR, the password is the
+                CONTROLS INSIDE. */}
+            <Text style={[styles.section, { color: C.section, fontFamily: F }]}>SECURITY</Text>
+            <View style={[styles.card, { borderColor: C.border }]}>
+              <Text style={[styles.value, { color: C.text, fontFamily: F, fontSize: 14 }]}>
+                Two separate protections
+              </Text>
+              {/* ★★ SHORT ON PURPOSE. This ran to a dozen lines and pushed everything else off the
+                  screen; the club example carries the whole distinction in one sentence and is
+                  the thing people remember (Stuart, 2026-08-17: the explanations "are super long
+                  winded and makes the GUI long to scroll"). */}
+              <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 8 }]}>
+                <Text style={{ color: C.text }}>Password — the SETTINGS.</Text> Bias-T, direct
+                sampling, calibration, the admin page.{'\n\n'}
+                <Text style={{ color: C.text }}>PIN — the CONNECTION.</Text> Who may listen at all.
+                {'\n\n'}
+                A radio club keeps the password and hands out the PIN. A public receiver has a
+                password and no PIN.
+              </Text>
+            </View>
+
+            {/* ★★ SECURITY, IN ONE PLACE AND IN THE RIGHT ORDER: the password that protects the
+                SETTINGS first, then the PIN that gates ACCESS. They answer two different
+                questions and were a screen apart, which is how an owner ends up setting one
+                believing it did the other's job. Stuart's example is the one that makes it
+                land: a radio club keeps the admin password and hands the PIN to members. */}
+            <Text style={[styles.section, { color: C.section, fontFamily: F }]}>PASSWORD — WHO MAY CHANGE THINGS</Text>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+              <TextInput value={adminPw}
+                onChangeText={(v) => { setAdminPw(v); AsyncStorage.setItem(K.adminPw, v);
+                                       if (runningRef.current) setVibeServerAdminSecret(v); }}
+                placeholder="none — controls are open" placeholderTextColor={C.placeholder}
+                autoCapitalize="none" autoCorrect={false}
+                // ★ Dots by default: this gets typed at a rally or a club night with people
+                // stood behind you (Stuart, 2026-07-27).
+                secureTextEntry={!showAdminPw}
+                style={[styles.input, { color: C.text, borderColor: C.border, fontFamily: F, flex: 1 }]} />
+              <TouchableOpacity onPress={() => setShowAdminPw(v => !v)}
+                style={[styles.card, { borderColor: C.border, paddingVertical: 10, paddingHorizontal: 12 }]}>
+                <Text style={{ color: C.keyQuiet, fontFamily: F, fontSize: 12 }}>
+                  {showAdminPw ? 'HIDE' : 'SHOW'}
+                </Text>
+              </TouchableOpacity>
+            </View>
+            <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 6 }]}>
+              Required. Protects the SETTINGS — bias-T, direct sampling, calibration, the admin
+              page. A club owner keeps this; members get the PIN below.
+            </Text>
+
+            {/* PIN */}
+            <Text style={[styles.section, { color: C.section, fontFamily: F }]}>PIN — WHO MAY CONNECT</Text>
+            <View style={styles.pillRow}>
+              {(['random', 'custom', 'off'] as PinMode[]).map(m => (
+                <Pill key={m} C={C} F={F} active={pinMode === m}
+                  label={m === 'random' ? 'Random' : m === 'custom' ? 'Custom' : 'No PIN'}
+                  onPress={() => setPinMode(m)} />
+              ))}
+            </View>
+            {pinMode !== 'off' && (
+              <View style={styles.rowBetween}>
+                <TextInput value={pin}
+                  onChangeText={t => { setPin(t.replace(/[^0-9]/g, '').slice(0, 12)); if (pinMode === 'random') setPinMode('custom'); }}
+                  editable={pinMode === 'custom'}
+                  keyboardType="number-pad"
+                  style={[styles.input, { flex: 1, color: C.text, borderColor: C.border, fontFamily: F }]} />
+                {pinMode === 'random' && (
+                  <TouchableOpacity onPress={regenPin} style={[styles.regen, { borderColor: C.border }]}>
+                    <Text style={{ color: C.key, fontFamily: F, fontSize: 18 }}>↻</Text>
+                  </TouchableOpacity>
+                )}
+              </View>
+            )}
+            <Text style={[styles.hint, { color: C.textDim, fontFamily: F }]}>
+              {pinMode === 'off'
+                ? 'Anyone on the network can connect and tune. Use only on a trusted LAN.'
+                : 'Clients enter this PIN once. It authenticates control without ever crossing the wire (HMAC challenge-response).'}
+            </Text>
+
+            {/* Receiver location. A SEPARATE consent from the app's own location
+                permission: granting location to sort the instance list by distance is
+                not consent to BROADCAST that position to every client. So this is
+                opt-in, and 'off' is the default. */}
+            <Text style={[styles.section, { color: C.section, fontFamily: F }]}>RECEIVER LOCATION</Text>
+            <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginBottom: 6 }]}>
+              HOME — where the receiver normally lives.
+            </Text>
+            <View style={styles.pillRow}>
+              {(['off', 'manual'] as LocationMode[]).map(m => (
+                <Pill key={m} C={C} F={F} active={locMode === m}
+                  label={m === 'off' ? 'Not set' : 'Enter city'}
+                  onPress={() => setLocMode(m)} />
+              ))}
+            </View>
+            {locMode === 'manual' && (
+              <TextInput value={locCity} onChangeText={setLocCity}
+                placeholder="Town, or grid locator (Northampton / IO92nh)" placeholderTextColor={C.placeholderDim}
+                style={[styles.input, { color: C.text, borderColor: C.border, fontFamily: F }]} />
+            )}
+            <Text style={[styles.hint, { color: C.textDim, fontFamily: F }]}>
+              {locMode === 'off'
+                ? (locMoving
+                  ? 'No home location. While a nearby place can be found (see below) that is published; otherwise nothing is, and clients show "receiver location not set".'
+                  : 'No location is published. Clients show "receiver location not set" and go without spot distances, map centring and the regional band plan.')
+                : 'A town or city needs an internet connection when you press Start (looked up once, then stored). A Maidenhead locator works OFFLINE — use it if this server has no internet. Published to every client; set it if the receiver lives somewhere other than where you are.'}
+            </Text>
+            {/* ★★★ ON THE MOVE — the nearest large population centre, NEVER the phone's position (Stuart,
+                2026-10-11, RC39). Replaces the old "Use device" pill, which published the phone's own
+                6-character square. The wording is Stuart's brief, point for point: what is published,
+                the region fallback, WHY, what "off" means, and where the name comes from. Applies at once
+                (a running server republishes) and is remembered. */}
+            <View style={[styles.rowBetween, { marginTop: 12 }]}>
+              <Text style={[styles.value, { color: C.text, fontFamily: F, flex: 1, paddingRight: 12 }]}>
+                Update this server's location as I move about
+              </Text>
+              <Switch value={locMoving}
+                onValueChange={(v) => { setLocMoving(v); void setServerLocationMoving(v); }}
+                trackColor={{ false: C.trackOff, true: C.trackOn }} thumbColor={C.thumb} />
+            </View>
+            <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 6 }]}>
+              {'It will only ever be tagged with the nearest large population centre — a large village, town or city — to maintain your privacy, never where you actually are. '
+                + "Where there isn't one nearby (the middle of the outback, say) it shows a general region instead. "
+                + 'This protects your privacy in case you make the server publicly accessible while you are on the move. '
+                + 'With this off, the server always shows its home location. '
+                + "It uses this phone's location, and the place name is looked up from OpenStreetMap, so it needs an internet connection — without one it keeps the last place it found, or shows the home location. "
+                + 'It is checked again every 15 minutes while the server runs.'}
+            </Text>
+            <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 6 }]}>
+              Distances and band edges are properties of the ANTENNA, not the listener —
+              80m is 3.5–3.8 MHz in Region 1 but 3.5–4.0 in Region 2.
+            </Text>
+
+            {/* ★★★ NOT AN ADVANCED SETTING. This lived under Advanced, but a SIMPLE server put on
+                the internet through a tunnel needs it just as much — and without it every visitor
+                arrives as 127.0.0.1, which counts as the owner, so the time limit switches itself
+                OFF and the ban list cannot tell two people apart. We hit exactly that on the demo
+                (2026-08-11). It belongs wherever the server is reachable from outside. */}
+            <Text style={[styles.section, { color: C.section, fontFamily: F }]}>BEHIND A REVERSE PROXY</Text>
+            <TextInput value={proxies}
+              onChangeText={(v) => { setProxies(v); AsyncStorage.setItem(K.proxies, v); }}
+              placeholder="e.g. 127.0.0.1, 10.0.0.0/8  (empty = direct)" placeholderTextColor={C.placeholder}
+              autoCapitalize="none" autoCorrect={false}
+              style={[styles.input, { color: C.text, borderColor: C.border, fontFamily: F }]} />
+            <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 6 }]}>
+              Only if you reach this device through a tunnel (Cloudflare, nginx, Tailscale). List the
+              addresses you trust. Empty otherwise — without it everyone behind the tunnel looks
+              like you, so the time limit and the ban list stop working.
+            </Text>
+            {/* ★★★ SAY THAT THE LISTING ALREADY DID THIS, because otherwise the box reads EMPTY on a
+                server that is publicly listed — which looks exactly like the misconfiguration this
+                setting exists to prevent (Stuart, 2026-08-22: "I thought when public listing was
+                enabled it automatically filled out the reverse proxy box").
+                ★★ It is NOT written INTO the box on purpose. This field is what the OWNER trusts;
+                   the loopback entry is what the tunnel needs, and it lasts exactly as long as the
+                   tunnel does. Merging them would mean guessing, when listing is switched off,
+                   whether 127.0.0.1 was ours to remove or something they typed themselves — and
+                   guessing wrong either strips a real setting or silently leaves loopback trusted
+                   on a directly reachable server.
+                ★ So the effective list is owner + loopback while listed, and this line is the only
+                  honest way to show a value that is real but not stored here. */}
+            {publicOn ? (
+              <Text style={[styles.hint, { color: C.good, fontFamily: F, marginTop: 6 }]}>
+                127.0.0.1 is trusted automatically while this server is listed on VibeSDR.net — the
+                tunnel reaches it from loopback. You do not need to add it, and it goes again when
+                you turn the listing off.
+              </Text>
+            ) : null}
+
+            {/* ★★★ SEVERAL RADIOS FROM ONE ADDRESS. Alongside the proxy setting because they are
+                the same subject — what the server takes an ADDRESS to mean — and an owner thinking
+                about one is thinking about the other.
+                ★★ Default REFUSE, which is what a public receiver needs: a single visitor once
+                   took BOTH radios of one by opening a tab on each. But it is also what makes a
+                   phone and its watch look like one greedy visitor, since they leave by the same
+                   address (GitHub #21), and on a SHARED receiver it is the difference between a
+                   household being one listener and being three — which is why the switch exists
+                   rather than the rule simply being hard-wired.
+                ★ Wired through VibeServerBoot like every other server setting, so it survives a
+                  restart and a crash-restore by construction. */}
+            <View style={[styles.rowBetween, { marginTop: 14 }]}>
+              <Text style={[styles.value, { color: C.text, fontFamily: F, flex: 1, paddingRight: 12 }]}>
+                Allow several connections from one browser
+              </Text>
+              <Switch value={!oneRadioPerIp}
+                onValueChange={(v) => { setOneRadioPerIp(!v);
+                                        AsyncStorage.setItem(K.oneRadioPerIp, !v ? '1' : '0'); }}
+                trackColor={{ false: C.trackOff, true: C.trackOn }} thumbColor={C.thumb} />
+            </View>
+            <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 6 }]}>
+              {oneRadioPerIp
+                ? 'Off — a second tab from a browser that is already listening is refused, and told '
+                  + 'so. Counted per browser, not per address, so a household or a mobile network '
+                  + 'sharing one address still gets in. Right for a public receiver: one person cannot '
+                  + 'open a tab per slot.'
+                : 'On — one browser may hold several connections at once (several tabs, several '
+                  + 'VFOs). Unwise on a public receiver, where one person could occupy every slot you '
+                  + 'have.'}
+            </Text>
+
+            {/* Bookmarks. The server LEARNS stations from RDS as clients tune, so the
+                list grows on its own — which means it also needs a way to be emptied,
+                and a way to be seeded from a list you already have. */}
+            {/* ★★ THE BOOKMARK IMPORT LIVED HERE AND HAS GONE. The server still learns stations
+                from RDS as clients tune, still shares them with every client, and still accepts
+                an imported list — through the web client or the app, signed in as admin, which
+                is where somebody actually has a file to hand (Stuart, 2026-08-19). A second
+                importer on a phone screen was a control for a job nobody does there. */}
+
+            {/* ★★★ THE "RESTART IF IT CRASHES" SWITCH HAS GONE, THE BEHAVIOUR HAS NOT. It is
+                always armed now: the foreground service is START_STICKY, so Android brings the
+                SERVICE back on its own, and VibeServerRestore.arm() is what rebuilds the RADIO
+                behind it — without which the notification claims a server that is not there.
+                ★★ Nobody would rationally choose "do not come back after a crash", so the switch
+                   was a decision that could only be got wrong (Stuart, 2026-08-19). The old
+                   argument for it was a shim crashing REPEATEDLY and crash-looping; that is a bug
+                   to fix, not a setting to offer.
+                ★ The long-term warning it carried was real and moved to LEAVING IT RUNNING below
+                  — a reboot needs the dongle replugged by hand, and Samsung ships scheduled
+                  restarts ON, which kills an unattended receiver every few days. */}
+
+            {/* Web server. Turning this OFF means a browser gets nothing — only the
+                VibeSDR app can connect. It's the blunt lock for a server you don't
+                want a stranger stumbling into via a URL. */}
+            <Text style={[styles.section, { color: C.section, fontFamily: F }]}>UNCOMPRESSED AUDIO</Text>
+            {([
+              [0, 'Off', 'Never send raw audio. Listeners who cannot decode Opus are turned away with a reason.'],
+              [1, "Listener's choice", 'An UNCOMPRESSED button appears in each listener’s audio menu. Defaults to Opus.'],
+              [2, 'Compatibility only', 'Raw only as a fallback for a client that cannot decode Opus — no user-facing switch.'],
+            ] as const).map(([v, label, hint]) => (
+              <OptRow key={v} C={C} F={F} active={uncomp === v} label={label} hint={hint}
+                onPress={() => { setUncomp(v as 0 | 1 | 2); AsyncStorage.setItem(K.uncomp, String(v));
+                                 if (runningRef.current) setVibeServerUncompressedAudio(v as 0 | 1 | 2); }} />
+            ))}
+            <Text style={[styles.hint, { color: C.textDim, fontFamily: F }]}>
+              Whatever you choose, listeners arriving through the Cloudflare tunnel always get Opus:
+              raw audio is about twenty times the bytes, less reliable over the tunnel, and outside
+              its usage terms. Your own network, and direct connections to a port you forward
+              yourself, follow this setting.
+            </Text>
+            {/* ★ Not in Lite: Lite does not play audio, so there is no "listening on this device". */}
+            {!isLite && (
+            <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 6 }]}>
+              This device always gets uncompressed audio from its own server — the setting rations
+              your UPLINK, and listening on the same device never touches it.
+            </Text>
+            )}
+
+            {/* ★★ AUDIO, NOT IQ (Sloper, 2026-11-25: he took this section for raw IQ). One line saying where the IQ is. */}
+            <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 6 }]}>
+              This is audio, not IQ. For SDR#, SDR++ or SDR Console, use RAW IQ OUT below (or, with an RTL-SDR dongle, the RTL-TCP protocol above).
+            </Text>
+
+            {/* ★ Not in Lite: an rtl_tcp stream for external decoders — Lite is a VibeServer only (Stuart, 2026-09-18),
+                and the extra IQ stream is weight a small box should not carry. */}
+            {!isLite && (<>
+            {/* ★★★ RAW IQ OUT. A listener on the web client or the app can ask for the
+                channel they are tuned to as an rtl_tcp stream — 48 kHz over the tunnel, up to
+                250 kHz on the local network — for a decoder the browser cannot run (DSD, a
+                DMR/P25 decoder, a data mode). Never on a shared dial: an rtl_tcp client's
+                tune would move everybody (Stuart, 2026-09-09).
+                ★★★ IN SIMPLE MODE TOO (Sloper and Stuart, 2026-11-25: neither could find it — it sat inside the
+                Advanced sections, so Simple showed no trace of it). The choice is here in both modes; the
+                local-network ceiling and the locked window's stream count stay Advanced. */}
+            <Text style={[styles.section, { color: C.section, fontFamily: F }]}>RAW IQ OUT</Text>
+            <View style={[styles.card, { borderColor: C.border }]}>
+              <View style={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap' }}>
+                {/* ★ On a shared dial the server refuses it, so the choice is held at Off and
+                    the buttons are inert — shown, so the owner sees why, never enable-able. */}
+                {([[0, 'Off'], [1, 'Local only'], [2, 'Local & public']] as const).map(([n, lbl]) => {
+                  const shared = rawIqShared;
+                  const sel = (shared ? 0 : rawIq) === n;
+                  return (
+                  <TouchableOpacity key={n} disabled={shared} onPress={() => setRawIq(n)}
+                    style={[styles.card, { borderColor: sel ? C.keySelBorder : C.border,
+                                           backgroundColor: sel ? C.keySelBg : 'transparent',
+                                           paddingHorizontal: 14, opacity: shared && !sel ? 0.4 : 1 }]}>
+                    <Text style={{ color: sel ? C.keySel : C.key, fontFamily: F, fontSize: 14 }}>
+                      {lbl}
+                    </Text>
+                  </TouchableOpacity>);
+                })}
+              </View>
+              {advanced && rawIq > 0 && !rawIqShared && radioUse !== 'locked' && (
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <Text style={{ color: C.textDim, fontFamily: F, fontSize: 12 }}>Local network up to</Text>
+                  {/* ★ The radio's own rates — no choice needs a resampler. */}
+                  {rateOptions.filter(o => o.value > 0).map(o => {
+                    const sel = (rawIqLanMaxHz || rateOptions[rateOptions.length - 1]?.value) === o.value;
+                    return (
+                    <TouchableOpacity key={o.value} onPress={() => setRawIqLanMaxHz(o.value)}
+                      style={[styles.card, { borderColor: sel ? C.keySelBorder : C.border,
+                                             backgroundColor: sel ? C.keySelBg : 'transparent',
+                                             paddingHorizontal: 12, paddingVertical: 8, marginBottom: 0 }]}>
+                      <Text style={{ color: sel ? C.keySel : C.key, fontFamily: F, fontSize: 12 }}>{o.label}</Text>
+                    </TouchableOpacity>); })}
+                </View>
+              )}
+              {advanced && rawIq > 0 && radioUse === 'locked' && (
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                  <Text style={{ color: C.textDim, fontFamily: F, fontSize: 12 }}>Streams at once</Text>
+                  <TextInput
+                    value={rawIqMax > 0 ? String(rawIqMax) : ''}
+                    onChangeText={(t) => setRawIqMax(Math.max(0, Math.min(16, parseInt(t.replace(/[^0-9]/g, ''), 10) || 0)))}
+                    keyboardType="number-pad" placeholder="1" placeholderTextColor={C.placeholderDim}
+                    style={[styles.input, { width: 64, textAlign: 'center', color: C.text, borderColor: C.border, fontFamily: F }]} />
+                  <TouchableOpacity onPress={() => setRawIqMax(0)}
+                    style={[styles.card, { borderColor: C.border, paddingHorizontal: 12, paddingVertical: 8, marginBottom: 0 }]}>
+                    <Text style={{ color: C.key, fontFamily: F, fontSize: 12 }}>Default</Text>
+                  </TouchableOpacity>
+                </View>
+              )}
+              <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 8 }]}>
+                A listener can take the channel they are tuned to as an rtl_tcp stream, for a
+                decoder that does not run in a browser — they switch it on under RAW IQ OUT in the
+                audio menu of the web page or the app. Always 48 kHz through the tunnel, paired
+                by a six-character code in the VibeIQ bridge — that is the rate that stays
+                reliable end to end. On your own network the ceiling is yours: 250 kHz suits any
+                device and any Wi-Fi; the full span is about 40 Mb/s at 2.4 MHz and wants a wired
+                link. The port only opens while somebody has it on, and closes with their session.
+                {rawIqShared
+                  ? '\n\nNOT AVAILABLE IN SHARED VFO MODE: an rtl_tcp client\'s tune would move every listener. Set one listener, or a locked centre, to offer it.'
+                  : ''}
+              </Text>
+            </View>
+            </>)}
+
+            {/* ★★★ THE MODE SWITCH SITS WHERE IT CHANGES SOMETHING — immediately above the radio
+                controls, because that is the only half of this screen it affects. It used to lead
+                the whole page, which read as though it governed everything below it; the SERVER
+                settings are identical in both modes, and putting a mode question above them
+                implied a choice that was not there (Stuart, 2026-08-17: "the simple and advanced
+                toggle needs to be above the radio controls since the server controls are identical
+                in both modes").
+                It sat at the BOTTOM, under the last setting, where it read as one more option
+                rather than the choice the page is organised around (Stuart, 2026-08-12: "the
+                simple and full button is at the bottom and doesnt change the GUI"). */}
+            {/* Waterfall frame rate */}
+            <Text style={[styles.section, { color: C.section, fontFamily: F }]}>WATERFALL RATE</Text>
+            {FPS_TIERS.map(t => (
+              <OptRow key={t.key} C={C} F={F} active={fps === t.key} label={t.label} onPress={() => setFps(t.key)} />
+            ))}
+
+            {/* ★★★ NO "COMPRESSED AUDIO" SWITCH — UNCOMPRESSED AUDIO above supersedes it. That
+                three-way setting already says what this server sends: Off (Opus only), Listener's
+                choice, or Compatibility. A separate switch for the same decision meant two
+                controls that could contradict each other — "compressed off" plus "uncompressed
+                off" is a receiver that sends nothing anyone asked for — and the browser's setup
+                page has only ever had the three-way (Stuart, 2026-08-21: "the compressed audio
+                switch has been superceded ... which assumes Compressed audio is the default").
+                ★ Opus stays ON at the server, always: it is the default the three-way is written
+                  around, and raw is reached through that setting rather than by turning Opus off.
+                ★ The stored key and the wire field are untouched, so an existing config that
+                  carries `compress:false` still starts — it simply no longer has a control that
+                  can set it. */}
+
+            {/* ★★ UNCOMPRESSED AUDIO — the owner's UPLINK policy, three-way.
+                Raw is 48 kHz stereo int16: ~187 KB/s per listener, which is why this is not
+                a plain switch. Hans asked for it after hearing Opus on a good system. */}
+            <Text style={[styles.section, { color: C.section, fontFamily: F }]}>WEB CLIENT</Text>
+            <View style={[styles.card, { borderColor: C.border }]}>
+              <View style={styles.rowBetween}>
+                <Text style={[styles.value, { color: C.text, fontFamily: F, flex: 1, paddingRight: 12 }]}>
+                  Serve the web client
+                </Text>
+                <Switch value={webServer} onValueChange={(v) => {
+                  setWebServer(v);
+                  // ★★★ NO WEB CLIENT, NO ADVANCED MODE. Everything Advanced adds beyond sharing —
+                  //     the connection log, per-address monitoring, banning, the country map — is
+                  //     ON THE ADMIN PAGE, and the admin page is the web client. Leaving Advanced
+                  //     selected with the web client off would offer a management surface with no
+                  //     way to reach it (Stuart, 2026-08-19).
+                  // ★ Switched back rather than left dangling: a mode that silently does nothing
+                  //   is worse than one that visibly turns itself off.
+                  if (!v && advanced) { setAdvanced(false); AsyncStorage.setItem(K.advanced, '0'); }
+                }}
+                  trackColor={{ false: C.trackOff, true: C.trackOn }} thumbColor={C.thumb} />
+              </View>
+              <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 8 }]}>
+                {webServer
+                  ? 'Anyone on the network can open this server in a browser (the PIN still applies).'
+                  : 'Browsers get nothing — only the VibeSDR app can connect.'}
+              </Text>
+            </View>
+
+
+            {/* ★★★ THE OWNER'S STANDING MESSAGE — the same field the Pi and the Mac carry, so a
+                phone server can say the same things: house rules, a donation link, or an
+                explanation of behaviour that looks wrong and is not.
+                ★★ NOT the temporary maintenance notice, which expires and can be dismissed. This
+                   one stays up and sits on the landing screen before anybody connects. */}
+            <Text style={[styles.section, { color: C.section, fontFamily: F }]}>LANDING SCREEN MESSAGE</Text>
+            <View style={[styles.card, { borderColor: C.border }]}>
+              <TextInput value={landingMsg} onChangeText={setLandingMsg}
+                placeholder="e.g. Shared receiver — please retune before you leave" multiline
+                placeholderTextColor={C.placeholderDim} maxLength={500}
+                style={[styles.input, { color: C.text, fontFamily: F, borderColor: C.border,
+                                        minHeight: 74, textAlignVertical: 'top' }]} />
+              <View style={[styles.rowBetween, { marginTop: 8, gap: 8 }]}>
+                <TextInput value={landingUrl} onChangeText={setLandingUrl}
+                  placeholder="https://… (optional link)" placeholderTextColor={C.placeholderDim}
+                  autoCapitalize="none" keyboardType="url"
+                  style={[styles.input, { flex: 1, color: C.text, fontFamily: F, borderColor: C.border }]} />
+              </View>
+              <TextInput value={landingLbl} onChangeText={setLandingLbl}
+                placeholder="Link text — e.g. Support this server" placeholderTextColor={C.placeholderDim}
+                maxLength={60}
+                style={[styles.input, { marginTop: 8, color: C.text, fontFamily: F, borderColor: C.border }]} />
+              <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 8 }]}>
+                Shown to everybody who opens this server, so nothing private here.
+                {'\n'}Only http:// and https:// links are kept — the server drops anything else.
+              </Text>
+            </View>
+
+            {/* ★★ EiBi: the shortwave schedule, fetched from eibispace.de and handed to the shim so
+                every client sees station names. It has always happened silently at start-up, which
+                meant nobody could tell "no schedule" from "the phone had no signal that day". */}
+            <Text style={[styles.section, { color: C.section, fontFamily: F }]}>SHORTWAVE SCHEDULE</Text>
+            <View style={[styles.card, { borderColor: C.border }]}>
+              <Text style={[styles.hint, { color: C.textDim, fontFamily: F }]}>
+                {eibiMsg || 'The EiBi schedule names shortwave stations for every client. Downloaded '
+                          + 'automatically when the server starts; refresh it here if you want the '
+                          + 'newest season now.'}
+              </Text>
+              <TouchableOpacity onPress={onRefreshEibi} disabled={eibiBusy}
+                style={[styles.regen, { borderColor: C.border, marginTop: 10, alignItems: 'center',
+                                        opacity: eibiBusy ? 0.5 : 1 }]}>
+                <Text style={{ color: C.key, fontFamily: F, fontSize: 13 }}>
+                  {eibiBusy ? 'DOWNLOADING…' : 'DOWNLOAD NOW'}
+                </Text>
+              </TouchableOpacity>
+            </View>
+
+            {/* ★★★ SDR DISPLAY NAME — the same card, the same words, as the Linux setup page (5.6.75),
+                just above the Simple/Advanced toggle (Stuart, 2026-09-28). Kiko's S8 listed its radio
+                as "Realtek RTL2838UHIDIR" in the directory with no way to change it. Display only:
+                nothing is written to the hardware, and blank is exactly today's name. */}
+            <Text style={[styles.section, { color: C.section, fontFamily: F }]}>SDR DISPLAY NAME</Text>
+            <View style={[styles.card, { borderColor: C.border }]}>
+              <Text style={[styles.hint, { color: C.textDim, fontFamily: F }]}>
+                Changes the displayed name of this SDR in the server and directory listings. This makes
+                no changes to the hardware, and if left clear the default name obtained from the USB
+                port will be used.
+              </Text>
+              <TextInput value={radioLabel} maxLength={60} autoCorrect={false}
+                onChangeText={(v) => { setRadioLabel(v); AsyncStorage.setItem(K.radioLabel, v); }}
+                placeholder="Default: the name obtained from the USB port" placeholderTextColor={C.placeholder}
+                style={[styles.input, { marginTop: 8, color: C.text, fontFamily: F, borderColor: C.border }]} />
+            </View>
+
+            <Text style={[styles.section, { color: C.section, fontFamily: F }]}>MODE</Text>
+            <View style={{ flexDirection: 'row', gap: 8 }}>
+              {([false, true] as const).map(v => (
+                <TouchableOpacity key={String(v)} disabled={v && !webServer}
+                  onPress={() => { setAdvanced(v);
+                                   AsyncStorage.setItem(K.advanced, v ? '1' : '0'); }}
+                  style={[styles.card, { flex: 1, borderColor: advanced === v ? C.keySelBorder : C.border,
+                                         backgroundColor: advanced === v ? C.keySelBg : 'transparent',
+                                         // ★ Greyed, not hidden: an option that vanishes leaves the
+                                         //   owner wondering whether it ever existed.
+                                         opacity: (v && !webServer) ? 0.4 : 1 }]}>
+                  <Text style={{ color: advanced === v ? C.keySel : C.key, fontFamily: F, fontSize: 14 }}>
+                    {v ? 'Advanced' : 'Simple'}
+                  </Text>
+                  <Text style={[styles.hint, { color: advanced === v ? C.textOnSel : C.textDim, fontFamily: F, marginTop: 4 }]}>
+                    {v ? 'Shared, managed, public' : 'Plug in and share'}
+                  </Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+            <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 6 }]}>
+              {!webServer
+                ? 'Advanced needs the web client: the admin page — the connection log, '
+                  + 'per-address monitoring and banning — is served to a browser, so with the '
+                  + 'web client off there is no way to reach any of it. Turn it back on to choose '
+                  + 'Advanced.'
+                : advanced
+                ? 'Adds shared listening, tuning and gain limits, and the admin page — '
+                  + 'per-address monitoring, banning and a connection log, reachable from a browser '
+                  + 'wherever you are. An admin password is REQUIRED: that page can ban people and '
+                  + 'change your radio.'
+                : 'One listener at a time with the whole radio, and nothing to decide beyond the '
+                  + 'settings above. Choose Advanced to share it between several people, or to '
+                  + 'limit where they may tune.'}
+            </Text>
+
+
+            {/* ─── RADIO SETTINGS ────────────────────────────────────────────────────────────
+                ★★ The group heading matters as much as the contents: this screen was eighteen
+                   sections in one scroll with nothing to say which belonged to the SERVER and
+                   which to the RADIO in front of it. */}
+            <Text style={[styles.section, { color: C.heading, fontFamily: F, marginTop: 22 }]}>
+              RADIO SETTINGS
+            </Text>
+
+            {/* ★★★ IN ADVANCED, THIS QUESTION COMES FIRST BECAUSE IT DECIDES THE REST. A shared
+                radio has a locked range and a listener count; a single-user one has neither and
+                gets the allow/block lists instead. Asked last, as the web page once did, the
+                owner answers questions the next answer makes irrelevant. */}
+            {advanced && (<>
+              <Text style={[styles.section, { color: C.section, fontFamily: F }]}>HOW WILL IT BE USED?</Text>
+              <View style={{ flexDirection: 'row', gap: 8 }}>
+                {/* ★★★ NAMED FOR WHAT ACTUALLY DIFFERS: whether the centre is pinned, and so
+                    whether listeners share one dial or each get their own VFO. The old names
+                    described a USER COUNT, which is the separate question below — and that made
+                    the multi-listener UNLOCKED receiver (the FM-DX one) look like a third mode it
+                    never was (Stuart, 2026-08-20). Same words as the browser's setup page. */}
+                {([['single', 'Unlocked radio — one dial', 'It really retunes; 1 or many listeners'],
+                   ['locked', 'Locked centre — own VFOs', 'You set the window, they tune inside it']] as const)
+                  .map(([v, title, sub]) => (
+                  <TouchableOpacity key={v}
+                    onPress={() => { setRadioUse(v); AsyncStorage.setItem(K.radioUse, v); }}
+                    style={[styles.card, { flex: 1, borderColor: radioUse === v ? C.keySelBorder : C.border,
+                                           backgroundColor: radioUse === v ? C.keySelBg : 'transparent' }]}>
+                    <Text style={{ color: radioUse === v ? C.keySel : C.key, fontFamily: F, fontSize: 13 }}>
+                      {title}
+                    </Text>
+                    <Text style={[styles.hint, { color: radioUse === v ? C.textOnSel : C.textDim, fontFamily: F, marginTop: 4 }]}>{sub}</Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+            </>)}
+
+            {/* ★★ WHERE A LISTENER LANDS — not hardware, so it applies to either radio. Same name
+                as the macOS settings window uses, so an owner who runs both meets one idea once. */}
+            {radioUse === 'locked' && centreBlock}
+            {radioUse === 'locked' && rateBlock}
+            <Text style={[styles.section, { color: C.section, fontFamily: F }]}>WHERE LISTENERS START</Text>
+            {/* ★★★ A DAB STATION AS THE LANDING — Stuart's words, 2026-09-28: "just above the entry for
+                frequency and demod selector have a use DAB station as landing station? tap yes and then
+                a block selector pops up and you choose a block … then next to that a quick station
+                scan and then a selection box for the station". Only on a radio that can do DAB. */}
+            {dabLandOffered && (
+              <View style={[styles.card, { borderColor: dabLandOn ? C.keySelBorder : C.border, marginBottom: 8 }]}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <Text style={{ color: C.text, fontFamily: F, fontSize: 13, flex: 1 }}>
+                    Use a DAB station as the landing station?
+                  </Text>
+                  <Switch value={dabLandOn}
+                    onValueChange={(v) => {
+                      setDabScanMsg(''); setDabLandNote('');
+                      if (!v) { setDabLanding(-1, 0, ''); return; }
+                      const i12b = dabBlocks.findIndex((b) => b.name === '12B');
+                      setDabLanding(i12b >= 0 ? i12b : 0, 0, '');
+                    }} />
+                </View>
+                {dabLandOn && (<>
+                  <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 10 }]}>Block</Text>
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
+                    {dabBlocks.map((b, i) => (
+                      <TouchableOpacity key={b.name}
+                        onPress={() => { if (i !== landingDabCh) { setDabLanding(i, 0, ''); setDabScanMsg(''); } }}
+                        style={{ paddingVertical: 6, paddingHorizontal: 9, borderRadius: 6, borderWidth: 1,
+                                 borderColor: i === landingDabCh ? C.keySelBorder : C.border,
+                                 backgroundColor: i === landingDabCh ? C.keySelBg : 'transparent' }}>
+                        <Text style={{ color: i === landingDabCh ? C.keySel : C.keyQuiet, fontFamily: F, fontSize: 12 }}>
+                          {b.name}
+                        </Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                  <TouchableOpacity onPress={() => { void runDabScan(); }} disabled={dabScanBusy}
+                    style={[styles.regen, { borderColor: C.border, marginTop: 10, alignItems: 'center',
+                                            opacity: dabScanBusy ? 0.5 : 1 }]}>
+                    <Text style={{ color: C.key, fontFamily: F, fontSize: 13 }}>
+                      {dabScanBusy ? `SCANNING ${dabBlocks[landingDabCh]?.name ?? ''}… ${dabScanSecs} s`
+                                   : `QUICK STATION SCAN — ${dabBlocks[landingDabCh]?.name ?? ''}`}
+                    </Text>
+                  </TouchableOpacity>
+                  <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 6 }]}>
+                    {dabScanBusy
+                      ? (dabScanStage ? `${dabScanStage.charAt(0).toUpperCase()}${dabScanStage.slice(1)}\u2026 ` : '')
+                        + 'The radio is started for the scan, locks onto the multiplex in a few seconds, then '
+                        // ★★ The number shown is the number ENFORCED — see DAB_SCAN_LIMIT_S (2026-10-06).
+                        + `the station names arrive. Gives up after ${DAB_SCAN_LIMIT_S} s.`
+                      : dabScanMsg || 'Tunes the radio to this block for a few seconds and lists its stations.'}
+                  </Text>
+                  <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 10 }]}>Station</Text>
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
+                    {[{ sid: 0, label: 'No station — listeners choose from the list' },
+                      ...(landingDabSid > 0 && !(dabStations[landingDabCh] || []).some((x) => x.sid === landingDabSid)
+                          ? [{ sid: landingDabSid, label: landingDabSvc || `Service ${landingDabSid.toString(16).toUpperCase()}` }]
+                          : []),
+                      ...(dabStations[landingDabCh] || [])].map((st) => (
+                      <TouchableOpacity key={st.sid}
+                        onPress={() => setDabLanding(landingDabCh, st.sid, st.sid > 0 ? st.label : '')}
+                        style={{ paddingVertical: 6, paddingHorizontal: 10, borderRadius: 6, borderWidth: 1,
+                                 borderColor: st.sid === landingDabSid ? C.selected : C.border,
+                                 backgroundColor: st.sid === landingDabSid ? C.selectedBg : 'transparent' }}>
+                        <Text style={{ color: st.sid === landingDabSid ? C.selected : C.keyQuiet, fontFamily: F, fontSize: 12 }}>
+                          {st.label}
+                        </Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                  <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 8 }]}>
+                    A new listener is put straight onto this station. DAB takes a few seconds to lock
+                    onto a multiplex, so they hear it shortly after they arrive. Where several people
+                    share one dial it keeps whatever it was left on, but after the server restarts
+                    the first listener always starts here.
+                  </Text>
+                </>)}
+              </View>
+            )}
+            {!!dabLandNote && (
+              <Text style={[styles.hint, { color: C.warn, fontFamily: F, marginBottom: 8 }]}>{dabLandNote}</Text>
+            )}
+            {!dabLandOffered && landingDabCh >= 0 && !dabBlockedNow(blockedModes) && (
+              <Text style={[styles.hint, { color: C.warn, fontFamily: F, marginBottom: 8 }]}>
+                {`This radio cannot reach DAB with these settings, so its DAB landing station will not be used \u2014 listeners will start on ${plainLandingWords()} instead.`}
+              </Text>
+            )}
+            {dabLandOn && (
+              <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginBottom: 6 }]}>
+                If the DAB station cannot be opened, listeners start here instead:
+              </Text>
+            )}
+            <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center', opacity: dabLandOn ? 0.55 : 1 }}>
+              <TextInput value={landingHz ? String(Math.round(landingHz / 1000)) : ''}
+                onChangeText={(v) => { const hz = Math.round((Number(v.replace(/[^0-9.]/g, '')) || 0) * 1000);
+                                       setLandingHz(hz); AsyncStorage.setItem(K.landingHz, String(hz)); }}
+                placeholder="kHz — blank leaves it to the server" placeholderTextColor={C.placeholder}
+                keyboardType="numeric"
+                style={[styles.input, { color: C.text, borderColor: C.border, fontFamily: F, flex: 1 }]} />
+            </View>
+            <View style={{ flexDirection: 'row', gap: 8, marginTop: 8, flexWrap: 'wrap', opacity: dabLandOn ? 0.55 : 1 }}>
+              {(['wfm', 'nfm', 'am', 'usb', 'lsb'] as const).map(m => (
+                <TouchableOpacity key={m}
+                  onPress={() => { setLandingMode(m); AsyncStorage.setItem(K.landingMode, m); }}
+                  style={[styles.card, { borderColor: landingMode === m ? C.keySelBorder : C.border,
+                                         backgroundColor: landingMode === m ? C.keySelBg : 'transparent',
+                                         paddingVertical: 8, paddingHorizontal: 12 }]}>
+                  <Text style={{ color: landingMode === m ? C.keySel : C.keyQuiet, fontFamily: F, fontSize: 12 }}>
+                    {m.toUpperCase()}
+                  </Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+            <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 6 }]}>
+              Where a listener is tuned when they first open the page. Their browser remembers where
+              they were after that, so this mostly affects first-time visitors.
+            </Text>
+
+            {isRtl ? (<>
+            {/* ★★★ THE GAIN THE RADIO STARTS AT, and returns to when the last listener leaves.
+                It was buried in Advanced beside the gain LIMITS, which is a different idea —
+                limits are what a listener may not exceed, this is where the radio sits by default.
+                Simple mode needs it more than Advanced does: set it here and the receiver is right
+                the moment it goes live, with no client attached to fix it afterwards.
+                ★ One control, one value — it was not duplicated into Advanced, because two fields
+                  writing one setting is how they end up disagreeing. */}
+            {/* ★★★ A SLIDER, NOT A TYPING BOX. Tuner gain is not a continuous number — an R820T
+                offers 29 fixed steps and nothing between them — so a text field invites a value
+                the radio cannot take and then silently snaps it somewhere else. The same mistake
+                was made on the Pi's setup page and fixed there for the same reason (Stuart,
+                2026-08-17: "we had this issue before on the Pi").
+                ★★ GainSlider is the control the hardware panel already uses: it snaps to the
+                   supported list, shows the value, and owns the AUTO position — so the server
+                   screen and the listener's panel behave identically rather than being two
+                   different ideas of the same setting. */}
+            <GainSlider ink={tokens ? gainSliderInk(tokens) : undefined}
+              gains={RTL_GAINS}
+              gainTenthDb={restGain < 0 ? 157 : restGain}
+              auto={restGain < 0}
+              onAuto={(a) => { const v = a ? -1 : 157;
+                               setRestGain(v); AsyncStorage.setItem(K.restGain, String(v)); }}
+              onGain={(t) => { setRestGain(t); AsyncStorage.setItem(K.restGain, String(t)); }}
+              modeButtons={false}
+              label="STARTING GAIN" />
+            <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 6 }]}>
+              {rtlAgc
+                ? 'Where the AGC starts. It moves up and down from here as the band demands.'
+                : 'Where the radio sits before anyone connects, and where it returns when they leave — '
+                  + 'so somebody who winds it up does not leave it up for the next person.'}
+            </Text>
+
+            {/* ★★★ ONE SLIDER, TWO MEANINGS — Stuart, 2026-08-21: "the current return to/starting
+                gain slider applies in manual mode and with overload protection on it raises and
+                lowers to the gain a listener sets at the time, in AGC mode that same slider just
+                becomes the starting gain and the AGC will either increase or decrease as it sees
+                fit." So the slider above never moves; only what it MEANS changes, and the hint
+                changes with it.
+                ★★ The dongle is the only radio that needs any of this: the Airspy HF+ and the
+                   SDRplay have their own AGC and their own lock. */}
+
+            <View style={[styles.rowBetween, { marginTop: 12 }]}>
+              <Text style={[styles.value, { color: C.text, fontFamily: F, flex: 1, paddingRight: 12 }]}>
+                VibeAGC
+              </Text>
+              <Switch value={rtlAgc} onValueChange={setRtlAgc}
+                trackColor={{ false: C.trackOff, true: C.trackOn }} thumbColor={C.thumb} />
+            </View>
+            <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 6 }]}>
+              VibeAGC — VibeSDR's own AGC for RTL-SDR. Lets the radio use its whole gain range, starting
+              from the figure above: it measures how close the signal is to overloading the
+              converter and moves the tuner a step at a time.{'\n\n'}
+              This is NOT the dongle's built-in AGC — that one is unreliable and known broken on
+              the RTL-SDR Blog v4, and VibeServer never uses it. Anything you have read about RTL
+              automatic gain being no good is about the hardware one, not this.
+            </Text>
+
+            {/* ★★★ THE LOCK BELONGS UNDER THE THING IT LOCKS. It lived in GAIN LIMITS, in Advanced,
+                which is a different subject entirely — an owner who had just switched the AGC on
+                had no reason to look there, and the two settings only make sense read together.
+                Stuart, 2026-08-21: "it should be on with the ability to lock it on underneath it."
+                ★★ It only means anything while the AGC is ON, so it is disabled and dimmed when it
+                   is off rather than offered as a switch that governs nothing — the same rule as
+                   everywhere else here. */}
+            <View style={[styles.rowBetween, { marginTop: 12, opacity: rtlAgc ? 1 : 0.4 }]}>
+              <Text style={[styles.value, { color: C.text, fontFamily: F, flex: 1, paddingRight: 12 }]}>
+                Lock VibeAGC on
+              </Text>
+              <Switch value={agcLock && rtlAgc} disabled={!rtlAgc}
+                onValueChange={(v) => { setAgcLock(v); AsyncStorage.setItem(K.agcLock, v ? '1' : '0'); }}
+                trackColor={{ false: C.trackOff, true: C.trackOn }} thumbColor={C.thumb} />
+            </View>
+            {/* ★★ THE OTHER SETTING AN OWNER SETS ONCE AND EXPECTS TO STAY SET, and the phone's
+                   half of the web setup page's "IF filter follows the zoom" — the two GUIs are
+                   meant to offer the same things (see memory/android_server_gui_parity). RTL only:
+                   the R820T has a real IF filter and the other radios have nothing like it. */}
+            <View style={[styles.rowBetween, { marginTop: 12 }]}>
+              <Text style={[styles.value, { color: C.text, fontFamily: F, flex: 1, paddingRight: 12 }]}>
+                IF filter follows the zoom
+              </Text>
+              <Switch value={tunerBwAuto}
+                onValueChange={(v) => { setTunerBwAuto(v); AsyncStorage.setItem(K.tunerBwAuto, v ? '1' : '0'); }}
+                trackColor={{ false: C.trackOff, true: C.trackOn }} thumbColor={C.thumb} />
+            </View>
+            <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 6 }]}>
+              The tuner has a real IF filter, and it is the only selectivity ahead of the mixer.
+              Narrowing it as somebody zooms into a station keeps strong neighbours out of the
+              front end, where cross-modulation is made — it widens again automatically when they
+              zoom out. Only for a free-tuning receiver: on a locked-frequency one you choose
+              selectivity with the sample rate instead, once, at setup.
+            </Text>
+            {/* ★★ THE FRONT END — the same controls the browser setup page has (parity pass,
+                   2026-09-17). Direct sampling and ppm are RTL things; a converter can sit in front
+                   of any radio. Wording follows the setup page so the two GUIs read as one server. */}
+            {isRtl && (<>
+              <Text style={[styles.section, { color: C.section, fontFamily: F, marginTop: 16 }]}>DIRECT SAMPLING (HF)</Text>
+              <View style={[styles.rowBetween, { marginTop: 8 }]}>
+                <Text style={[styles.value, { color: C.text, fontFamily: F, flex: 1, paddingRight: 12 }]}>
+                  Automatic Direct Sampling for HF
+                </Text>
+                <Switch value={autoDs}
+                  onValueChange={(v) => { setAutoDs(v); AsyncStorage.setItem(K.autoDs, v ? '1' : '0'); }}
+                  trackColor={{ false: C.trackOff, true: C.trackOn }} thumbColor={C.thumb} />
+              </View>
+              {autoDs && (
+                <TextInput value={autoDsMhz} onChangeText={(t) => { setAutoDsMhz(t); AsyncStorage.setItem(K.autoDsMhz, t); }}
+                  placeholder="Switch below (MHz) — 24" placeholderTextColor={C.placeholderDim} keyboardType="numeric"
+                  style={[styles.input, { color: C.text, fontFamily: F, borderColor: C.border, marginTop: 8 }]} />
+              )}
+              <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 6 }]}>
+                Below the switch-over the tuner is bypassed and the ADC samples HF directly (Q branch);
+                above it the tuner is back. An RTL-SDR Blog V4 has its own up-converter and hears HF
+                through the tuner with gain control, so it does not need this. Or pick a fixed branch:
+              </Text>
+              <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
+                {(['off', 'i', 'q'] as const).map((m) => (
+                  <TouchableOpacity key={m} onPress={() => { setDirectSampling(m); AsyncStorage.setItem(K.directSampling, m); }}
+                    style={[styles.chip, { borderColor: directSampling === m ? C.keyBorderAct : C.border }]}>
+                    <Text style={{ color: directSampling === m ? C.keyAct : C.keyQuiet, fontFamily: F, fontSize: 12 }}>
+                      {m === 'off' ? 'Leave alone' : m === 'i' ? 'I branch' : 'Q branch'}
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+              <Text style={[styles.section, { color: C.section, fontFamily: F, marginTop: 16 }]}>FREQUENCY CORRECTION</Text>
+              <TextInput value={ppm} onChangeText={(t) => { setPpm(t); AsyncStorage.setItem(K.ppm, t); }}
+                placeholder="ppm — 0 for a TCXO dongle" placeholderTextColor={C.placeholderDim} keyboardType="numbers-and-punctuation"
+                style={[styles.input, { color: C.text, fontFamily: F, borderColor: C.border, marginTop: 8 }]} />
+            </>)}
+            {hasHwSetup && (<>
+              <Text style={[styles.section, { color: C.section, fontFamily: F, marginTop: 16 }]}>CONVERTER IN FRONT OF THE RADIO</Text>
+              <TextInput value={convOffsetMhz} onChangeText={(t) => { setConvOffsetMhz(t); AsyncStorage.setItem(K.convOffsetMhz, t); }}
+                placeholder="Offset (MHz) — e.g. 125 for an HF up-converter; blank = none" placeholderTextColor={C.placeholderDim} keyboardType="numbers-and-punctuation"
+                style={[styles.input, { color: C.text, fontFamily: F, borderColor: C.border, marginTop: 8 }]} />
+              <View style={{ flexDirection: 'row', gap: 8 }}>
+                <TextInput value={convLoMhz} onChangeText={(t) => { setConvLoMhz(t); AsyncStorage.setItem(K.convLoMhz, t); }}
+                  placeholder="Passes from (MHz)" placeholderTextColor={C.placeholderDim} keyboardType="numeric"
+                  style={[styles.input, { color: C.text, fontFamily: F, borderColor: C.border, marginTop: 8, flex: 1 }]} />
+                <TextInput value={convHiMhz} onChangeText={(t) => { setConvHiMhz(t); AsyncStorage.setItem(K.convHiMhz, t); }}
+                  placeholder="to (MHz)" placeholderTextColor={C.placeholderDim} keyboardType="numeric"
+                  style={[styles.input, { color: C.text, fontFamily: F, borderColor: C.border, marginTop: 8, flex: 1 }]} />
+              </View>
+              <View style={[styles.rowBetween, { marginTop: 8 }]}>
+                <Text style={[styles.value, { color: C.text, fontFamily: F, flex: 1, paddingRight: 12 }]}>
+                  This is a down-converter (an LNB or transverter block)
+                </Text>
+                <Switch value={convDown}
+                  onValueChange={(v) => { setConvDown(v); AsyncStorage.setItem(K.convDown, v ? '1' : '0'); }}
+                  trackColor={{ false: C.trackOff, true: C.trackOn }} thumbColor={C.thumb} />
+              </View>
+              <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 6 }]}>
+                The dial then shows the real frequency and the converter's range is what listeners can tune.
+                A converter and automatic direct sampling are two different ways to reach HF and will fight — use one.
+              </Text>
+            </>)}
+            <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 6 }]}>
+              {rtlAgc
+                ? 'Listeners get the AGC already on and can leave it on, but cannot switch it off '
+                  + '— the same promise the SDRplay and Airspy locks have always kept. Without '
+                  + 'this, any listener can turn it off and set their own gain, which on a shared '
+                  + 'receiver changes it for everybody.'
+                : 'Turn the AGC on above to lock it.'}
+            </Text>
+            </>) : (
+              <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 12 }]}>
+                {isAhf
+                  ? 'The Airspy HF+ sets its own gain and its AGC stays on, so there is no starting '
+                    + 'gain to choose and nothing to lock. It has no tuner IF filter either — '
+                    + 'selectivity comes from the sample rate.'
+                  /* ★ The R2 / Mini fell through to the HackRF's sentence below — "else means
+                   *   dongle", in prose. Its gain is its own, and lives in the hardware panel. */
+                  : radio?.driver === 'airspy'
+                  ? 'The Airspy R2 / Mini sets its gain from the hardware panel: Linear or Sensitive '
+                    + 'move one preset position (0–21) along that curve, and Free sets the LNA, mixer '
+                    + 'and VGA by hand with the radio\'s own AGC on the first two. VibeAGC is for '
+                    + 'RTL-SDR only, and there is no tuner IF filter to follow the zoom.'
+                  : 'The HackRF has no AGC at all — its gain is two manual stages (LNA and VGA) that '
+                    + 'a listener sets from the hardware panel, so there is no starting gain, no '
+                    + 'AGC to lock, and no tuner IF filter to follow the zoom.'}
+              </Text>
+            )}
+
+            {radioUse !== 'locked' && rateBlock}
+
+            {/* ★★★ HARDWARE, AND ONLY WHERE THERE IS ANY. See isAhf: the HF+ has no rate to choose,
+                no bias-T and a locked AGC, so it gets a sentence instead of a panel of dead
+                switches. */}
+            {hasHwSetup ? (<>
+              <Text style={[styles.section, { color: C.section, fontFamily: F }]}>BIAS-T</Text>
+              <TouchableOpacity onPress={() => { const v = !biasT; setBiasT(v);
+                                                 AsyncStorage.setItem(K.biasT, v ? '1' : '0'); }}
+                style={[styles.card, { borderColor: biasT ? C.keySelBorder : C.border,
+                                       backgroundColor: biasT ? C.keySelBg : 'transparent' }]}>
+                <Text style={{ color: biasT ? C.keySel : C.key, fontFamily: F, fontSize: 14 }}>
+                  {biasT ? 'ON — DC on the feedline' : 'OFF'}
+                </Text>
+              </TouchableOpacity>
+              <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 6 }]}>
+                Powers an antenna amplifier or an active loop. Leave it off for anything else — DC
+                into the wrong antenna can damage it.
+              </Text>
+            </>) : (
+              <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 6 }]}>
+                The Airspy HF+ has nothing to set up here — one fixed sample rate, no bias-T, and
+                its AGC stays on.
+              </Text>
+            )}
+
+            {/* ★★ TIME LIMIT — only earns its place on a PUBLIC receiver. */}
+            <Text style={[styles.section, { color: C.section, fontFamily: F }]}>TIME LIMIT PER LISTENER</Text>
+            {([[0, 'Unlimited'], [15, '15 minutes'], [30, '30 minutes'],
+               [60, '1 hour'], [120, '2 hours']] as const).map(([v, label]) => (
+              <OptRow key={v} C={C} F={F} active={limitMin === v} label={label}
+                onPress={() => { setLimitMin(v); AsyncStorage.setItem(K.limitMin, String(v));
+                                 if (runningRef.current) setVibeServerSessionLimit(v); }} />
+            ))}
+            <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 6 }]}>
+              For a receiver you have put on the internet. This server serves ONE listener at a
+              time, so without a limit the first person to connect can hold it all evening and
+              everyone else just sees IN USE.{'\n\n'}
+              A listener is warned at two minutes and again at thirty seconds, then disconnected
+              with an explanation. Their address is then held off for two minutes — otherwise
+              their client would simply reconnect and carry on, and the limit would achieve
+              nothing.{'\n\n'}
+              You are not affected: listening on this device is exempt, and so is any session
+              unlocked with the admin password. Leave it Unlimited for a private receiver.
+            </Text>
+
+            {/* ★★ WHAT THE LIMIT MEANS. Offered in BOTH modes, because a private receiver with a
+                limit wants the same choice: soft turns the number into a guarantee rather than a
+                deadline — you keep the radio past it until somebody else wants it, then get a few
+                seconds' notice. Hard is what a limit has always meant here and stays the default. */}
+            {limitMin > 0 && (
+              <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
+                {([false, true] as const).map(v => (
+                  <TouchableOpacity key={String(v)} onPress={() => setLimitSoft(v)}
+                    style={[styles.card, { flex: 1, borderColor: limitSoft === v ? C.keySelBorder : C.border,
+                                           backgroundColor: limitSoft === v ? C.keySelBg : 'transparent' }]}>
+                    <Text style={{ color: limitSoft === v ? C.keySel : C.key, fontFamily: F, fontSize: 13 }}>
+                      {v ? 'Soft limit' : 'Hard limit'}
+                    </Text>
+                    <Text style={[styles.hint, { color: limitSoft === v ? C.textOnSel : C.textDim, fontFamily: F, marginTop: 4 }]}>
+                      {v ? 'Kept until somebody else wants it' : 'Disconnected at the limit'}
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+            )}
+
+            {/* ★★★ WHAT IS BOLTED TO THIS RADIO — ADVANCED ONLY. It exists to set a stranger's
+                expectations on a landing page they are choosing from, and a Simple server is one
+                person sharing a receiver with people who already know what is on the end of it
+                (Stuart, 2026-08-19: "remove the antenna details as its not really needed in simple
+                mode"). Same reasoning as everything else Advanced adds: it is about being read by
+                somebody who has never seen your receiver. */}
+            {advanced && (<>
+            <Text style={[styles.section, { color: C.section, fontFamily: F }]}>ANTENNA</Text>
+            {/* ★★ An external antenna switch, above the aerial's own details (Stuart's design, 2026-10-09). */}
+            {(ANT_SWITCH_SETUP || antSwitchSaved.current) && <AntennaSwitchSetup value={antSwitch} onChange={setAntSwitch} C={C} F={F} />}
+            <TextInput value={antenna} onChangeText={setAntenna}
+              placeholder="e.g. Discone in the loft, good to 300 MHz"
+              placeholderTextColor={C.placeholderDim} maxLength={120}
+              style={[styles.input, { color: C.text, fontFamily: F, borderColor: C.border }]} />
+            <View style={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
+              {ANT_ICONS.map(a => (
+                <TouchableOpacity key={a.key} onPress={() => setAntennaIcon(antennaIcon === a.key ? '' : a.key)}
+                  style={[styles.card, { borderColor: antennaIcon === a.key ? C.keySelBorder : C.border,
+                                         backgroundColor: antennaIcon === a.key ? C.keySelBg : 'transparent',
+                                         paddingHorizontal: 12, paddingVertical: 8 }]}>
+                  <Text style={{ color: antennaIcon === a.key ? C.keySel : C.key, fontFamily: F, fontSize: 12 }}>
+                    {a.label}
+                  </Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+            <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 6 }]}>
+              Shown to everybody who visits, so keep it about the aerial — not about where you
+              live. Tap a picture again to choose none; a radio without one simply shows the
+              description.
+            </Text>
+            {/* ★★ What it covers and which filters are fitted (Stuart, 2026-10-09: "no option to say it has an FM filter"). */}
+            <AntennaBandsEditor ranges={antRanges} filters={antFilters} C={C} F={F}
+              onChange={(r, f) => { setAntRanges(r); setAntFilters(f); }} />
+            </>)}
+
+            {/* ★★★ POWER DOWN WHEN NOBODY IS LISTENING — ON by default, and it never lets the
+                dongle go. The capture parks so the phone stops burning power on a radio nobody is
+                hearing; the device stays CLAIMED, so it starts again instantly.
+                ★★ NOT the Linux "release when idle", which hands the dongle to another program:
+                   Android's permission model means nothing else can pick it up anyway, so
+                   releasing would cost the restart and buy nothing (Stuart, 2026-08-19). */}
+            {/* ★★★ START WHEN POWER RETURNS — BACK, BUT ONLY WHERE ANDROID MAY ALLOW IT (2026-10-03). Removed on
+                2026-09-28 because modern Android refuses the radio to anything started at boot (the Sony, the
+                XCover). Android 5.0–7.0 with no lock screen gives it back (Kiko's Moto G), so the switch shows
+                there only; everywhere else the line below says what actually happens. Wording: Stuart's, tidied. */}
+            {startOnPowerSupported ? (<>
+              <Text style={[styles.section, { color: C.section, fontFamily: F }]}>WHEN POWER RETURNS</Text>
+              <View style={[styles.card, { borderColor: C.border }]}>
+                <View style={styles.rowBetween}>
+                  <Text style={[styles.value, { color: C.text, fontFamily: F, flex: 1, paddingRight: 12 }]}>
+                    Start automatically when power returns
+                  </Text>
+                  <Switch value={startOnPower} onValueChange={setStartOnPower}
+                    trackColor={{ false: C.trackOff, true: C.trackOn }} thumbColor={C.thumb} />
+                </View>
+                <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 8 }]}>
+                  This Android version should let the radio work again after a restart, but that isn't confirmed
+                  on every phone. Leaving it on can't break anything — if Android still blocks the radio, just
+                  start the server by hand.
+                </Text>
+              </View>
+            </>) : (
+            <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 14 }]}>
+              After this {isTv ? 'TV' : 'device'} restarts, open this app and press Start: Android does not
+              let an app take a USB radio by itself while the {isTv ? 'TV' : 'device'} is starting up.
+            </Text>
+            )}
+            <Text style={[styles.section, { color: C.section, fontFamily: F }]}>WHEN NOBODY IS LISTENING</Text>
+            <View style={[styles.card, { borderColor: C.border }]}>
+              <View style={styles.rowBetween}>
+                <Text style={[styles.value, { color: C.text, fontFamily: F, flex: 1, paddingRight: 12 }]}>
+                  Power down the radio
+                </Text>
+                <Switch value={idleGrace > 0}
+                  onValueChange={(v) => { setIdleGrace(v ? 300 : 0); if (v) setSpectrogram(false); }}
+                  trackColor={{ false: C.trackOff, true: C.trackOn }} thumbColor={C.thumb} />
+              </View>
+              <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 8 }]}>
+                {idleGrace > 0
+                  /* ★ WHAT IT REALLY DOES (2026-10-05, Kiko asked why Lite "never powers down the dongle"): parking stops
+                   *  the PROCESSING — nearly all the CPU and battery — but every radio keeps streaming and the samples are
+                   *  dropped (pauseCaptureIdle: stopping a stream is what crashed libusb and froze RSPs). "Draws much less
+                   *  power" read as the dongle switching off, which it never does. */
+                  ? 'After five minutes with nobody connected the server stops processing the radio, '
+                    + 'so this device does far less work. The radio itself stays plugged in and '
+                    + 'powered, so the next listener starts it again immediately.'
+                  : 'The radio keeps capturing whether or not anybody is listening — warmer device, '
+                    + 'flatter battery, and the only way to draw the 24-hour spectrogram.'}
+              </Text>
+            </View>
+
+            {/* ★★★ KEEP RADIO ALIVE (2026-10-06). Stuart's idea and his wording — "use if USB ports go into powersave
+                mode when no traffic detected" — after the Sony dropped its dongle in standby and the five-minute rule
+                stopped the server six seconds before the radio came back. Android only, like this whole screen.
+                ★ It does not contradict "Power down the radio" above: on Android parking never stops the stream
+                  (that card already says the radio stays powered), so both can be on — the processing rests, the
+                  USB stays busy. What this changes is what happens when the radio GOES: wait for ever and take it
+                  straight back, instead of stopping after five minutes. And the battery floor parks, not releases. */}
+            <Text style={[styles.section, { color: C.section, fontFamily: F }]}>IF THE RADIO DROPS OUT</Text>
+            <View style={[styles.card, { borderColor: C.border }]}>
+              <View style={styles.rowBetween}>
+                <Text style={[styles.value, { color: C.text, fontFamily: F, flex: 1, paddingRight: 12 }]}>
+                  Keep radio alive
+                </Text>
+                <Switch value={keepAlive}
+                  onValueChange={(v) => {
+                    setKeepAlive(v); AsyncStorage.setItem(K.keepAlive, v ? '1' : '0');
+                    // ★ Applied to the running server too: a TV server runs for days (see setDabScanLabels).
+                    void setKeepRadioAlive(v);
+                  }}
+                  trackColor={{ false: C.trackOff, true: C.trackOn }} thumbColor={C.thumb} />
+              </View>
+              <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 8 }]}>
+                {'Use if this ' + (isTv ? 'TV' : 'device') + "'s USB ports power down when idle (TVs, TV boxes, some phones). "}
+                {keepAlive
+                  ? 'The radio is never let go while the server runs. If the ' + (isTv ? 'TV' : 'device')
+                    + ' drops it anyway, the server waits for it — however long it takes — and takes it straight back '
+                    + 'when it reappears. Applies straight away.'
+                  : 'Off: if the radio disappears for more than five minutes the server stops, and you press Start '
+                    + 'when you want it again. Applies straight away.'}
+              </Text>
+            </View>
+
+            {/* ★★ THE SPECTROGRAM AND THE POWER SAVER CANNOT BOTH BE ON, and the reason is
+                physical rather than a rule: a radio that stops capturing cannot picture a band it
+                is not listening to. Same on Linux. */}
+            {idleGrace === 0 && advanced && radioUse === 'locked' && (
+              <View style={[styles.card, { borderColor: C.border, marginTop: 10 }]}>
+                <View style={styles.rowBetween}>
+                  <Text style={[styles.value, { color: C.text, fontFamily: F, flex: 1, paddingRight: 12 }]}>
+                    Draw the 24-hour spectrogram
+                  </Text>
+                  <Switch value={spectrogram} onValueChange={setSpectrogram}
+                    trackColor={{ false: C.trackOff, true: C.trackOn }} thumbColor={C.thumb} />
+                </View>
+                <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 8 }]}>
+                  The landing page shows what this receiver has actually been hearing all day —
+                  which says more about whether it is worth connecting to than any description.
+                  Only possible while the radio keeps capturing.
+                </Text>
+              </View>
+            )}
+
+            {/* ★★★ THE ADVANCED SECTIONS. Everything from here down is applied to the radio this
+                app is already running — there is no second process and no second port. */}
+            {advanced && (
+              <>
+                {/* ★★★ THE LISTENER WHO WENT AWAY. Shared radios only — a one-at-a-time receiver
+                    has nobody to reclaim the slot for, which is why this sits inside `advanced`
+                    AND behind the listener count.
+                    ★★ It ASKS before it acts: "no interaction" is not "not listening", and
+                       somebody sitting on one frequency for an hour is the best listener there
+                       is. Watching a decoder counts as using the radio, so a weather-fax image is
+                       never interrupted. */}
+                {radioUse === 'locked' && (<>
+                <Text style={[styles.section, { color: C.section, fontFamily: F }]}>IDLE LISTENERS</Text>
+                <View style={[styles.card, { borderColor: C.border }]}>
+                  <View style={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap' }}>
+                    {[0, 15, 30, 60].map(n => (
+                      <TouchableOpacity key={n} onPress={() => setIdleKick(n)}
+                        style={[styles.card, { borderColor: idleKick === n ? C.keySelBorder : C.border,
+                                               backgroundColor: idleKick === n ? C.keySelBg : 'transparent',
+                                               paddingHorizontal: 14 }]}>
+                        <Text style={{ color: idleKick === n ? C.keySel : C.key, fontFamily: F, fontSize: 14 }}>
+                          {n === 0 ? 'Off' : `${n} min`}
+                        </Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                  <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 8 }]}>
+                    Release a listener who has stopped using the radio, so somebody else can have
+                    it. They are ASKED first — a "still listening?" prompt with a countdown, and
+                    anything they do answers it.{'\n\n'}
+                    Somebody watching a decoder is never interrupted: a weather-fax image takes ten
+                    minutes to draw and RTTY runs for hours.{'\n\n'}
+                    Fifteen minutes is the shortest offered — long enough to hear a block of music
+                    before the ad break. Off by default.
+                  </Text>
+                </View>
+                </>)}
+                {/* ★★★ THE BATTERY FLOOR. A phone on a solar panel at the allotment: on a grey day
+                    the battery drains under use, and a phone that shuts down flat does not come
+                    back without a hand on it. At the floor the server warns listeners (VTS at
+                    +10, +5 and at the floor), suspends every connection, releases the radio, and
+                    comes back 20 points higher (Stuart, 2026-09-17). */}
+                {/* ★ Not on a TV: it has no battery, whatever its battery service claims — a floor there could never fire. */}
+                {!isTv && (<>
+                <Text style={[styles.section, { color: C.section, fontFamily: F }]}>BATTERY</Text>
+                <View style={[styles.card, { borderColor: C.border }]}>
+                  <View style={{ flexDirection: 'row', gap: 8, flexWrap: 'wrap' }}>
+                    {[0, 10, 15, 20, 25, 30].map(n => (
+                      <TouchableOpacity key={n} onPress={() => setBatteryPauseAt(n)}
+                        style={[styles.card, { borderColor: batteryPauseAt === n ? C.keySelBorder : C.border,
+                                               backgroundColor: batteryPauseAt === n ? C.keySelBg : 'transparent',
+                                               paddingHorizontal: 14 }]}>
+                        <Text style={{ color: batteryPauseAt === n ? C.keySel : C.key, fontFamily: F, fontSize: 14 }}>
+                          {n === 0 ? 'Never' : `${n}%`}
+                        </Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                  <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 8 }]}>
+                    Suspend the server when the device's battery falls to this level, to stop it
+                    shutting down flat. Listeners are warned 10 and 5 points before, and told at
+                    the floor; every connection is then suspended and the radio {keepAlive
+                      ? 'parked — Keep radio alive is on, so it goes on streaming'
+                      : 'released'}. The
+                    server comes back on its own once the battery is {batteryPauseAt > 0 ? `${batteryPauseAt + 20}%` : '20 points higher'}.
+                    The level is shown on the admin page and beside this server in the directory.
+                  </Text>
+                </View>
+                </>)}
+
+                {/* ★★★ DECODERS AT ONCE (B6). Every listener on a locked range runs their OWN decoder on their
+                    OWN frequency now, so the device's CPU — not the listener count — is what limits
+                    them. The benchmark times each decoder here and sets this at first setup; the
+                    next decoder past it is refused with a message the listener sees. */}
+                {advanced && (<>
+                <Text style={[styles.section, { color: C.section, fontFamily: F }]}>DECODERS</Text>
+                <View style={[styles.card, { borderColor: C.border }]}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                    <Text style={{ color: C.textDim, fontFamily: F, fontSize: 12 }}>At once</Text>
+                    <TextInput
+                      value={decoderMax > 0 ? String(decoderMax) : ''}
+                      onChangeText={(t) => setDecoderMax(Math.max(0, Math.min(64, parseInt(t.replace(/[^0-9]/g, ''), 10) || 0)))}
+                      keyboardType="number-pad" placeholder="auto" placeholderTextColor={C.placeholderDim}
+                      style={[styles.input, { width: 64, textAlign: 'center', color: C.text, borderColor: C.border, fontFamily: F }]} />
+                    <TouchableOpacity onPress={() => setDecoderMax(0)}
+                      style={[styles.card, { borderColor: C.border, paddingHorizontal: 12, paddingVertical: 8, marginBottom: 0 }]}>
+                      <Text style={{ color: C.key, fontFamily: F, fontSize: 12 }}>Default</Text>
+                    </TouchableOpacity>
+                  </View>
+                  <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 8 }]}>
+                    How many decoders — RTTY, NAVTEX, WEFAX, SSTV, time signals, FT8 — this server runs
+                    at once. On a locked range every listener decodes their own frequency; on a shared
+                    dial everyone shares one. The next one past the limit is refused, and the listener
+                    is told why. The benchmark sets this from what this device measured.
+                  </Text>
+                </View>
+                </>)}
+
+                {/* ★★★ HOW MANY — ON EITHER KIND OF RECEIVER, and on an unlocked one this is the
+                    control that turns it into an FM-DX receiver. It used to live inside the
+                    locked-range block, so an unlocked radio was stuck at one listener and the
+                    shared dial had no switch at all (Stuart, 2026-08-20: "you forgot the most
+                    important control"). The browser's setup page had the identical fault. */}
+                <Text style={[styles.section, { color: C.section, fontFamily: F }]}>HOW MANY LISTENERS</Text>
+                {/* ★★★ A NUMBER THE OWNER TYPES, not six the app happens to offer. The chips were
+                    1/2/3/4/6/8, so a receiver that could serve ten could not be TOLD ten — and the
+                    figure is a judgement about somebody's UPLINK, which no fixed list can guess.
+                    The browser's setup page has always had a box here; this is the same control
+                    (Stuart, 2026-08-21: "User Limit needs to be an actual type box not an
+                    arbitury 2/4/6/8 selection").
+                    ★ Held as TEXT while editing so the field can be empty mid-type — parsing on
+                      every keystroke would turn a cleared box into "1" under the user's fingers. */}
+{/* ★★ − / + BESIDE THE BOX (2026-10-08, Kiko: on a Chinese Android TV box, Lite, clean install, Advanced mode, "the
+                    listener count stays locked" while every other field edits — and the same box works on his Moto G). The
+                    box asks for a NUMBER-PAD keyboard, which cheap TV-box keyboards often cannot give a remote. Two keys a
+                    remote, a mouse or a finger can press need no keyboard at all; the box stays for typing. */}
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                  <TouchableOpacity accessibilityLabel="One listener fewer"
+                    onPress={() => { const n = Math.max(1, maxUsers - 1); setMaxUsers(n); setUsersText(String(n)); }}
+                    style={[styles.card, { borderColor: C.border, paddingHorizontal: 16, paddingVertical: 8, marginBottom: 0 }]}>
+                    <Text style={{ color: C.key, fontFamily: F, fontSize: 16 }}>−</Text>
+                  </TouchableOpacity>
+                                <TextInput value={usersText}
+                  onChangeText={(v) => {
+                    const digits = v.replace(/[^0-9]/g, '').slice(0, 3);
+                    setUsersText(digits);
+                    const n = Number(digits);
+                    if (n >= 1) setMaxUsers(Math.min(64, n));
+                  }}
+                  onBlur={() => {
+                    // ★ Empty or 0 is not a receiver anybody can use — settle on 1 when the field
+                    //   is left, rather than refusing the keystroke while they are still typing.
+                    const n = Math.max(1, Math.min(64, Number(usersText) || 1));
+                    setMaxUsers(n); setUsersText(String(n));
+                  }}
+                  keyboardType="number-pad" placeholder="1" placeholderTextColor={C.placeholder}
+                  style={[styles.input, { flex: 1, textAlign: 'center', color: C.text, borderColor: C.border, fontFamily: F }]} />
+                  <TouchableOpacity accessibilityLabel="One listener more"
+                    onPress={() => { const n = Math.min(64, maxUsers + 1); setMaxUsers(n); setUsersText(String(n)); }}
+                    style={[styles.card, { borderColor: C.border, paddingHorizontal: 16, paddingVertical: 8, marginBottom: 0 }]}>
+                    <Text style={{ color: C.key, fontFamily: F, fontSize: 16 }}>+</Text>
+                  </TouchableOpacity>
+                </View>
+                {/* ★★ WHAT IT COSTS, in the units that actually run out. The DSP is nearly free —
+                    listeners share one FFT — and it is the UPLINK that decides how many a phone
+                    can really serve. Same arithmetic as the browser's bwNote(). */}
+                <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 6 }]}>
+                  About {(maxUsers * (uncomp !== 0 ? 2.0 : 0.2)).toFixed(1)} Mb/s of your upload with{' '}
+                  {maxUsers} listener{maxUsers === 1 ? '' : 's'} connected
+                  {uncomp !== 0
+                    ? ', because uncompressed audio is switched on — roughly ten times the '
+                      + 'compressed cost.'
+                    : '.'}
+                </Text>
+                {/* ★★★ WHAT THE NUMBER MEANS DEPENDS ON THE MODE ABOVE, and the difference is the
+                    whole feature: pinned centre = everybody tunes independently; unpinned = one
+                    dial everybody hears, which is how FM-DX receivers work. Said here because
+                    this is where the owner is standing when it matters. */}
+                <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 6 }]}>
+                  {maxUsers === 1
+                    ? 'One listener at a time, each with the full settings surface — the second '
+                      + 'person sees IN USE and waits. Right for a receiver you mostly use yourself.'
+                    : radioUse === 'locked'
+                    ? `Up to ${maxUsers} listeners share the radio, each with their own tuning inside `
+                      + 'what the radio is receiving.\n\nThe extra DSP is close to nothing — they '
+                      + 'share one FFT. What actually runs out is UPLINK, so on a small device this is a '
+                      + 'question about your connection, not about the hardware.'
+                    : `ONE DIAL, SHARED. Up to ${maxUsers} listeners hear the same frequency and `
+                      + 'anybody may move it — the way FM-DX receivers work. They get a small set '
+                      + 'of fixed messages ("Can I tune?", "Please hold — chasing DX") to agree who '
+                      + 'goes next; there is no free text and nobody has a name, so there is nothing '
+                      + 'to moderate.\n\nOne VFO means the DSP cost barely moves with the number of '
+                      + 'listeners. What runs out is UPLINK.'}
+                </Text>
+                {/* ★★★ ASK BEFORE TUNING (Stuart, 2026-10-21) — directly after the count, as on the browser's setup page,
+                    and only on a shared dial: locked = everybody has their own VFO, one listener = nobody to ask, so
+                    the switch would do nothing there (AGENTS.md). Off by default. */}
+                {maxUsers > 1 && radioUse !== 'locked' && (
+                  <View style={[styles.card, { borderColor: C.border, marginTop: 8 }]}>
+                    <View style={styles.rowBetween}>
+                      <Text style={[styles.value, { color: C.text, fontFamily: F, flex: 1, paddingRight: 12 }]}>
+                        Ask before tuning
+                      </Text>
+                      <Switch value={askFirst} onValueChange={setAskFirst}
+                        trackColor={{ false: C.trackOff, true: C.trackOn }} thumbColor={C.thumb} />
+                    </View>
+                    <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 8 }]}>
+                      When somebody else is already listening, a newcomer's tuning controls — and the gain and receiver settings everybody hears — are dimmed until they
+                      ask in the chat. A "yes" lets them in at once, and so does no answer within 15 seconds. A "no"
+                      holds for five minutes at most, so nobody can keep the radio to themselves. Your answer as
+                      admin always counts first, then whoever has been listening longest.
+                    </Text>
+                  </View>
+                )}
+
+                {/* ★★★ EVERY MODE, NOT LOCKED ONLY (2026-09-18). The zoom FFT engages whenever a listener's view
+                    is finer than the wide FFT's bins — in single-user and shared-VFO modes as much as
+                    locked — but this switch only showed (and was only SENT) in locked mode, so the
+                    XCover's shared dial ran with it off and went blocky at depth (Stuart: "really
+                    blocky… like there isnt enough bins at the highest zoom rate"). */}
+                <>
+                {/* ★★★ REAL BINS AT DEEP ZOOM. Without it a shared receiver interpolates, and the
+                    waterfall turns to blocks the moment anybody zooms in — which a listener reads
+                    as a poor receiver rather than a setting. */}
+                <Text style={[styles.section, { color: C.section, fontFamily: F }]}>ZOOM DETAIL</Text>
+                <View style={[styles.card, { borderColor: C.border }]}>
+                  <View style={styles.rowBetween}>
+                    <Text style={[styles.value, { color: C.text, fontFamily: F, flex: 1, paddingRight: 12 }]}>
+                      {/* ★★★ NOT "KA9Q" — that is OUR internal name for the technique, and it
+                          means nothing to an owner reading this screen. It named the implementation
+                          rather than the effect, which is the one thing a label must not do
+                          (Stuart, 2026-08-21). Worded as the browser's setup page words it. */}
+                      Keep the spectrum sharp when zoomed in
+                    </Text>
+                    <Switch value={zoomSpec} onValueChange={setZoomSpec}
+                      trackColor={{ false: C.trackOff, true: C.trackOn }} thumbColor={C.thumb} />
+                  </View>
+                  <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 8 }]}>
+                    {zoomSpec
+                      ? 'Recomputes real detail as listeners zoom, instead of magnifying what is '
+                        + 'already on screen. Uses slightly more CPU, and is what makes a shared '
+                        + 'receiver worth zooming into.'
+                      : 'Without it a close-in view goes blocky — the wide picture is magnified '
+                        + 'rather than recomputed.'}
+                  </Text>
+                </View>
+
+                </>
+
+
+                {/* ★★★ NOT IN LOCKED-RANGE MODE. The window IS the limit there, so an allow/block
+                    list is a second answer to a question already answered — and two ways to say
+                    the same thing is how they end up disagreeing. The web setup page gates it the
+                    same way, for the same reason. */}
+                {radioUse === 'single' && (<>
+                <Text style={[styles.section, { color: C.section, fontFamily: F }]}>WHERE LISTENERS MAY TUNE</Text>
+                {/* ★★ PICK A BAND OR TYPE A RANGE — the browser's shape, and the same string on
+                    the wire. The free-text box asked the owner to remember a syntax and told them
+                    nothing until the server refused it. */}
+                <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 4 }]}>
+                  Allowed — only these, if you list any
+                </Text>
+                <BandLimitEditor C={C} F={F} bands={bands} kind="range"
+                  value={allowRanges}
+                  onChange={(v) => { setAllowRanges(v); AsyncStorage.setItem(K.allowRanges, v); }}
+                  placeholder="or 87.5M-108M"
+                  emptyText="Empty — this radio can tune anywhere it hears." />
+                <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 12 }]}>
+                  Blocked — never these
+                </Text>
+                <BandLimitEditor C={C} F={F} bands={bands} kind="range"
+                  value={blockRanges}
+                  onChange={(v) => { setBlockRanges(v); AsyncStorage.setItem(K.blockRanges, v); }}
+                  placeholder="or 108M-137M"
+                  emptyText="Empty — nothing is blocked." />
+                <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 6 }]}>
+                  Band names or frequency pairs, comma separated — &quot;fm&quot;, &quot;airband&quot;,
+                  &quot;88M-108M&quot;. Blocked always wins over allowed.{'\n\n'}
+                  You are exempt: listening on this phone, and any session unlocked with the admin
+                  password, tune anywhere the radio can hear.
+                </Text>
+
+                {/* ★★★ WHAT THIS RECEIVER IS FOR, under WHERE it can tune. Stuart: "basically just
+                    list all modes and decoders and allow the server owner to block them as needed"
+                    — an RSP1B locked to HF has no business offering WFM or Adv RDS, and an aerial
+                    that suits FM may be quite wrong for a DAB transmitter two miles away.
+                    ★ A blocked entry is never OFFERED, in any client, rather than shown and then
+                      refused: a control whose every use fails reads as a broken receiver instead
+                      of somebody's decision (AGENTS.md). The server enforces it too, so it holds
+                      for an old client or a hand-rolled tool. */}
+                <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 14 }]}>
+                  Modes and decoders — tap to switch off
+                </Text>
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 6 }}>
+                  {BLOCKABLE.map((m) => {
+                    const off = blockedModes.split(/[,;\s]+/).filter(Boolean).includes(m.id);
+                    return (
+                      <TouchableOpacity key={m.id}
+                        onPress={() => {
+                          const set = new Set(blockedModes.split(/[,;\s]+/).filter(Boolean));
+                          if (off) set.delete(m.id); else set.add(m.id);
+                          const v = [...set].join(',');
+                          setBlockedModes(v); AsyncStorage.setItem(K.blockedModes, v);
+                          // ★★★ BLOCKING DAB REMOVES THE DAB LANDING STATION — and says so.
+                          if (m.id === 'dab' && !off && landingDabCh >= 0) {
+                            setDabLanding(-1, 0, '');
+                            setDabLandNote('DAB is blocked on this radio, so its DAB landing station has been '
+                              + `removed \u2014 listeners will start on ${plainLandingWords()} instead.`);
+                          } else if (m.id === 'dab' && off) setDabLandNote('');
+                        }}
+                        style={{
+                          paddingVertical: 6, paddingHorizontal: 10, borderRadius: 6,
+                          borderWidth: 1,
+                          borderColor: off ? C.keyBorder : C.keyBorderAct,
+                          opacity: off ? 0.45 : 1,
+                        }}>
+                        <Text style={{ color: off ? C.keyQuiet : C.keyAct, fontFamily: F, fontSize: 12 }}>
+                          {m.label}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+                <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 6 }]}>
+                  Dimmed means switched off — listeners are never offered it at all.
+                </Text>
+                </>)}
+
+                {/* ★★★ NOT IN LOCKED-RANGE MODE. A pinned window is ONE band, so a per-band
+                    ceiling has no second band to differ from — the whole receiver takes the one
+                    gain. The web page hides it in this mode for the same reason (Stuart,
+                    2026-08-21: "per band gain isnt needed in this mode as it is a locked range").*/}
+                {radioUse === 'single' && (<>
+                <Text style={[styles.section, { color: C.section, fontFamily: F }]}>PER-BAND CEILINGS</Text>
+                <BandLimitEditor C={C} F={F} bands={bands} kind="gain" allowAll
+                  /* ★★★ THE AIRSPY R2 / MINI's LIMIT IS A CURVE AND A POSITION ON IT, not dB — its
+                       22 preset positions in the server's tenths, a Linearity / Sensitivity choice
+                       and LIMIT / LOCK (Stuart, 2026-09-28). Every other radio: exactly as before. */
+                  gainSteps={radio?.driver === 'airspy' ? ASP_POSITIONS : RTL_GAINS}
+                  curveable={radio?.driver === 'airspy'}
+                  curves={gainCurves}
+                  onCurvesChange={(v) => { setGainCurves(v); AsyncStorage.setItem(K.gainCurves, v); }}
+                  value={gainLimits}
+                  onChange={(v) => { setGainLimits(v); AsyncStorage.setItem(K.gainLimits, v); }}
+                  /* ★★ THE LOCK, PER BAND — the phone's half of the setup page's "Lock this band".
+                       Pick "All bands" and lock that and the whole radio is fixed, which is how a
+                       radio-wide lock is spelled: "all bands" was always just another band. */
+                  lockable
+                  locks={gainLocks}
+                  onLocksChange={(v) => { setGainLocks(v); AsyncStorage.setItem(K.gainLocks, v); }}
+                  /* ★★★ THE HACKRF NEEDS A SECOND NUMBER TO BE SET WITH. LNA + VGA = 30 dB describes
+                       a family of radios, not one — so a FIXED HackRF band carries where between the
+                       two stages that total sits. Only on a HackRF, and only when the band is being
+                       locked: as a limiter the listener still chooses their own split, which is
+                       today's behaviour and stays. The SDRplay's IF ceiling has no equivalent here
+                       on purpose — there is no SDRplay on Android, and a control with no radio to
+                       act on is one to leave out rather than ship inert (AGENTS.md). */
+                  splittable={radio?.driver === 'hackrf'}
+                  splits={gainSplits}
+                  onSplitsChange={(v) => { setGainSplits(v); AsyncStorage.setItem(K.gainSplits, v); }}
+                  /* ★★★ THE TUNER'S IF FILTER, PER BAND — the setup page's "IF filter for this band",
+                       which the phone and the TV never had (Stuart, 2026-09-28: the Sony's FM band at
+                       1.4 MHz). RTL only: it is the R820T's filter, written through
+                       rtlsdr_set_tuner_bandwidth, and on any other radio the menu would accept a width
+                       and change nothing (AGENTS.md). A width stored earlier stays in the config. */
+                  ifable={isRtl}
+                  ifLimits={ifBwLimits}
+                  onIfLimitsChange={(v) => { setIfBwLimits(v); AsyncStorage.setItem(K.ifBwLimits, v); }}
+                  placeholder="max, e.g. 25 dB"
+                  emptyText="No ceilings — listeners have the full range." />
+                <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 6 }]}>
+                  {radio?.driver === 'airspy'
+                    ? 'On this Airspy a band rule is a gain mode and a position on it: pick Linearity '
+                      + 'or Sensitivity, then the position. In that band listeners get only that '
+                      + 'mode\'s slider — up to your position with Limit, fixed at it with Lock — and '
+                      + 'no Free mode, manual stages or AGCs. Other bands keep every control.\n\n'
+                    : ''}
+                  Cap the bands that overload and leave the rest open — a strong local FM
+                  transmitter is the usual reason, while HF wants everything the radio has.
+                  &quot;all&quot; caps everywhere; a tighter per-band ceiling still wins.{'\n\n'}
+                  Lock a band and its ceiling becomes the SETTING: the gain sits exactly there and
+                  listeners get no gain controls at all on it. Leave it unlocked and they keep the
+                  controls and simply cannot go past it — so FM can be held at one figure while HF
+                  stays adjustable underneath a ceiling.{'\n\n'}
+                  The return gain is applied when the LAST listener leaves, so somebody who turns it
+                  up does not leave it up for the next person. Tuning into a capped band brings the
+                  gain down automatically.
+                  {isRtl
+                    ? '\n\nIF filter: left on Automatic, the filter is as wide as the sample rate needs. '
+                      + 'Narrow it for a band whose aerial hands the tuner too much at once — a long wire '
+                      + 'on FM is the usual case, where 1.4 MHz can be worth many dB of clean signal. The '
+                      + 'gain can be left alone and only the filter set. Unlocked it is a limit the '
+                      + 'automatic filter still narrows under; locked, it is the width, fixed.'
+                    : ''}
+                </Text>
+                </>)}
+
+              </>
+            )}
+
+            {/* ★★★ WARN WHILE SERVING, AND ONLY THEN. The phone is a SIMPLE-mode server: plug in
+                and share, which is the behaviour people like, so a password is NOT forced here.
+                But an owner who never opened this screen met the consequence as a stranger's
+                demand for a password they had never set (issue #19, on the Mac, where one was
+                being generated silently). Nothing is generated anywhere now — so the honest thing
+                is to say plainly, at the moment it is true, that this receiver is unprotected.
+                ★ Advice, not an error: it is a perfectly reasonable way to run a radio on your own
+                  network, and the colour says "read this", not "you did something wrong". */}
+            {running && !adminPw.trim() && (
+              <View style={[styles.card, { borderColor: C.warnBorder, marginTop: 14 }]}>
+                <Text style={{ color: C.warn, fontFamily: F, fontSize: 13 }}>
+                  No admin password set
+                </Text>
+                <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 6 }]}>
+                  Recommended if you are on a PUBLIC NETWORK, or intend to port forward this and
+                  serve it to the internet — anyone who can reach the server can otherwise change
+                  the gain, switch on the bias-T or alter the calibration. On your own home network
+                  that is usually nobody but you, and no password is needed.{'\n\n'}
+                  A listening PIN above is the other half: the PIN decides who may LISTEN, the
+                  password decides who may CHANGE the radio.{'\n\n'}
+                  Serving to the internet? Switch to ADVANCED at the top. It is built for it — an
+                  admin password is required there, and it adds the controls that go with being
+                  public: per-address monitoring and banning, tuning and gain limits, and a
+                  connection log you can read from a browser wherever you are.
+                </Text>
+              </View>
+            )}
+
+            {error && (
+              <View style={[styles.card, { borderColor: C.bad, marginTop: 14 }]}>
+                <Text style={{ ...meaningText(C.m, C.bad), fontFamily: F, fontSize: 14 }}>{error}</Text>
+              </View>
+            )}
+
+            {/* ★ SAY THERE IS NO SAVE BUTTON. Every setting here persists the moment it is
+                changed and START applies them — but a settings screen with no Save invites the
+                reasonable worry that nothing was kept (Stuart: "there is no save button but I
+                assumed pressing start server was the save button", 2026-07-27). He was right,
+                and having to assume is the problem. */}
+            <Text style={[styles.hint, { color: C.textDim, fontFamily: F, marginTop: 16, textAlign: 'center' }]}>
+              Settings are saved as you change them. Starting the server applies them.
+            </Text>
+            {/* ★★★ FULL MODE WILL NOT START WITHOUT AN ADMIN PASSWORD (Stuart, 2026-08-12). Not a
+                generated one — issue #19 was a stranger being asked for a password that had been
+                minted silently and shown to nobody. The owner types it or Full mode does not run.
+                ★★ The button says WHY it is unavailable. A greyed-out control with no reason reads
+                   as a broken app, and the reason is two lines above where nobody rereads. */}
+            {/* ★★★ IT REFUSES WITH A REASON, rather than greying out. A disabled button explains
+                nothing: the owner cannot tell "not allowed yet" from "this app is broken", and the
+                remedy is a section away. Pressing it says what to do (Stuart, 2026-08-12: "it will
+                give an error stating to setup an admin password first"). */}
+            {/* ★★ THE BUTTON IS THE INSTRUCTION. Red and saying what is missing, rather than
+                   green-and-refusing or greyed-out-and-silent: a disabled control cannot be told
+                   apart from a broken app, and an error raised on tap puts the reason at the top
+                   of the screen while the remedy is at the bottom. Stuart, 2026-08-17: "keep the
+                   green serve now button red with the text set an admin password to serve".
+                ★ Still pressable, and pressing it says where to go — the password field is far
+                  enough down that "set one" is not obviously actionable on a phone. */}
+            <TouchableOpacity
+              style={[styles.startBtn, needsAdminPw
+                ? { borderColor: C.danger, backgroundColor: C.dangerBg }
+                : { borderColor: C.ok,     backgroundColor: C.okBg }]}
+              onPress={() => {
+                if (needsAdminPw) {
+                  setError('Set an admin password below, then Start. It is what stops a listener '
+                         + 'reaching the admin page and changing your radio — and it is what '
+                         + 'makes this server safe to put on the internet.');
+                  return;
+                }
+                void start();
+              }} disabled={starting}>
+              {starting
+                ? <ActivityIndicator color={C.ok} />
+                : <Text style={{ color: needsAdminPw ? C.danger : C.ok, fontFamily: F, fontSize: 16 }}>
+                    {needsAdminPw ? 'Set an admin password to serve' : '▶ Start VibeServer'}
+                  </Text>}
+            </TouchableOpacity>
+          </>
+        ) : (
+          <TouchableOpacity style={[styles.startBtn, { borderColor: C.keyBorderAct, backgroundColor: C.keyBgStart }]}
+            onPress={() => navigation.replace('RtlTcpServer', { name: name.trim() || 'VibeSDR RTL-SDR', advertise })}>
+            <Text style={{ color: C.keyAct, fontFamily: F, fontSize: 16 }}>▶ Start RTL-TCP server</Text>
+          </TouchableOpacity>
+        )}
+
+        {/* ★★★ ON LITE THIS IS THE ONLY SCREEN, so "Cancel" went back to nowhere: goBack() on the
+            root of the stack does nothing at all, and the button sat there looking like the way
+            out while being the one thing on the page that could not act. On a phone you would
+            never notice — you leave with the system back gesture or by swiping the app away.
+            ★★ A TV HAS NEITHER. Stuart, 2026-09-22: "on the sony TV there is no multitasking
+               anymore so I cannot close the app". No recents to swipe, and back on the root of a
+               single-screen app just sits there — so the app could not be closed by any means the
+               remote has. The running screen has had "Stop server & close app" all along; the
+               screen you are on BEFORE you start had nothing.
+            ★ So on Lite it closes the app and says so. Nothing is running at this point — this is
+              the pre-start screen — so there is no server to stop and no warning to give. */}
+        <TouchableOpacity style={[styles.stopBtn, { borderColor: C.border }]}
+          onPress={() => { if (isLite) BackHandler.exitApp(); else navigation.goBack(); }}>
+          <Text style={{ color: C.key, fontFamily: F, fontSize: 15 }}>{isLite ? '✕ Close app' : '‹ Cancel'}</Text>
+        </TouchableOpacity>
+        {/* ★ The setup view is where an owner lands after a crash took the server down — see the note above. */}
+        <ExportLogsLink color={C.keyQuiet} fontFamily={F} style={{ marginTop: 14 }} />
+        <LiteUpdate C={C} F={F} />
+      </ScrollView>
+    </SafeAreaView>
+  );
+}
+
+function Row({ C, F, k, v, vc }: any) {
+  return (
+    <View style={styles.rowBetween}>
+      <Text style={[styles.label, { color: C.textDim, fontFamily: F }]}>{k}</Text>
+      <Text style={[styles.value, { color: vc, fontFamily: F }]}>{v}</Text>
+    </View>
+  );
+}
+
+function ProtoCard({ C, F, active, onPress, title, tag, desc }: any) {
+  return (
+    <TouchableOpacity onPress={onPress}
+      style={[styles.protoCard, { borderColor: active ? C.keyBorderAct : C.border, backgroundColor: active ? C.keyBgCard : 'transparent' }]}>
+      <View style={styles.rowBetween}>
+        <Text style={{ color: active ? C.keyAct : C.key, fontFamily: F, fontSize: 17 }}>{title}</Text>
+        <Text style={{ color: active ? C.keyAct : C.keyDim, fontFamily: F, fontSize: 11 }}>{tag}</Text>
+      </View>
+      <Text style={{ color: active ? C.textOnSel : C.textDim, fontFamily: F, fontSize: 12, lineHeight: 16, marginTop: 6 }}>{desc}</Text>
+    </TouchableOpacity>
+  );
+}
+
+function Pill({ C, F, active, label, onPress }: any) {
+  return (
+    <TouchableOpacity onPress={onPress}
+      style={[styles.pill, { borderColor: active ? C.keyBorderAct : C.border, backgroundColor: active ? C.keyBgAct : 'transparent' }]}>
+      <Text style={{ color: active ? C.keyAct : C.key, fontFamily: F, fontSize: 14 }}>{label}</Text>
+    </TouchableOpacity>
+  );
+}
+
+function OptRow({ C, F, active, label, hint, onPress, disabled }: any) {
+  return (
+    <TouchableOpacity style={[styles.optRow, { borderColor: active ? C.keyBorderAct : C.border },
+                              disabled && { opacity: 0.45 }]}
+                      onPress={disabled ? undefined : onPress} disabled={!!disabled}>
+      {/* ★ The label column must FLEX and the tick stay fixed — a three-way policy choice
+          needs a sentence to be choosable at all, and without the flex a long hint pushes
+          the tick off the row. */}
+      <View style={{ flex: 1, paddingRight: 10 }}>
+        <Text style={{ color: active ? C.keyAct : C.key, fontFamily: F, fontSize: 15 }}>{label}</Text>
+        {!!hint && (
+          <Text style={{ color: C.textDim, fontFamily: F, fontSize: 11, marginTop: 3, lineHeight: 15 }}>
+            {hint}
+          </Text>
+        )}
+      </View>
+      {active && <Text style={{ color: C.keyAct, fontFamily: F }}>✓</Text>}
+    </TouchableOpacity>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: { flex: 1 },
+  h1: { fontSize: 24, marginBottom: 6 },
+  sub: { fontSize: 13, lineHeight: 18, marginBottom: 16 },
+  card: { borderWidth: 1, borderRadius: 10, padding: 14, marginBottom: 8, gap: 10 },
+  protoCard: { borderWidth: 1, borderRadius: 10, padding: 14, marginBottom: 10 },
+  rowBetween: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  label: { fontSize: 11, letterSpacing: 1 },
+  value: { fontSize: 15, flexShrink: 1, textAlign: 'right', marginLeft: 8 },
+  section: { fontSize: 11, letterSpacing: 1, marginTop: 16, marginBottom: 6 },
+  input: { borderWidth: 1, borderRadius: 8, paddingHorizontal: 12, paddingVertical: 10, fontSize: 16 },
+  chip: { borderWidth: 1, borderRadius: 14, paddingHorizontal: 12, paddingVertical: 6 },
+  regen: { borderWidth: 1, borderRadius: 8, paddingHorizontal: 14, paddingVertical: 8, marginLeft: 8 },
+  hint: { fontSize: 11.5, lineHeight: 16, marginTop: 6 },
+  pillRow: { flexDirection: 'row', gap: 8, marginBottom: 8 },
+  pill: { borderWidth: 1, borderRadius: 8, paddingHorizontal: 16, paddingVertical: 9 },
+  optRow: {
+    borderWidth: 1, borderRadius: 8, paddingHorizontal: 14, paddingVertical: 12,
+    marginBottom: 8, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center',
+  },
+  startBtn: { borderWidth: 1, borderRadius: 10, paddingVertical: 15, alignItems: 'center', marginTop: 20 },
+  stopBtn: { borderWidth: 1, borderRadius: 10, paddingVertical: 14, alignItems: 'center', marginTop: 12 },
+});

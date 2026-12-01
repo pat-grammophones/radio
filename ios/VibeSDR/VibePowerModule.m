@@ -1,0 +1,89 @@
+#import <React/RCTBridgeModule.h>
+#import <React/RCTEventEmitter.h>
+
+@interface RCT_EXTERN_MODULE(VibePowerModule, RCTEventEmitter)
+RCT_EXTERN_METHOD(startAudioEngine:(NSString *)baseUrl frequency:(NSInteger)frequency mode:(NSString *)mode uuid:(NSString *)uuid password:(NSString *)password)
+// ★ The owner's admin credential for the AUDIO socket — see VibePowerModule.swift. Without this
+//   the phone was the only client that could not take a busy receiver back: its spectrum socket
+//   evicted the occupant and its audio socket was refused for having no credential.
+RCT_EXTERN_METHOD(setAdminAuth:(NSString *)q)
+// ★ Hold the app awake while a watch-driven connect completes — see keepAliveForConnect.
+RCT_EXTERN_METHOD(keepAliveForConnect:(BOOL)on)
+RCT_EXTERN_METHOD(stopAudioEngine)
+RCT_EXTERN_METHOD(startExternalAudio:(nonnull NSNumber *)sampleRate pauseMode:(NSString *)pauseMode)
+RCT_EXTERN_METHOD(setAudioBurstDepth:(nonnull NSNumber *)seconds)
+RCT_EXTERN_METHOD(pushExternalPcm:(NSString *)base64 sampleRate:(nonnull NSNumber *)sampleRate channels:(nonnull NSNumber *)channels)
+// VibeServer compressed audio — one Opus packet per call. See pushExternalOpus.
+RCT_EXTERN_METHOD(pushExternalOpus:(NSString *)base64 sampleRate:(nonnull NSNumber *)sampleRate channels:(nonnull NSNumber *)channels)
+RCT_EXTERN_METHOD(stopExternalAudio)
+// ★ The LOCAL audio pump — iOS reads /ws/audio natively now, as Android always has, so no
+//   packet crosses the bridge and nothing is base64-encoded on the JS thread.
+//   Names match the Android module exactly, so LocalAudioPlayer's native branch works unchanged.
+RCT_EXTERN_METHOD(startLocalAudio:(NSString *)host port:(nonnull NSNumber *)port initialTune:(NSString *)initialTune authSuffix:(NSString *)authSuffix wsBase:(NSString *)wsBase)
+RCT_EXTERN_METHOD(refreshLocalAudioAuth:(NSString *)authSuffix)
+RCT_EXTERN_METHOD(sendLocalTune:(NSString *)json)
+RCT_EXTERN_METHOD(stopLocalAudio)
+// ★★ Is the local pump's socket still delivering? Reopens it if not — see reviveLocalAudio. Exported
+//    here or JS cannot see it: the Swift @objc alone is invisible.
+RCT_EXTERN_METHOD(reviveLocalAudio)
+RCT_EXTERN_METHOD(startFmdxAudio:(NSString *)baseUrl)
+RCT_EXTERN_METHOD(stopFmdxAudio)
+RCT_EXTERN_METHOD(revive)
+// ★★ The DAB hold on the native self-heal. Exported here or JS cannot see it (see noteServerFreq).
+RCT_EXTERN_METHOD(holdHealing:(nonnull NSNumber *)ms)
+RCT_EXTERN_METHOD(audioStaleness:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject)
+// ★ B19 perf overlay (src/constants/perfOverlay.ts)
+RCT_EXTERN_METHOD(perfStats:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject)
+RCT_EXTERN_METHOD(setSystemVolume:(nonnull NSNumber *)v)
+RCT_EXTERN_METHOD(getSystemVolume:(RCTPromiseResolveBlock)resolve reject:(RCTPromiseRejectBlock)reject)
+RCT_EXTERN_METHOD(sendTuneCommand:(NSInteger)frequency mode:(NSString *)mode)
+// ★★★ Adopt the server's dial — a cache update, never a control action. Exported here or it does
+//     not exist to JS: the Swift @objc alone is invisible, which is how a fix ships doing nothing.
+RCT_EXTERN_METHOD(noteServerFreq:(NSInteger)frequency mode:(NSString *)mode)
+RCT_EXTERN_METHOD(sendBandwidth:(NSInteger)low high:(NSInteger)high)
+RCT_EXTERN_METHOD(setStep:(NSInteger)hz)
+RCT_EXTERN_METHOD(setInstanceName:(NSString *)name)
+RCT_EXTERN_METHOD(setMuted:(BOOL)muted)
+RCT_EXTERN_METHOD(setVolume:(double)volume)
+// ★ The Mac VOLUME / MUTE — the main mixer's gain, 0..1, forced to unity off a Mac. See
+//   setMacOutputGain in VibePowerModule.swift and src/services/macAudio.ts. Exported here or JS
+//   cannot see it: the Swift @objc alone is invisible.
+RCT_EXTERN_METHOD(setMacOutputGain:(nonnull NSNumber *)gain)
+RCT_EXTERN_METHOD(setPageOpen:(BOOL)open)
+RCT_EXTERN_METHOD(startRecording:(nonnull NSNumber *)frequency mode:(NSString *)mode resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
+RCT_EXTERN_METHOD(stopRecording:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
+RCT_EXTERN_METHOD(shareRecording:(NSString *)path)
+RCT_EXTERN_METHOD(getNativeCrash:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
+RCT_EXTERN_METHOD(clearNativeCrash)
+RCT_EXTERN_METHOD(getDeviceInfo:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
+RCT_EXTERN_METHOD(setNrMode:(NSString *)mode)
+RCT_EXTERN_METHOD(setNoiseBlanker:(BOOL)on)
+RCT_EXTERN_METHOD(setNotch:(BOOL)on)
+RCT_EXTERN_METHOD(setSquelchOpen:(BOOL)open)
+RCT_EXTERN_METHOD(sendAudioCommand:(NSString *)json)
+RCT_EXTERN_METHOD(setNowPlaying:(NSString *)title artist:(NSString *)artist)
+RCT_EXTERN_METHOD(setMediaSkipMode:(NSString *)mode)
+RCT_EXTERN_METHOD(setMediaSkipEnabled:(BOOL)enabled)
+RCT_EXTERN_METHOD(setBrowseItems:(NSString *)json)
+RCT_EXTERN_METHOD(setReconnectFailed:(BOOL)failed)
+RCT_EXTERN_METHOD(setDefaultInstance:(NSString *)name)
+RCT_EXTERN_METHOD(setVoiceConnected:(BOOL)connected)
+RCT_EXTERN_METHOD(getPendingVoiceQuery:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
+RCT_EXTERN_METHOD(getLocation:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
+RCT_EXTERN_METHOD(setArtwork:(NSString *)serverType)
+RCT_EXTERN_METHOD(setArtColour:(NSString *)colour)
+RCT_EXTERN_METHOD(appIconSupported:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
+RCT_EXTERN_METHOD(setAppIcon:(NSString *)colour resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
+RCT_EXTERN_METHOD(setStationLogo:(NSString *)url)
+RCT_EXTERN__BLOCKING_SYNCHRONOUS_METHOD(getDebugInfoSync)
+// ★★ V12 2026-10-30: the audio's playout delay, ms (−1 = none) — the waterfall waits for the sound (src/assets/wfAvSync.ts).
+RCT_EXTERN__BLOCKING_SYNCHRONOUS_METHOD(audioPlayoutMs)
+// ★★★ BOOT BREADCRUMBS. Exported here as well as declared in Swift — a Swift @objc func that is
+//     not listed in this file is simply NOT THERE as far as JS is concerned, and calling it gets
+//     `undefined`, silently. That has cost us twice.
+RCT_EXTERN_METHOD(breadcrumb:(NSString *)line)
+RCT_EXTERN_METHOD(getCrumbs:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
+RCT_EXTERN_METHOD(clearCrumbs)
+RCT_EXTERN_METHOD(startDiscovery)
+RCT_EXTERN_METHOD(stopDiscovery)
+@end

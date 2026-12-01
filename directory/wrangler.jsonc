@@ -1,0 +1,66 @@
+{
+  "name": "vibesdr-directory",
+  "compatibility_date": "2026-08-01",
+  "main": "src/index.js",
+
+  // ★ A SEPARATE WORKER from the vibesdr.net site on purpose. The site is static assets plus one
+  //   /api/demo route; this has a database binding and a public write endpoint. Keeping them apart
+  //   means a mistake here cannot take the front page down, and the D1 binding is not attached to
+  //   a Worker that does not need it.
+  // ★★★ run_worker_first IS NOT OPTIONAL HERE. By default Cloudflare serves a matching static
+  //     asset WITHOUT INVOKING THE WORKER — so "/" matched index.html and every shareable address
+  //     (dave.vibeserver.vibesdr.net/) quietly returned the DIRECTORY PAGE instead of redirecting.
+  //     ★★ It failed in the most confusing possible way: /api/directory on the same hostname DID
+  //        reach the Worker and answered correctly, because no asset matches that path. So the
+  //        redirect looked half-implemented rather than never-invoked.
+  "assets": { "directory": "./public", "binding": "ASSETS", "run_worker_first": true },
+
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "vibesdr-directory",
+      "database_id": "879c46a5-01fb-425d-8c5c-c67230ac930e"
+    }
+  ],
+
+  // ★★★ D1, NOT KV — see schema.sql. A 15-minute ping is 96 writes/day per server; KV's free tier
+  //     is 1,000 writes/day in total, so KV would fail at about ten servers.
+
+  "routes": [
+    { "pattern": "vibeserver.vibesdr.net", "custom_domain": true },
+
+    // ★★★ THE SHAREABLE ADDRESSES — <slug>.vibeserver.vibesdr.net.
+    //
+    // ★★ THIS ROUTE NEEDS A PROXIED WILDCARD DNS RECORD TO EXIST, and wrangler cannot create DNS
+    //    records. Add by hand, once:  AAAA  *.vibeserver  ->  100::  PROXIED (orange cloud ON).
+    //    100:: is the IPv6 discard prefix; nothing is ever sent there, because the orange cloud
+    //    means Cloudflare terminates at the edge and this route answers. ★★★ LEFT GREY, requests
+    //    really would try to reach 100:: and every shared link would hang.
+    //
+    // ★ A route, not a custom domain: custom domains cannot be wildcards.
+    { "pattern": "*.vibeserver.vibesdr.net/*", "zone_name": "vibesdr.net" }
+  ],
+
+  // ★★ V12 THE SATELLITE MIRROR (src/sats.js): a tick every 15 min; sats.js decides — a fresh good copy is refreshed every
+  //    6 h, and only with no / an old copy do failed rounds retry 15 min → 30 min → 1 h → hourly (Stuart, 2026-11-20).
+  //    CelesTrak's GP data updates every 2 h; its policy asks for one download per update at most and ≥ 15 min after a 5xx.
+  // ★★ V12 beta90 THE RECEIVER RANKINGS (src/ranks.js): hourly at :41 — one GET of PSK Reporter's statistics page and one
+  //    wspr.live query, published as a per-callsign lookup (GET /api/ranks?call=). scheduled() dispatches by the cron.
+  "triggers": { "crons": ["8,23,38,53 * * * *", "41 * * * *"] },
+
+  // ★★ Per-address limit on GET /api/iq/<code> (src/index.js iqLookupAllowed): a lookup returns a
+  //    live IQ session token, and codes are six characters. 30 a minute is far above a person typing.
+  "ratelimits": [
+    { "name": "IQ_LOOKUP_LIMIT", "namespace_id": "4101", "simple": { "limit": 30, "period": 60 } }
+  ],
+
+  // ★★★ NO INVOCATION LOGS (security audit, 2026-10-03). The automatic invocation log records every
+  //     request's FULL URL, and requests proxied to receivers carry credentials in the query
+  //     (vs_nonce/vs_auth — a reusable hour-long session proof — vs_admin_nonce/vs_admin_auth, and
+  //     an older directory's vs_admin_ticket). The Worker logs one line per request itself instead —
+  //     host, path, method, status, country, never the query — so traffic stays measurable.
+  //  ★ Sampling was 1 (every request's line and error kept) until 2026-10-29 — see below.
+  // ★ 10 % of requests (Stuart, 2026-10-29: Cloudflare Observability is priced by volume from 2026-12-01) — every
+  //   VibeServer checks in here, so logging every request was most of the account's log volume.
+  "observability": { "enabled": true, "head_sampling_rate": 0.1, "logs": { "enabled": true, "invocation_logs": false } }
+}

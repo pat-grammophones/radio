@@ -1,0 +1,86 @@
+[Unit]
+# ★★★ ONE RADIO, ONE PROCESS. %i is the radio's SERIAL, not its position: enumeration order changes
+# when a radio is busy or unplugged, and a unit named after a position would silently point at
+# different hardware after a reboot. See briefs/BRIEF-multi-radio.md.
+# ★ The PRIMARY radio is vibeserver.service, not an instance of this — so a single-radio machine
+#   never gains a unit and nothing about it changes.
+Description=VibeServer — radio %i
+Documentation=https://vibesdr.net
+After=network-online.target vibeserver.service
+Wants=network-online.target
+PartOf=vibeserver.service
+# ★ After the bundled RSP driver service, when both start together — see vibeserver.service.
+After=vibeserver-rsp.service
+
+[Service]
+Type=simple
+ExecStartPre=+/usr/lib/vibeserver/vibeserver-governor
+# ★★★ --radio-serial, NOT --radio. The instance name %i IS a serial, always, and `--radio` has to
+#     guess between a serial and an index by asking what is attached right now — so a radio that is
+#     briefly absent at boot, or one whose serial is all digits, is read as a POSITION and starts
+#     the wrong radio or none. Measured 2026-08-26 on a HackRF whose serial is "4".
+ExecStart=/usr/bin/vibeserver --config /etc/vibeserver/vibeserver.conf --radio-serial %i
+Restart=always
+RestartSec=5
+User=vibeserver
+Group=vibeserver
+SupplementaryGroups=plugdev
+# ★★★ LET THE REAL-TIME THREADS TAKE THE PRIORITY THEY ASK FOR. The DSP, the source reader, the
+# DAB decoder and each listener's encode all call setpriority(-19) on themselves; a unit running as
+# User=vibeserver cannot do that without this capability, so the call was failing and every thread
+# ran at the default. Measured on the Pi before this line existed: nice 0, SCHED_OTHER, no caps —
+# the DSP competing on equal terms with the web server and the tunnel. Falling behind is what the
+# IQ-backlog counter in dspLoop exists to detect and what a listener hears as break-up.
+# ★★ ONE CAPABILITY, NOT A BLANKET Nice=. Nice= would raise the WHOLE process, moving the accept
+#    loop and the housekeeping tick up with the DSP and separating nothing. The capability lets the
+#    code do what it already tries to do: lift only the chain that must keep real time.
+# ★ Compatible with NoNewPrivileges=yes — systemd grants ambient capabilities itself rather than
+#   the process acquiring them. If it is ever refused the server says so once and carries on.
+AmbientCapabilities=CAP_SYS_NICE
+CapabilityBoundingSet=CAP_SYS_NICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+# ★★★ PrivateTmp=yes, NOT `disconnected` — the SDRplay API talks to its service through shared
+# memory in /dev/shm, so a private /dev/shm makes RSPs vanish with no message saying why. Same
+# reasoning as vibeserver.service; keep the two in step.
+PrivateTmp=yes
+# ★★★ THE HAND-OFF SOCKETS LIVE HERE. RuntimeDirectory makes systemd create /run/vibeserver with
+# the right owner and clean it up on stop — and, crucially, make it WRITABLE under
+# ProtectSystem=strict. Without it mkdir() is refused silently, the radios never create their
+# sockets, and the front door reports "no such file or directory" for every hand-off while looking
+# otherwise healthy (2026-08-08).
+RuntimeDirectory=vibeserver
+RuntimeDirectoryMode=0700
+# ★★★ PRESERVE IT, or stopping ONE unit deletes the directory for ALL of them. systemd removes a
+# RuntimeDirectory when the unit stops, so restarting the front door wiped /run/vibeserver out from
+# under two radios that were still running: they kept serving on their own ports and became
+# unreachable through the front door, with "no such file or directory" as the only clue.
+# ★ Every unit here shares this directory, so no single unit owns its lifetime.
+RuntimeDirectoryPreserve=yes
+StateDirectory=vibeserver
+ReadWritePaths=/var/lib/vibeserver /etc/vibeserver
+DeviceAllow=char-usb_device rw
+# ★★ The Pi's firmware mailbox, read-only — see vibeserver.service. Keep the two in step.
+DeviceAllow=/dev/vcio r
+DeviceAllow=/dev/vcio_gencmd r
+
+# ── Further hardening (2026-10-03 security pass) ─────────────────────────────────────────────
+# ★ The same set, for the same reasons, as vibeserver.service — every directive is explained there.
+#   KEEP THE TWO IN STEP: a radio instance is the process that holds the USB device, so it is the
+#   one that most needs AF_NETLINK (libusb hotplug) and the least able to tolerate a stray filter.
+UMask=0027
+StateDirectoryMode=0750
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+# ★ SystemCallFilter= deliberately deferred — see vibeserver.service.
+
+[Install]
+WantedBy=multi-user.target

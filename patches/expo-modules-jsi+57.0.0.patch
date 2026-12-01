@@ -1,0 +1,69 @@
+diff --git a/node_modules/expo-modules-jsi/apple/Sources/ExpoModulesJSI/Runtime/JavaScriptRuntime.swift b/node_modules/expo-modules-jsi/apple/Sources/ExpoModulesJSI/Runtime/JavaScriptRuntime.swift
+index 58aea85..ea85f7d 100644
+--- a/node_modules/expo-modules-jsi/apple/Sources/ExpoModulesJSI/Runtime/JavaScriptRuntime.swift
++++ b/node_modules/expo-modules-jsi/apple/Sources/ExpoModulesJSI/Runtime/JavaScriptRuntime.swift
+@@ -217,8 +217,16 @@ open class JavaScriptRuntime: Equatable, Identifiable, @unchecked Sendable {
+       (@convention(c) (UnsafeMutableRawPointer, UnsafePointer<CChar>, UnsafeMutableRawPointer) -> Void)? = setter
+     // Pass a null setter to C++ when the Swift setter is nil so that JS assignment
+     // raises a `jsi::JSError` directly, without crossing the Swift boundary.
+-    let callbacks = expo.HostObjectCallbacks(
+-      context, getter, set == nil ? nil : setterPointer, propertyNamesGetter, deallocate)
++    // NOTE: Xcode 27's Swift compiler rejects forming a C function pointer from a
++    // conditional expression, so branch instead of using a ternary for `setter`.
++    let callbacks: expo.HostObjectCallbacks
++    if set == nil {
++      callbacks = expo.HostObjectCallbacks(
++        context, getter, nil, propertyNamesGetter, deallocate)
++    } else {
++      callbacks = expo.HostObjectCallbacks(
++        context, getter, setterPointer, propertyNamesGetter, deallocate)
++    }
+     let hostObject = expo.HostObject.makeObject(pointee, consume callbacks)
+ 
+     return JavaScriptObject(self, hostObject)
+diff --git a/node_modules/expo-modules-jsi/apple/scripts/build-xcframework.sh b/node_modules/expo-modules-jsi/apple/scripts/build-xcframework.sh
+index 28d3249..cd7fcc4 100755
+--- a/node_modules/expo-modules-jsi/apple/scripts/build-xcframework.sh
++++ b/node_modules/expo-modules-jsi/apple/scripts/build-xcframework.sh
+@@ -217,7 +217,14 @@ build_slice() {
+     DEBUG_INFORMATION_FORMAT=dwarf-with-dsym \
+     COMPILER_INDEX_STORE_ENABLE=NO \
+     SWIFT_COMPILATION_MODE=wholemodule \
++    2>&1 | sed -E 's/^(error: the following command failed with exit code 0)/note: [nested xcodebuild] \1/'
+   )
++  # VibeSDR patch (2026-09-17): under Xcode 27 the nested xcodebuild prints
++  # "error: the following command failed with exit code 0 but produced no further output"
++  # for a step that succeeded (the slice is built and the script reports success), and the
++  # OUTER Xcode 27 build fails any script phase whose output contains an "error:" line
++  # ("Command PhaseScriptExecution emitted errors but did not return a nonzero exit code").
++  # The line is demoted to a note; `set -o pipefail` above keeps a REAL nested failure fatal.
+ 
+   local product_path="${BUILD_PRODUCTS_PATH}/${build_dir_name}"
+   local framework_src="${product_path}/PackageFrameworks/${PACKAGE_NAME}.framework"
+@@ -251,6 +258,26 @@ build_slice() {
+     cp -a "${product_path}/${PACKAGE_NAME}.framework.dSYM" "$staging_dir/"
+   fi
+ 
++  # VibeSDR patch (2026-09-17): SwiftPM derives the framework's CFBundleIdentifier from the
++  # PACKAGE DIRECTORY, which here is "apple" — so the embedded framework shipped as
++  # "apple.ExpoModulesJSI". App Store Connect's Apple-silicon check reads an "apple." bundle as a
++  # system framework, looks for it in macOS, and reports ITMS-90863 "links with libraries that
++  # aren't present in macOS: @rpath/ExpoModulesJSI.framework/ExpoModulesJSI" on every delivery
++  # (VibeSDR builds 296–302). Every other Expo prebuilt carries its own name
++  # (expomodulescore.ExpoModulesCore, expofont.ExpoFont …); this gives ExpoModulesJSI the same.
++  # Done on the staged copy before it is signed and embedded, for the flat (iOS/tvOS) and the
++  # versioned (macOS/Catalyst) bundle layouts.
++  local plist_path="${staging_dir}/${PACKAGE_NAME}.framework/Info.plist"
++  if [[ ! -f "$plist_path" ]]; then
++    plist_path="${staging_dir}/${PACKAGE_NAME}.framework/Versions/A/Resources/Info.plist"
++  fi
++  if [[ -f "$plist_path" ]]; then
++    local lower_name
++    lower_name=$(echo "$PACKAGE_NAME" | tr '[:upper:]' '[:lower:]')
++    /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier ${lower_name}.${PACKAGE_NAME}" "$plist_path" \
++      || log "warning: could not rewrite CFBundleIdentifier in ${plist_path}"
++  fi
++
+   # Modules and Headers live at the framework root on flat (iOS/tvOS) bundles
+   # and inside Versions/A on versioned (macOS/Catalyst) bundles.
+   local framework_root="${staging_dir}/${PACKAGE_NAME}.framework"

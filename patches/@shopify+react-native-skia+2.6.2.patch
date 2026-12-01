@@ -1,0 +1,1018 @@
+diff --git a/node_modules/@shopify/react-native-skia/android/CMakeLists.txt b/node_modules/@shopify/react-native-skia/android/CMakeLists.txt
+index 1b085e6..3280c2e 100644
+--- a/node_modules/@shopify/react-native-skia/android/CMakeLists.txt
++++ b/node_modules/@shopify/react-native-skia/android/CMakeLists.txt
+@@ -104,6 +104,8 @@ add_library(
+         "${PROJECT_SOURCE_DIR}/../cpp/jsi/JsiPromises.cpp"
+ 
+         "${PROJECT_SOURCE_DIR}/../cpp/rnskia/RNSkManager.cpp"
++        # VibeSDR: exported Skia image/path API for libvibelocalsdr
++        "${PROJECT_SOURCE_DIR}/../cpp/rnskia/VibeExport.cpp"
+ 
+         "${PROJECT_SOURCE_DIR}/../cpp/api/third_party/CSSColorParser.cpp"
+         "${PROJECT_SOURCE_DIR}/../cpp/api/third_party/base64.cpp"
+diff --git a/node_modules/@shopify/react-native-skia/android/cpp/rnskia-android/RNSkAndroidPlatformContext.h b/node_modules/@shopify/react-native-skia/android/cpp/rnskia-android/RNSkAndroidPlatformContext.h
+index f9f8a15..22ac9af 100644
+--- a/node_modules/@shopify/react-native-skia/android/cpp/rnskia-android/RNSkAndroidPlatformContext.h
++++ b/node_modules/@shopify/react-native-skia/android/cpp/rnskia-android/RNSkAndroidPlatformContext.h
+@@ -18,6 +18,7 @@
+ #include "JniPlatformContext.h"
+ #include "RNSkAndroidVideo.h"
+ #include "RNSkPlatformContext.h"
++#include "RNSkRenderThread.h"
+ 
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wdocumentation"
+@@ -226,6 +227,24 @@ public:
+     _jniPlatformContext->runTaskOnMainThread(std::move(task));
+   }
+ 
++#if !defined(SK_GRAPHITE)
++  // VIBESDR PATCH: every canvas draws on the SkiaRender thread (RNSkRenderThread.h).
++  void runOnRenderThread(std::function<void()> task) override {
++    if (RNSkRenderThread::enabled()) {
++      RNSkRenderThread::instance().post(std::move(task));
++    } else {
++      runOnMainThread(std::move(task));
++    }
++  }
++  void runOnRenderThreadSync(const std::function<void()> &task) override {
++    if (RNSkRenderThread::enabled()) {
++      RNSkRenderThread::instance().runSync(task);
++    } else {
++      task();
++    }
++  }
++#endif
++
+   sk_sp<SkImage> takeScreenshotFromViewTag(size_t tag) override {
+     return _jniPlatformContext->takeScreenshotFromViewTag(tag);
+   }
+diff --git a/node_modules/@shopify/react-native-skia/android/cpp/rnskia-android/RNSkOpenGLCanvasProvider.cpp b/node_modules/@shopify/react-native-skia/android/cpp/rnskia-android/RNSkOpenGLCanvasProvider.cpp
+index e8e4c03..5c85dc5 100644
+--- a/node_modules/@shopify/react-native-skia/android/cpp/rnskia-android/RNSkOpenGLCanvasProvider.cpp
++++ b/node_modules/@shopify/react-native-skia/android/cpp/rnskia-android/RNSkOpenGLCanvasProvider.cpp
+@@ -6,6 +6,13 @@
+ #include <memory>
+ 
+ #include "RNSkLog.h"
++#include <GLES2/gl2.h>
++#include <EGL/egl.h>
++#include <EGL/eglext.h>
++#include <android/log.h>
++#include <sys/system_properties.h>
++#include <chrono>
++#include <map>
+ 
+ #if defined(SK_GRAPHITE)
+ #include "RNDawnContext.h"
+@@ -23,15 +30,69 @@
+ 
+ namespace RNSkia {
+ 
++// VIBESDR PATCH — ONE FRAME IN FLIGHT ON THE SKIA RENDER THREAD.
++// Every canvas draws on SkiaRender (RNSkRenderThread.h), and eglSwapBuffers returns before the GPU has done the
++// work. On a weak GPU (Galaxy XCover 4s, Mali-G71 MP2, 2026-10-12) the thread then queued frame after frame of the
++// full-screen waterfall shader, the GPU's queue filled, and the app's OWN composition (HWUI, every other view) waited
++// behind it: the waterfall stalled for 4-14 display frames at a time and then jumped — "slide show". A glFinish
++// after each draw (a timing diagnostic) hid it by accident. The real fix: before a draw, wait until the PREVIOUS
++// draw (any canvas) has finished on the GPU — a fence, so the CPU still records while the GPU works. Redraw
++// requests are already coalesced per view, so the frame drawn after the wait is always the newest.
++// Kill switch: `adb shell setprop debug.rnskia.pace 0` (read once).
++namespace {
++EGLSyncKHR gLastFence = EGL_NO_SYNC_KHR;
++EGLDisplay gFenceDisplay = EGL_NO_DISPLAY;
++PFNEGLCREATESYNCKHRPROC pCreateSync = nullptr;
++PFNEGLCLIENTWAITSYNCKHRPROC pClientWait = nullptr;
++PFNEGLDESTROYSYNCKHRPROC pDestroySync = nullptr;
++bool paceEnabled() {
++  static const bool on = [] {
++    char v[PROP_VALUE_MAX] = {0};
++    __system_property_get("debug.rnskia.pace", v);
++    if (v[0] == '0') return false;
++    pCreateSync = (PFNEGLCREATESYNCKHRPROC)eglGetProcAddress("eglCreateSyncKHR");
++    pClientWait = (PFNEGLCLIENTWAITSYNCKHRPROC)eglGetProcAddress("eglClientWaitSyncKHR");
++    pDestroySync = (PFNEGLDESTROYSYNCKHRPROC)eglGetProcAddress("eglDestroySyncKHR");
++    return pCreateSync && pClientWait && pDestroySync;   // no fence sync (EGL_KHR_fence_sync) → stock behaviour
++  }();
++  return on;
++}
++void waitPreviousFrame() {
++  if (gLastFence == EGL_NO_SYNC_KHR) return;
++  // Bounded: a lost fence must never hang the thread (100 ms ≫ any frame).
++  pClientWait(gFenceDisplay, gLastFence, 0, 100000000ull);
++  pDestroySync(gFenceDisplay, gLastFence);
++  gLastFence = EGL_NO_SYNC_KHR;
++}
++void fenceThisFrame() {
++  EGLDisplay d = eglGetCurrentDisplay();
++  if (d == EGL_NO_DISPLAY) return;
++  EGLSyncKHR f = pCreateSync(d, EGL_SYNC_FENCE_KHR, nullptr);
++  if (f == EGL_NO_SYNC_KHR) return;
++  glFlush();   // the fence must reach the GPU, or the wait could only time out
++  gLastFence = f;
++  gFenceDisplay = d;
++}
++} // namespace
++
+ RNSkOpenGLCanvasProvider::RNSkOpenGLCanvasProvider(
+     std::function<void()> requestRedraw,
+     std::shared_ptr<RNSkia::RNSkPlatformContext> platformContext)
+     : RNSkCanvasProvider(std::move(requestRedraw)),
+       _platformContext(std::move(platformContext)) {}
+ 
+-RNSkOpenGLCanvasProvider::~RNSkOpenGLCanvasProvider() = default;
++RNSkOpenGLCanvasProvider::~RNSkOpenGLCanvasProvider() {
++  // VIBESDR PATCH: the EGL surface goes on the thread whose context made it.
++  if (_surfaceHolder) {
++    _platformContext->runOnRenderThreadSync([this]() {
++      std::lock_guard<std::mutex> lock(_holderMx);
++      _surfaceHolder = nullptr;
++    });
++  }
++}
+ 
+ int RNSkOpenGLCanvasProvider::getWidth() {
++  std::lock_guard<std::mutex> lock(_holderMx);
+   if (_surfaceHolder) {
+     return _surfaceHolder->getWidth();
+   }
+@@ -39,6 +100,7 @@ int RNSkOpenGLCanvasProvider::getWidth() {
+ }
+ 
+ int RNSkOpenGLCanvasProvider::getHeight() {
++  std::lock_guard<std::mutex> lock(_holderMx);
+   if (_surfaceHolder) {
+     return _surfaceHolder->getHeight();
+   }
+@@ -63,10 +125,47 @@ bool RNSkOpenGLCanvasProvider::renderToCanvas(
+       }
+     }
+     if (surface) {
++      // VIBESDR DIAGNOSTIC (off by default): `setprop debug.rnskia.gputime 1` — time each draw INCLUDING the GPU (glFinish
++      // after the swap), per canvas, logged every 5 s as VibeGpu. Serialises the render thread: measurement only.
++      static const bool diag = [] {
++        char v[PROP_VALUE_MAX] = {0};
++        __system_property_get("debug.rnskia.gputime", v);
++        return v[0] == '1';
++      }();
++      if (paceEnabled()) waitPreviousFrame();
++      const auto t0 = std::chrono::steady_clock::now();
+       // Draw into canvas using callback
+       cb(surface->getCanvas());
++      const auto t1 = std::chrono::steady_clock::now();
+       // Swap buffers and show on screen
+       _surfaceHolder->present();
++      if (paceEnabled()) fenceThisFrame();
++      if (diag) {
++        glFinish();
++        const auto t2 = std::chrono::steady_clock::now();
++        struct St { int n = 0; double cpu = 0, tot = 0, mx = 0; int w = 0, h = 0; };
++        static std::map<const void *, St> stats;
++        static auto lastLog = t2;
++        St &st = stats[this];
++        st.n++;
++        st.w = getWidth(); st.h = getHeight();
++        const double cpu = std::chrono::duration<double, std::milli>(t1 - t0).count();
++        const double tot = std::chrono::duration<double, std::milli>(t2 - t0).count();
++        st.cpu += cpu; st.tot += tot; if (tot > st.mx) st.mx = tot;
++        const double since = std::chrono::duration<double, std::milli>(t2 - lastLog).count();
++        if (since >= 5000) {
++          double busy = 0;
++          for (auto &kv : stats) {
++            const St &x = kv.second;
++            busy += x.tot;
++            __android_log_print(ANDROID_LOG_INFO, "VibeGpu", "%dx%d: %.1f draws/s record %.2f ms, draw+GPU %.2f ms avg, %.1f max",
++                                x.w, x.h, x.n * 1000.0 / since, x.cpu / x.n, x.tot / x.n, x.mx);
++          }
++          __android_log_print(ANDROID_LOG_INFO, "VibeGpu", "render thread busy %.0f %%", busy / since * 100);
++          stats.clear();
++          lastLog = t2;
++        }
++      }
+       return true;
+     } else {
+       // the render context did not provide a surface
+@@ -80,7 +179,11 @@ void RNSkOpenGLCanvasProvider::surfaceAvailable(jobject jSurfaceTexture,
+                                                 int width, int height,
+                                                 bool opaque) {
+   // Release the old surface
+-  _surfaceHolder = nullptr;
++  // VIBESDR PATCH: on the render thread (its context made it), and only after any draw in flight.
++  _platformContext->runOnRenderThreadSync([this]() {
++    std::lock_guard<std::mutex> lock(_holderMx);
++    _surfaceHolder = nullptr;
++  });
+ 
+   // Create renderer!
+   ANativeWindow *window = nullptr;
+@@ -110,7 +213,12 @@ void RNSkOpenGLCanvasProvider::surfaceAvailable(jobject jSurfaceTexture,
+ #if defined(SK_GRAPHITE)
+   _surfaceHolder = DawnContext::getInstance().MakeWindow(window, width, height);
+ #else
+-  _surfaceHolder = OpenGLContext::getInstance().MakeWindow(window);
++  // VIBESDR PATCH: made on the render thread, with ITS GL context.
++  _platformContext->runOnRenderThreadSync([this, window]() {
++    auto holder = OpenGLContext::getInstance().MakeWindow(window);
++    std::lock_guard<std::mutex> lock(_holderMx);
++    _surfaceHolder = std::move(holder);
++  });
+ #endif
+ 
+   // Post redraw request to ensure we paint in the next draw cycle.
+@@ -119,7 +227,11 @@ void RNSkOpenGLCanvasProvider::surfaceAvailable(jobject jSurfaceTexture,
+ void RNSkOpenGLCanvasProvider::surfaceDestroyed() {
+   // destroy the renderer (a unique pointer so the dtor will be called
+   // immediately.)
+-  _surfaceHolder = nullptr;
++  // VIBESDR PATCH: on the render thread, and WAIT — Android frees the surface when this returns.
++  _platformContext->runOnRenderThreadSync([this]() {
++    std::lock_guard<std::mutex> lock(_holderMx);
++    _surfaceHolder = nullptr;
++  });
+   if (_jSurfaceTexture) {
+     JNIEnv *env = facebook::jni::Environment::current();
+     env->DeleteGlobalRef(_jSurfaceTexture);
+@@ -135,11 +247,17 @@ void RNSkOpenGLCanvasProvider::surfaceSizeChanged(jobject jSurface, int width,
+     return;
+   }
+ 
+-  if (_surfaceHolder == nullptr) {
+-    _surfaceHolder = nullptr;
++  bool have;
++  {
++    std::lock_guard<std::mutex> lock(_holderMx);
++    have = _surfaceHolder != nullptr;
++  }
++  if (!have) {
+     surfaceAvailable(jSurface, width, height, opaque);
+   } else {
+-    _surfaceHolder->resize(width, height);
++    // VIBESDR PATCH: resized on the render thread.
++    _platformContext->runOnRenderThreadSync(
++        [this, width, height]() { _surfaceHolder->resize(width, height); });
+   }
+ 
+   // Redraw after size change
+diff --git a/node_modules/@shopify/react-native-skia/android/cpp/rnskia-android/RNSkOpenGLCanvasProvider.h b/node_modules/@shopify/react-native-skia/android/cpp/rnskia-android/RNSkOpenGLCanvasProvider.h
+index ca5768d..263bdd4 100644
+--- a/node_modules/@shopify/react-native-skia/android/cpp/rnskia-android/RNSkOpenGLCanvasProvider.h
++++ b/node_modules/@shopify/react-native-skia/android/cpp/rnskia-android/RNSkOpenGLCanvasProvider.h
+@@ -3,6 +3,7 @@
+ #include <fbjni/fbjni.h>
+ 
+ #include <memory>
++#include <mutex>
+ 
+ #include "RNSkView.h"
+ #include "RNWindowContext.h"
+@@ -35,6 +36,9 @@ public:
+ 
+ private:
+   std::unique_ptr<WindowContext> _surfaceHolder = nullptr;
++  // VIBESDR PATCH: _surfaceHolder is created, resized, drawn and destroyed on the render thread; this guards
++  // the size readers on other threads against the swap.
++  std::mutex _holderMx;
+   std::shared_ptr<RNSkPlatformContext> _platformContext;
+   jobject _jSurfaceTexture = nullptr;
+   jmethodID _updateTexImageMethod = nullptr;
+diff --git a/node_modules/@shopify/react-native-skia/android/cpp/rnskia-android/RNSkRenderThread.h b/node_modules/@shopify/react-native-skia/android/cpp/rnskia-android/RNSkRenderThread.h
+new file mode 100644
+index 0000000..d3b88d2
+--- /dev/null
++++ b/node_modules/@shopify/react-native-skia/android/cpp/rnskia-android/RNSkRenderThread.h
+@@ -0,0 +1,297 @@
++#pragma once
++
++// VIBESDR PATCH — ONE SKIA RENDER THREAD FOR EVERY CANVAS (Android, OpenGL).
++//
++// Stock react-native-skia draws each canvas SYNCHRONOUSLY ON THE UI THREAD: setting a new picture calls
++// requestRedraw → runOnMainThread, and from the UI thread that runs at once — make the GL context current,
++// replay the picture, swap. Measured on a Galaxy XCover 4s (2026-10-12, VibeSDR, per-canvas timers in
++// Container.native.ts): the waterfall canvas 2.7 ms × 58/s, the spectrum 3.7 ms × 31/s — ~300 ms of every
++// second of the UI thread, half of all it did, and the UI thread was the frame limit.
++// Here every canvas draws on ONE dedicated thread with its own GL context (OpenGLContext is thread_local, so
++// that comes for free); the UI thread only records the picture (~0.15 ms) and hands it over. Surface create /
++// resize / destroy run on the same thread (an EGL window surface belongs to the context that draws it) and
++// the UI thread WAITS for them, so a surface can never be torn down mid-draw.
++// Kill switch: `adb shell setprop debug.rnskia.renderthread 0` (read once, at the first canvas).
++
++#include <android/api-level.h>
++#include <android/choreographer.h>
++#include <android/looper.h>
++#include <sys/eventfd.h>
++#include <dlfcn.h>
++#include <sys/prctl.h>
++#include <unistd.h>
++#include <sys/resource.h>
++#include <sys/system_properties.h>
++
++#include <chrono>
++#include <condition_variable>
++#include <deque>
++#include <vector>
++#include <functional>
++#include <future>
++#include <mutex>
++#include <queue>
++#include <thread>
++
++#include <fbjni/fbjni.h>
++
++#include "RNSkLog.h"
++
++namespace RNSkia {
++
++class RNSkRenderThread {
++public:
++  static bool enabled() {
++    static const bool on = [] {
++      char v[PROP_VALUE_MAX] = {0};
++      __system_property_get("debug.rnskia.renderthread", v);
++      return v[0] != '0';
++    }();
++    return on;
++  }
++
++  static RNSkRenderThread &instance() {
++    static RNSkRenderThread t;
++    return t;
++  }
++
++  bool isCurrent() const { return std::this_thread::get_id() == _id; }
++
++  // ★★★ VSYNC-TIED DRAWS (2026-10-13, Moto G35): the analogue needle juddered in some PHASES and not others — the shade,
++  //   a rotation or an app switch flipped it ("a rotate to landscape and back restored it"). Draws ran the moment they
++  //   were asked for, so where they finished relative to RenderThread's latch of the TextureView drifted with whatever
++  //   last disturbed the timing; near the latch a frame was sometimes taken and sometimes missed — 0, 2, 1, 1, 0, 2.
++  //   Now redraw requests are collected and drawn on this thread's OWN Choreographer callback, and at each vsync only
++  //   requests made BEFORE that vsync are drawn — the UI thread's animation callbacks post theirs just after it, so
++  //   every frame takes exactly one vsync, never sometimes one and sometimes two. Surface create / resize / destroy
++  //   (runSync) still run at once. Kill switch: `adb shell setprop debug.rnskia.vsync 0` (draw at once, as before).
++  static bool vsyncOn() {
++    static const bool on = [] {
++      char v[PROP_VALUE_MAX] = {0};
++      __system_property_get("debug.rnskia.vsync", v);
++      return v[0] != '0';
++    }();
++    return on;
++  }
++
++  void post(std::function<void()> task) {
++    {
++      std::lock_guard<std::mutex> lock(_mx);
++      if (vsyncOn()) _frameQ.push_back({nowNs(), std::move(task)});
++      else _queue.push(std::move(task));
++    }
++    wake();
++  }
++
++  // Runs `task` on the render thread and waits for it. Never called FROM the render thread's own tasks in a
++  // way that waits on another thread, so this cannot deadlock.
++  void runSync(const std::function<void()> &task) {
++    if (isCurrent()) {
++      task();
++      return;
++    }
++    std::promise<void> done;
++    auto f = done.get_future();
++    {
++      std::lock_guard<std::mutex> lock(_mx);
++      _queue.push([&task, &done] {
++        task();
++        done.set_value();
++      });
++    }
++    wake();
++    f.wait();
++  }
++
++private:
++  RNSkRenderThread() {
++    _efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
++    std::promise<std::thread::id> started;
++    auto f = started.get_future();
++    std::thread([this, &started] {
++      prctl(PR_SET_NAME, "SkiaRender");
++      setpriority(PRIO_PROCESS, 0, -10); // = THREAD_PRIORITY_URGENT_DISPLAY, the RenderThread's own class
++      started.set_value(std::this_thread::get_id());
++      facebook::jni::ThreadScope scope; // attached for its whole life (updateTexImage is a JNI call)
++      loop();
++    }).detach();
++    _id = f.get();
++  }
++
++  static int64_t nowNs() {
++    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
++        .count();   // CLOCK_MONOTONIC — the clock Choreographer's frame times are on
++  }
++
++  void wake() {
++    uint64_t one = 1;
++    (void)write(_efd, &one, sizeof one);
++  }
++
++  // ★★★ PERFORMANCE HINT (ADPF, Android 13+): THIS THREAD'S DRAWS ARE FRAME WORK. Measured on a Moto G35, 2026-10-12:
++  //   the UI thread, RenderThread and SkiaRender all sat on one A76 clocked at 614 MHz of its 2210 — the governor
++  //   judges a core by how busy it looks, and bursty draws look idle. HWUI already puts the UI thread and RenderThread
++  //   in a hint session; SkiaRender, ours, was in none. Each frame's draws are reported against a target, and the
++  //   governor raises the clock to meet it — what iOS does for its render threads unasked. Target 8 ms (half a 60 Hz
++  //   frame). Below API 33, or with no vendor support, nothing happens. Kill switch: `setprop debug.rnskia.hint 0`.
++  struct Hint {
++    void *session = nullptr;
++    int (*report)(void *, int64_t) = nullptr;
++  };
++  static Hint makeHint() {
++    Hint h;
++    char v[PROP_VALUE_MAX] = {0};
++    __system_property_get("debug.rnskia.hint", v);
++    if (v[0] == '0' || android_get_device_api_level() < 33) return h;
++    void *lib = dlopen("libandroid.so", RTLD_NOW);
++    if (!lib) return h;
++    auto getManager = (void *(*)())dlsym(lib, "APerformanceHint_getManager");
++    auto create = (void *(*)(void *, const int32_t *, size_t, int64_t))dlsym(lib, "APerformanceHint_createSession");
++    h.report = (int (*)(void *, int64_t))dlsym(lib, "APerformanceHint_reportActualWorkDuration");
++    if (!getManager || !create || !h.report) { h.report = nullptr; return h; }
++    void *mgr = getManager();
++    if (!mgr) { h.report = nullptr; return h; }
++    const int32_t tid = (int32_t)gettid();
++    h.session = create(mgr, &tid, 1, 8000000LL);
++    if (!h.session) h.report = nullptr;
++    return h;
++  }
++
++  void runTask(std::function<void()> &task) {
++    try {
++      if (task) task();
++    } catch (const std::exception &e) {
++      RNSkLogger::logToConsole("SkiaRender task threw: %s", e.what());
++    } catch (...) {
++      RNSkLogger::logToConsole("SkiaRender task threw");
++    }
++  }
++
++  // Immediate work: runSync tasks, and (vsync off) every task. Reported to the hint as one burst.
++  void runImmediate() {
++    const int64_t t0 = nowNs();
++    bool any = false;
++    for (;;) {
++      std::function<void()> task;
++      {
++        std::lock_guard<std::mutex> lock(_mx);
++        if (_queue.empty()) break;
++        task = std::move(_queue.front());
++        _queue.pop();
++      }
++      any = true;
++      runTask(task);
++    }
++    if (any && _hint.report) _hint.report(_hint.session, nowNs() - t0);
++  }
++
++  void maybePostFrame() {
++    if (_framePosted || !_choreo) return;
++    {
++      std::lock_guard<std::mutex> lock(_mx);
++      if (_frameQ.empty()) return;
++    }
++    _framePosted = true;
++    if (_post64) _post64(_choreo, &RNSkRenderThread::onFrame64, this);
++    else if (_post32) _post32(_choreo, &RNSkRenderThread::onFrame32, this);
++  }
++
++  static void onFrame64(int64_t frameTimeNanos, void *d) { static_cast<RNSkRenderThread *>(d)->frame(frameTimeNanos); }
++  // ★★★ THE 32-BIT FRAME TIME (NickB, Moto G6, Android 9, 2026-10-16: "waterfall does not appear" — audio fine).
++  //   postFrameCallback64 is API 29+, so on Android 7-9 the only callback is this one, and its frame time is a `long`.
++  //   The Moto G6 runs a 32-BIT userspace on its 64-bit SoC: there `long` is 32 bits and Android hands over the vsync
++  //   time TRUNCATED to its low 32 bits — the very bug API 29 added the 64-bit call to fix. Compared with the full
++  //   64-bit request times in frame(), no request was ever "before this vsync", so nothing was ever drawn: the queue
++  //   re-posted itself every vsync for ever and every vsync-tied canvas (waterfall, spectrum) stayed blank.
++  //   Rebuild the full time from the low 32 bits and our own clock (the same CLOCK_MONOTONIC): the vsync is at most a
++  //   few ms in the past, far inside the 4.29 s the low bits cover. Done whatever `long`'s width — exact on 64-bit
++  //   too, so the API 24-28 path is ONE code path on every phone (and testable on a 64-bit API 28 emulator).
++  static void onFrame32(long frameTimeNanos, void *d) {
++    const int64_t now = nowNs();
++    const uint32_t back = (uint32_t)now - (uint32_t)(uint64_t)frameTimeNanos;   // now − vsync, mod 2^32
++    // A vsync "in the future" or over a second old cannot be real: take now, which draws everything already asked for.
++    const int64_t vsync = back < 1000000000u ? now - (int64_t)back : now;
++    static_cast<RNSkRenderThread *>(d)->frame(vsync);
++  }
++
++  void frame(int64_t vsyncNs) {
++    _framePosted = false;
++    std::vector<std::function<void()>> due;
++    const int64_t now = nowNs();
++    {
++      std::lock_guard<std::mutex> lock(_mx);
++      auto it = _frameQ.begin();
++      while (it != _frameQ.end()) {
++        // ★ Belt and braces: a request older than 100 ms is drawn whatever the vsync says. A redraw must never hang on
++        //   a timestamp we cannot vouch for (a vendor Choreographer on another clock) — a late frame beats a blank one.
++        if (it->first < vsyncNs || now - it->first > 100000000LL) {
++          due.push_back(std::move(it->second));
++          it = _frameQ.erase(it);
++        }
++        else ++it;
++      }
++    }
++    if (!due.empty()) {
++      const int64_t t0 = nowNs();
++      for (auto &t : due) runTask(t);
++      if (_hint.report) _hint.report(_hint.session, nowNs() - t0);
++    }
++    runImmediate();
++    maybePostFrame();   // requests made after this vsync: the next one
++  }
++
++  static int onFd(int fd, int, void *d) {
++    auto *self = static_cast<RNSkRenderThread *>(d);
++    uint64_t n;
++    while (read(fd, &n, sizeof n) > 0) {}
++    self->runImmediate();
++    self->maybePostFrame();
++    return 1;   // keep the fd registered
++  }
++
++  void loop() {
++    _hint = makeHint();
++    ALooper *looper = ALooper_prepare(0);
++    ALooper_addFd(looper, _efd, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, &RNSkRenderThread::onFd, this);
++    _choreo = vsyncOn() ? AChoreographer_getInstance() : nullptr;
++    if (_choreo) {
++      void *lib = dlopen("libandroid.so", RTLD_NOW);
++      if (lib) {
++        _post64 = (void (*)(AChoreographer *, void (*)(int64_t, void *), void *))dlsym(lib, "AChoreographer_postFrameCallback64");
++        if (!_post64) _post32 = (void (*)(AChoreographer *, void (*)(long, void *), void *))dlsym(lib, "AChoreographer_postFrameCallback");
++      }
++      if (!_post64 && !_post32) _choreo = nullptr;
++    }
++    if (!_choreo && vsyncOn()) {
++      // No Choreographer here: draw at once, as before, so nothing is ever left undrawn.
++      std::lock_guard<std::mutex> lock(_mx);
++      _vsyncFallback = true;
++    }
++    for (;;) {
++      ALooper_pollOnce(-1, nullptr, nullptr, nullptr);
++      if (_vsyncFallback) {   // move any frame requests to the immediate queue
++        std::vector<std::function<void()>> due;
++        {
++          std::lock_guard<std::mutex> lock(_mx);
++          for (auto &e : _frameQ) _queue.push(std::move(e.second));
++          _frameQ.clear();
++        }
++        runImmediate();
++      }
++    }
++  }
++
++  std::thread::id _id;
++  std::mutex _mx;
++  std::queue<std::function<void()>> _queue;                          // immediate (runSync; all, with vsync off)
++  std::deque<std::pair<int64_t, std::function<void()>>> _frameQ;     // redraws, with the time they were asked for
++  int _efd = -1;
++  AChoreographer *_choreo = nullptr;
++  void (*_post64)(AChoreographer *, void (*)(int64_t, void *), void *) = nullptr;
++  void (*_post32)(AChoreographer *, void (*)(long, void *), void *) = nullptr;
++  bool _framePosted = false;
++  bool _vsyncFallback = false;
++  Hint _hint;
++};
++
++} // namespace RNSkia
+diff --git a/node_modules/@shopify/react-native-skia/android/src/main/java/com/shopify/reactnative/skia/SkiaTextureView.java b/node_modules/@shopify/react-native-skia/android/src/main/java/com/shopify/reactnative/skia/SkiaTextureView.java
+index d776590..6c6b05a 100644
+--- a/node_modules/@shopify/react-native-skia/android/src/main/java/com/shopify/reactnative/skia/SkiaTextureView.java
++++ b/node_modules/@shopify/react-native-skia/android/src/main/java/com/shopify/reactnative/skia/SkiaTextureView.java
+@@ -47,6 +47,22 @@ public class SkiaTextureView extends TextureView implements TextureView.SurfaceT
+         return true;
+     }
+ 
++    /* VIBESDR PATCH — REPAINT WHEN THE WINDOW COMES BACK (2026-10-13, Moto G35). After saving a recording to Google
++     * Drive and returning, the tuning and zoom drums and part of the status row were BLANK until touched or rotated.
++     * Android may drop a hidden window's layers; canvases that draw every frame (waterfall, spectrum) refill on their
++     * own, but a still canvas only draws when its picture changes, so nothing asked it to paint again. A rotation fixed
++     * it because a size change always redraws — so returning to view takes that same path: the native size-change
++     * handler resizes the surface (a no-op at the same size) and redraws the current picture. One redraw per canvas on
++     * each return, nothing otherwise. */
++    @Override
++    protected void onWindowVisibilityChanged(int visibility) {
++        super.onWindowVisibilityChanged(visibility);
++        if (visibility == VISIBLE && isAvailable() && getWidth() > 0 && getHeight() > 0) {
++            SurfaceTexture st = getSurfaceTexture();
++            if (st != null) mApi.onSurfaceTextureChanged(st, getWidth(), getHeight());
++        }
++    }
++
+     private long _prevTimestamp = 0;
+     @Override
+     public void onSurfaceTextureUpdated(@NonNull SurfaceTexture surface) {
+diff --git a/node_modules/@shopify/react-native-skia/cpp/api/JsiSkHostObjects.h b/node_modules/@shopify/react-native-skia/cpp/api/JsiSkHostObjects.h
+index 756476f..7cf2b2d 100644
+--- a/node_modules/@shopify/react-native-skia/cpp/api/JsiSkHostObjects.h
++++ b/node_modules/@shopify/react-native-skia/cpp/api/JsiSkHostObjects.h
+@@ -42,6 +42,14 @@ public:
+    */
+   virtual std::string getObjectType() const = 0;
+ 
++  /**
++   * VibeSDR: public read of the platform context so the exported
++   * vibe_rnskia API (VibeExport.cpp) can take it from any Skia host object.
++   */
++  std::shared_ptr<RNSkPlatformContext> vibePlatformContext() const {
++    return _context;
++  }
++
+ protected:
+   /**
+    * @return A pointer to the platform context
+@@ -138,14 +146,24 @@ public:
+   /**
+    * Updates the inner object with a new version of the object.
+    */
+-  void setObject(T object) { _object = object; }
++  void setObject(T object) { _object = std::move(object); }
++
++  /**
++   * VibeSDR: mark this object as created without external memory pressure,
++   * so dispose() skips setExternalMemoryPressure. Set before handing to JS.
++   */
++  void setVibeNoMemoryPressure() { _vibeNoMemoryPressure = true; }
+ 
+   /**
+    * Dispose function that can be exposed to JS by using the JSI_API_TYPENAME
+    * macro.
+    */
+   JSI_HOST_FUNCTION(dispose) {
+-    if (!isDisposed()) {
++    // VibeSDR: objects made by vibe_rnskia::wrapImage/wrapPath were created
++    // with NO external memory pressure, so there is nothing to lower here -
++    // and setExternalMemoryPressure measured ~1 ms per dispose on a low-end
++    // phone at frame rate. Stock objects keep the stock path.
++    if (!_vibeNoMemoryPressure && !isDisposed()) {
+       thisValue.asObject(runtime).setExternalMemoryPressure(runtime,
+                                                             kMinMemoryPressure);
+     }
+@@ -202,6 +220,11 @@ private:
+    * Resource disposed flag.
+    */
+   std::atomic<bool> _isDisposed = {false};
++
++  /**
++   * VibeSDR: true = created without external memory pressure (see dispose).
++   */
++  bool _vibeNoMemoryPressure = false;
+ };
+ 
+ template <typename T>
+diff --git a/node_modules/@shopify/react-native-skia/cpp/rnskia/RNSkManager.cpp b/node_modules/@shopify/react-native-skia/cpp/rnskia/RNSkManager.cpp
+index 60ac527..71d869f 100644
+--- a/node_modules/@shopify/react-native-skia/cpp/rnskia/RNSkManager.cpp
++++ b/node_modules/@shopify/react-native-skia/cpp/rnskia/RNSkManager.cpp
+@@ -23,6 +23,12 @@
+ #include "rnwgpu/api/descriptors/GPUTextureUsage.h"
+ #endif
+ 
++// VibeSDR: VibeExport.cpp keeps the current platform context for the
++// exported vibe_rnskia::wrapImage/wrapPath.
++namespace vibe_rnskia {
++void vibeSetPlatformContext(std::shared_ptr<RNSkia::RNSkPlatformContext>);
++} // namespace vibe_rnskia
++
+ namespace RNSkia {
+ namespace jsi = facebook::jsi;
+ 
+@@ -34,6 +40,8 @@ RNSkManager::RNSkManager(
+       _jsCallInvoker(jsCallInvoker),
+       _viewApi(std::make_shared<RNSkJsiViewApi>(platformContext)) {
+ 
++  vibe_rnskia::vibeSetPlatformContext(_platformContext);
++
+   // Register main runtime (used by both Skia and WebGPU bindings)
+   RNJsi::BaseRuntimeAwareCache::setMainJsRuntime(_jsRuntime);
+ 
+diff --git a/node_modules/@shopify/react-native-skia/cpp/rnskia/RNSkPictureView.h b/node_modules/@shopify/react-native-skia/cpp/rnskia/RNSkPictureView.h
+index 0059ea1..08216db 100644
+--- a/node_modules/@shopify/react-native-skia/cpp/rnskia/RNSkPictureView.h
++++ b/node_modules/@shopify/react-native-skia/cpp/rnskia/RNSkPictureView.h
+@@ -52,17 +52,23 @@ public:
+   }
+ 
+   void setPicture(sk_sp<SkPicture> picture) {
+-    _picture = picture;
++    {
++      std::lock_guard<std::mutex> lock(_pictureMx); // VIBESDR PATCH: set on UI, read on SkiaRender
++      _picture = picture;
++    }
+     _requestRedraw();
+   }
+ 
+-  sk_sp<SkPicture> getPicture() const { return _picture; }
++  sk_sp<SkPicture> getPicture() const {
++    std::lock_guard<std::mutex> lock(_pictureMx);
++    return _picture;
++  }
+ 
+ private:
+   bool performDraw(std::shared_ptr<RNSkCanvasProvider> canvasProvider) {
+     // Capture picture pointer to ensure thread safety - _picture can be
+     // modified from the JS thread while we're drawing on the render thread
+-    sk_sp<SkPicture> picture = _picture;
++    sk_sp<SkPicture> picture = getPicture();
+     auto pd = _platformContext->getPixelDensity();
+     return canvasProvider->renderToCanvas([=](SkCanvas *canvas) {
+       canvas->clear(SK_ColorTRANSPARENT);
+@@ -77,6 +83,7 @@ private:
+ 
+   std::shared_ptr<RNSkPlatformContext> _platformContext;
+   sk_sp<SkPicture> _picture;
++  mutable std::mutex _pictureMx;
+ };
+ 
+ class RNSkPictureView : public RNSkView {
+diff --git a/node_modules/@shopify/react-native-skia/cpp/rnskia/RNSkPlatformContext.h b/node_modules/@shopify/react-native-skia/cpp/rnskia/RNSkPlatformContext.h
+index 596bb93..4f1d95e 100644
+--- a/node_modules/@shopify/react-native-skia/cpp/rnskia/RNSkPlatformContext.h
++++ b/node_modules/@shopify/react-native-skia/cpp/rnskia/RNSkPlatformContext.h
+@@ -63,6 +63,13 @@ public:
+    */
+   virtual void runOnMainThread(std::function<void()> func) = 0;
+ 
++  // VIBESDR PATCH: where a canvas DRAWS. Default = the main thread, as before (iOS); Android overrides with
++  // its SkiaRender thread (RNSkRenderThread.h).
++  virtual void runOnRenderThread(std::function<void()> func) {
++    runOnMainThread(std::move(func));
++  }
++  virtual void runOnRenderThreadSync(const std::function<void()> &func) { func(); }
++
+   /**
+    * Takes a screenshot of a given view represented by the view tag
+    * @param tag React view tag
+diff --git a/node_modules/@shopify/react-native-skia/cpp/rnskia/RNSkView.h b/node_modules/@shopify/react-native-skia/cpp/rnskia/RNSkView.h
+index 5181c71..5f9ad5c 100644
+--- a/node_modules/@shopify/react-native-skia/cpp/rnskia/RNSkView.h
++++ b/node_modules/@shopify/react-native-skia/cpp/rnskia/RNSkView.h
+@@ -154,7 +154,7 @@ public:
+       // Capture a weak pointer to this
+       auto weakThis = std::weak_ptr<RNSkView>(shared_from_this());
+ 
+-      _platformContext->runOnMainThread([weakThis]() {
++      _platformContext->runOnRenderThread([weakThis]() { // VIBESDR PATCH (was runOnMainThread)
+         // Try to lock the weak pointer
+         if (auto strongThis = weakThis.lock()) {
+           // Only proceed if the object still exists
+@@ -168,7 +168,9 @@ public:
+   }
+ 
+   void redraw() {
+-    _renderer->renderImmediate(_canvasProvider);
++    // VIBESDR PATCH: on the render thread (the surface's GL context lives there); waits.
++    _platformContext->runOnRenderThreadSync(
++        [this]() { _renderer->renderImmediate(_canvasProvider); });
+     _redrawRequested = false;
+   }
+ 
+diff --git a/node_modules/@shopify/react-native-skia/cpp/rnskia/VibeExport.cpp b/node_modules/@shopify/react-native-skia/cpp/rnskia/VibeExport.cpp
+new file mode 100644
+index 0000000..943c9e4
+--- /dev/null
++++ b/node_modules/@shopify/react-native-skia/cpp/rnskia/VibeExport.cpp
+@@ -0,0 +1,134 @@
++// VibeSDR: see VibeExport.h for why this exists (hidden Skia symbols; the
++// per-dispose memory-pressure cost).
++
++#include "VibeExport.h"
++
++#include <memory>
++#include <mutex>
++#include <utility>
++
++#include "JsiSkHostObjects.h"
++#include "JsiSkImage.h"
++#include "JsiSkPath.h"
++#include "RNSkPlatformContext.h"
++
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdocumentation"
++#include "include/core/SkData.h"
++#include "include/core/SkImage.h"
++#include "include/core/SkImageInfo.h"
++#include "include/core/SkPathBuilder.h"
++#pragma clang diagnostic pop
++
++namespace vibe_rnskia {
++
++namespace jsi = facebook::jsi;
++using RNSkia::RNSkPlatformContext;
++
++namespace {
++// Written on the JS thread (RNSkManager ctor) and read on the UI runtime's
++// thread, so guarded. Holds the context alive across a reload until the new
++// RNSkManager replaces it.
++std::mutex gContextMutex;
++std::shared_ptr<RNSkPlatformContext> gContext;
++
++std::shared_ptr<RNSkPlatformContext> currentContext() {
++  std::lock_guard<std::mutex> lock(gContextMutex);
++  return gContext;
++}
++} // namespace
++
++// Called from RNSkManager's constructor (not part of the exported header).
++void vibeSetPlatformContext(std::shared_ptr<RNSkPlatformContext> context) {
++  std::lock_guard<std::mutex> lock(gContextMutex);
++  gContext = std::move(context);
++}
++
++void *makeGray8Image(const uint8_t *pixels, int width, int height,
++                     size_t rowBytes) {
++  if (pixels == nullptr || width <= 0 || height <= 0 ||
++      rowBytes < static_cast<size_t>(width)) {
++    return nullptr;
++  }
++  auto info = SkImageInfo::Make(width, height, kGray_8_SkColorType,
++                                kOpaque_SkAlphaType);
++  auto data = SkData::MakeWithCopy(pixels, rowBytes * height);
++  sk_sp<SkImage> image =
++      SkImages::RasterFromData(info, std::move(data), rowBytes);
++  return image.release(); // one ref, owned by the handle
++}
++
++void *makePolyPath(const float *xy, int nPoints, bool close) {
++  if (xy == nullptr || nPoints < 1) {
++    return nullptr;
++  }
++  auto builder = std::make_shared<SkPathBuilder>();
++  builder->incReserve(nPoints);
++  builder->moveTo(xy[0], xy[1]);
++  for (int i = 1; i < nPoints; ++i) {
++    builder->lineTo(xy[2 * i], xy[2 * i + 1]);
++  }
++  if (close) {
++    builder->close();
++  }
++  return new std::shared_ptr<SkPathBuilder>(std::move(builder));
++}
++
++void releaseImage(void *imageHandle) {
++  if (imageHandle != nullptr) {
++    static_cast<SkImage *>(imageHandle)->unref();
++  }
++}
++
++void releasePath(void *pathHandle) {
++  delete static_cast<std::shared_ptr<SkPathBuilder> *>(pathHandle);
++}
++
++bool setPlatformContextFrom(jsi::Runtime &rt, const jsi::Value &anySkiaHostObject) {
++  if (!anySkiaHostObject.isObject()) {
++    return false;
++  }
++  auto obj = anySkiaHostObject.asObject(rt);
++  if (!obj.isHostObject(rt)) {
++    return false;
++  }
++  auto skObj =
++      std::dynamic_pointer_cast<RNSkia::JsiSkHostObject>(obj.getHostObject(rt));
++  if (!skObj || !skObj->vibePlatformContext()) {
++    return false;
++  }
++  vibeSetPlatformContext(skObj->vibePlatformContext());
++  return true;
++}
++
++bool hasPlatformContext() { return currentContext() != nullptr; }
++
++jsi::Value wrapImage(jsi::Runtime &rt, void *imageHandle) {
++  if (imageHandle == nullptr) {
++    return jsi::Value::undefined();
++  }
++  // Adopt the handle's ref first so it is released even if we throw.
++  sk_sp<SkImage> image(static_cast<SkImage *>(imageHandle));
++  auto hostObject =
++      std::make_shared<RNSkia::JsiSkImage>(currentContext(), std::move(image));
++  hostObject->setVibeNoMemoryPressure();
++  // Plain createFromHostObject: NOT JSI_CREATE_HOST_OBJECT_WITH_MEMORY_PRESSURE.
++  return jsi::Object::createFromHostObject(rt, std::move(hostObject));
++}
++
++jsi::Value wrapPath(jsi::Runtime &rt, void *pathHandle) {
++  if (pathHandle == nullptr) {
++    return jsi::Value::undefined();
++  }
++  std::unique_ptr<std::shared_ptr<SkPathBuilder>> handle(
++      static_cast<std::shared_ptr<SkPathBuilder> *>(pathHandle));
++  // JsiSkPath has no shared_ptr constructor; build it empty, then swap our
++  // builder in so the points are not copied.
++  auto hostObject =
++      std::make_shared<RNSkia::JsiSkPath>(currentContext(), SkPathBuilder());
++  hostObject->setObject(std::move(*handle));
++  hostObject->setVibeNoMemoryPressure();
++  return jsi::Object::createFromHostObject(rt, std::move(hostObject));
++}
++
++} // namespace vibe_rnskia
+diff --git a/node_modules/@shopify/react-native-skia/cpp/rnskia/VibeExport.h b/node_modules/@shopify/react-native-skia/cpp/rnskia/VibeExport.h
+new file mode 100644
+index 0000000..8eba2be
+--- /dev/null
++++ b/node_modules/@shopify/react-native-skia/cpp/rnskia/VibeExport.h
+@@ -0,0 +1,79 @@
++#pragma once
++
++// VibeSDR: a tiny EXPORTED API compiled inside librnskia (Android) / the
++// react-native-skia pod (iOS) so our own native library can build Skia raster
++// images and paths on any thread and hand them to a worklet runtime as
++// ordinary SkImage / SkPath host objects.
++//
++// WHY: react-native-skia links Skia statically with hidden visibility, so
++// SkImages::RasterFromData, SkData, SkPathBuilder ... are NOT exported from
++// librnskia.so - an outside library cannot call Skia directly. This header
++// deliberately includes NO Skia headers: every Skia object crosses the
++// boundary as an opaque void* handle.
++//
++// HANDLE OWNERSHIP: a handle from make* is owned by the caller until it is
++// either ADOPTED by wrap* (the host object then owns it; do not release it) or
++// dropped with release*. Exactly one of the two, exactly once.
++
++#include <cstddef>
++#include <cstdint>
++
++#include <jsi/jsi.h>
++
++#define VIBE_RNSKIA_EXPORT __attribute__((visibility("default")))
++
++namespace vibe_rnskia {
++
++// --- Any thread, no GPU context needed --------------------------------------
++
++/**
++ * Copies width*height Gray_8 pixels (rowBytes stride, >= width) into a new
++ * SkData and returns a raster SkImage (kGray_8, opaque alpha) as an opaque
++ * handle (a ref'd SkImage* released from sk_sp), or nullptr on bad arguments.
++ */
++VIBE_RNSKIA_EXPORT void *makeGray8Image(const uint8_t *pixels, int width,
++                                        int height, size_t rowBytes);
++
++/**
++ * Builds a polyline path: moveTo(xy[0],xy[1]), lineTo for the remaining
++ * nPoints-1 points (xy is interleaved x,y floats, 2*nPoints of them),
++ * optional close(). The handle is a heap `std::shared_ptr<SkPathBuilder>*` -
++ * the type JsiSkPath (JsiSkWrappingSharedPtrHostObject<SkPathBuilder>) holds,
++ * so wrapPath adopts it without copying the points. nullptr if nPoints < 1.
++ */
++VIBE_RNSKIA_EXPORT void *makePolyPath(const float *xy, int nPoints,
++                                      bool close);
++
++/** Drop a handle that was never wrapped. nullptr is a no-op. */
++VIBE_RNSKIA_EXPORT void releaseImage(void *imageHandle);
++VIBE_RNSKIA_EXPORT void releasePath(void *pathHandle);
++
++// --- On the thread that owns rt ---------------------------------------------
++
++/**
++ * Remember the RNSkPlatformContext held by any react-native-skia host object
++ * (e.g. the `Skia` API object, an SkImage, an SkPaint ...). Optional: the
++ * context is also captured automatically when RNSkManager is created (every
++ * JS reload). Returns false if the value is not a Skia host object.
++ */
++VIBE_RNSKIA_EXPORT bool
++setPlatformContextFrom(facebook::jsi::Runtime &rt,
++                       const facebook::jsi::Value &anySkiaHostObject);
++
++/** True once a platform context is known (wrap* can run). */
++VIBE_RNSKIA_EXPORT bool hasPlatformContext();
++
++/**
++ * ADOPT the handle into a new JsiSkImage / JsiSkPath host object on rt
++ * (normally the Reanimated UI runtime). The object is created WITHOUT Hermes
++ * external memory pressure, and its dispose() is cheap (no
++ * setExternalMemoryPressure). Call dispose() on the previous frame's object
++ * when you replace it. A nullptr handle returns undefined. The handle is
++ * consumed even if this throws.
++ */
++VIBE_RNSKIA_EXPORT facebook::jsi::Value wrapImage(facebook::jsi::Runtime &rt,
++                                                  void *imageHandle);
++VIBE_RNSKIA_EXPORT facebook::jsi::Value wrapPath(facebook::jsi::Runtime &rt,
++                                                 void *pathHandle);
++
++} // namespace vibe_rnskia
+diff --git a/node_modules/@shopify/react-native-skia/src/sksg/Container.native.ts b/node_modules/@shopify/react-native-skia/src/sksg/Container.native.ts
+index 08c16a9..9f07439 100644
+--- a/node_modules/@shopify/react-native-skia/src/sksg/Container.native.ts
++++ b/node_modules/@shopify/react-native-skia/src/sksg/Container.native.ts
+@@ -48,6 +48,15 @@ class NativeReanimatedContainer extends Container {
+     }
+     const recorder = new ReanimatedRecorder(this.Skia);
+     const { nativeId, picture } = this;
++    // VIBESDR DIAGNOSTIC: per-canvas redraw counts, only when App.tsx (diagnostics builds) sets __skiaRedraws; logged every 10 s
++    {
++      const g = globalThis as any;
++      if (g.__skiaRedraws) {
++        const sig = (n: any, d: number): string => d > 2 || !n ? "" : `${n.type}${n.children?.length ? "(" + n.children.slice(0, 4).map((c: any) => sig(c, d + 1)).join(",") + (n.children.length > 4 ? ",…" + n.children.length : "") + ")" : ""}`;
++        const key = `#${nativeId} ` + this.root.slice(0, 3).map((n: any) => sig(n, 0)).join(",") + (this.root.length > 3 ? ` +${this.root.length - 3}` : "");
++        g.__skiaRedraws[key] = (g.__skiaRedraws[key] || 0) + 1;
++      }
++    }
+     visit(recorder, this.root);
+     const sharedValues = recorder.getSharedValues();
+     const sharedRecorder = recorder.getRecorder();

@@ -1,0 +1,1239 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<link rel="icon" type="image/png" href="assets/favicon.png" />
+<link rel="apple-touch-icon" href="assets/icon.png" />
+<title>VibeSDR</title>
+<meta name="description" content="An SDR receiver for iPhone, Android, Mac and Apple Watch, with its own DSP. Listen to any receiver, host your own from a spare phone, or wear one on your wrist." />
+<!-- ★★ THE PICTURE A SEARCH ENGINE OR A SHARED LINK SHOWS (Stuart, 2026-10-14): with no og:image, they chose
+     the first big image on the page — the SDR++ Brown photo, which is not this app. Name a VibeSDR one. -->
+<link rel="canonical" href="https://vibesdr.net/" />
+<meta property="og:type" content="website" />
+<meta property="og:site_name" content="VibeSDR" />
+<meta property="og:title" content="VibeSDR — an SDR receiver for iPhone, Android, Mac and Apple Watch" />
+<meta property="og:description" content="Its own DSP, a dial you turn with your thumb, and a server you can host on a spare phone." />
+<meta property="og:url" content="https://vibesdr.net/" />
+<meta property="og:image" content="https://vibesdr.net/assets/og-vibesdr.jpg" />
+<meta property="og:image:width" content="1200" />
+<meta property="og:image:height" content="630" />
+<meta property="og:image:alt" content="VibeSDR on an iPhone: a live waterfall and the tuning drum" />
+<meta name="twitter:card" content="summary_large_image" />
+<meta name="twitter:image" content="https://vibesdr.net/assets/og-vibesdr.jpg" />
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareApplication","name":"VibeSDR","applicationCategory":"UtilitiesApplication","operatingSystem":"iOS, iPadOS, macOS, watchOS, Android","url":"https://vibesdr.net/","image":"https://vibesdr.net/assets/og-vibesdr.jpg","offers":{"@type":"Offer","price":"2.99","priceCurrency":"GBP"}}</script>
+<style>
+  /* ★★★ ONE DESIGN LANGUAGE. These are the web client's own tokens (web/client/index.html) and the
+     directory's (directory/public/index.html), copied by value because this page ships alone on a
+     Worker. The previous site had its own palette, its own type and rounded cards, and readers on
+     r/RTLSDR spotted it for what it was: a template. The app looks like an instrument; so does this.
+     If the brand moves, it moves in all three places. */
+  @font-face {
+    font-family: "Nixie One";
+    src: url("assets/NixieOne-Regular.ttf") format("truetype");
+    font-display: swap;
+  }
+  :root {
+    --bg: #080601; --panel: #0d0a02; --panel-2: #120d03;
+    --line: rgba(255,176,0,.22); --line-strong: rgba(255,176,0,.45);
+    --text: #ffcc88; --prose: #e6d3ad; --dim: rgba(255,160,0,.55); --accent: #ffb833;
+    --phosphor: #28A745; --busy: #e05050; --temp: #4fc3f7;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    --nixie: "Nixie One", var(--mono);
+    --maxw: 1120px;
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0; background: var(--bg); color: var(--prose);
+    font-family: var(--mono); font-size: 15px; line-height: 1.6;
+    -webkit-font-smoothing: antialiased; overflow-x: hidden;
+  }
+  ::selection { background: rgba(255,184,51,.28); }
+  a { color: var(--accent); }
+  a:hover { color: #ffe566; }
+  b, strong { color: var(--text); font-weight: 600; }
+  code { color: #ffe566; font-family: var(--mono); }
+  .wrap { max-width: var(--maxw); margin: 0 auto; padding: 0 20px; min-width: 0; }
+  .grid2 > *, .grid3 > *, .proof > *, .pair > *, .rds-grid > *, .wear-grid > *, .made-grid > *, .hero-grid > * { min-width: 0; }
+  .srv-h, .rad, figcaption { overflow-wrap: anywhere; }
+
+  /* Screen-printed labels: the small uppercase tags an instrument panel carries */
+  .lbl { font-size: 11px; letter-spacing: .18em; text-transform: uppercase; color: var(--dim); }
+  .lbl.on { color: var(--phosphor); }
+  .num { font-family: var(--nixie); font-weight: 400; letter-spacing: .02em; color: var(--accent); }
+
+  h1, h2, h3 { color: var(--text); font-weight: 500; letter-spacing: -.005em; text-wrap: balance; margin: 0; }
+  h1 { font-size: clamp(30px, 5vw, 52px); line-height: 1.08; }
+  h2 { font-size: clamp(22px, 3vw, 32px); line-height: 1.15; }
+  h3 { font-size: 17px; }
+  p { margin: 0 0 14px; max-width: min(66ch, 100%); }
+  .lede { font-size: clamp(16px, 1.9vw, 19px); color: var(--text); max-width: min(58ch, 100%); }
+
+  /* ══ THE NETWORK BAR ═══════════════════════════════════════════════════════════════════════
+     ★★★ Stuart's idea: the directory's dial, reduced to a single strip, sticky at the top, live.
+     The one banner on the page that cannot be mistaken for decoration. It replaces the ON AIR
+     sign: the network includes his receivers, and two sticky strips would be one too many.
+     ★★ IT MUST NOT LOOK BROKEN AT ZERO. If the directory does not answer, the wording without
+     figures stays and the strip is a plain amber hairline. "0 radios on 0 servers" is never
+     printed. */
+  #onAirBar {
+    position: sticky; top: 0; z-index: 60; overflow: hidden;
+    /* ★ Pure black behind the dial, as a receiver's face is — the banner was a dark red-brown,
+       which the green ticks and their glow sat on badly. */
+    background: #000;
+    /* ★★ THE DIAL'S OWN BASELINE IS THE DIVIDER. It used to be a dark red rule while a green line
+       from the coverage strip sat up inside the banner, so the bar had two edges and neither read
+       as the boundary (Stuart, 2026-09-11: "the green line needs to move below the shadowed box
+       and act as the divide between the bar and the page"). One lit green line, under everything,
+       in the same hue as the dial face above it. */
+    border-bottom: 1px solid hsl(120,100%,45%);
+    box-shadow: 0 1px 10px hsla(120,100%,45%,.35);
+  }
+  #onAirBar svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+  /* ★★ THE WORDING RIDES ON A PANEL, NOT ON A SHADOW. A text-shadow spread the banner's own dark
+     red into the dial behind and simply smeared it out (Stuart, 2026-09-11: "the green shadow
+     hides it"). A translucent black plate is the honest version: the dial keeps its glow and runs
+     on past the edges of the panel, and the text has something solid to sit on. */
+  .oa-inner { background: rgba(0,0,0,0.55); backdrop-filter: blur(1.5px);
+    border-radius: 8px; position: relative; z-index: 1; max-width: var(--maxw); margin: 0 auto; padding: 7px 20px;
+    display: flex; align-items: center; gap: 16px; flex-wrap: nowrap; min-height: 42px;
+    text-shadow: 0 0 6px var(--bg), 0 0 2px var(--bg), 0 0 10px var(--bg); }
+  /* ★ The lamp: red because every studio sign is red. */
+  .oa-lamp { display: inline-flex; align-items: center; padding: 5px 12px; flex: none;
+    border: 1px solid #ff4d3d; background: rgba(255,77,61,.12); color: #ff6a58;
+    font: 700 12px/1 var(--mono); letter-spacing: .3em; text-transform: uppercase;
+    text-shadow: 0 0 12px rgba(255,77,61,.7); box-shadow: 0 0 18px rgba(255,77,61,.28), inset 0 0 14px rgba(255,77,61,.12);
+    animation: oaGlow 3.4s ease-in-out infinite; }
+  @keyframes oaGlow { 0%,100% { box-shadow: 0 0 18px rgba(255,77,61,.28), inset 0 0 14px rgba(255,77,61,.12); }
+                      50% { box-shadow: 0 0 30px rgba(255,77,61,.5), inset 0 0 20px rgba(255,77,61,.2); } }
+  @media (prefers-reduced-motion: reduce) { .oa-lamp { animation: none; } }
+  .oa-what { color: var(--text); text-decoration: none; font-size: 13px; letter-spacing: .04em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .oa-what b { color: var(--phosphor); font-weight: 700; }
+  .oa-what:hover { color: #ffe566; }
+  .oa-keys { margin-left: auto; flex: none; display: flex; gap: 8px; }
+  /* ★★ THE BUTTONS TAKE THE DIAL'S OWN TWO COLOURS. They were the site's --phosphor green and a
+     separate #ff4d3d red, both a shade off the LED palette now used by the ticks and the needle —
+     near-misses, which read worse than a deliberate contrast would. One green and one red across
+     the whole banner: the dial face, the needle, and the two things you can press.
+     Stuart, 2026-09-11: "match the red of the listen now and join the network buttons to the dial
+     and needle". */
+  .oa-join { flex: none; padding: 7px 14px; background: hsl(120,100%,45%); color: #041a0a; text-decoration: none;
+    font: 700 12px/1 var(--mono); letter-spacing: .08em; text-transform: uppercase; text-shadow: none; box-shadow: 0 0 16px hsla(120,100%,45%,.35); }
+  .oa-join:hover { background: hsl(120,100%,55%); color: #041a0a; }
+  .oa-listen { flex: none; padding: 7px 14px; background: hsl(4,95%,52%); color: #120603; text-decoration: none;
+    font: 700 12px/1 var(--mono); letter-spacing: .08em; text-transform: uppercase; text-shadow: none; box-shadow: 0 0 16px hsla(4,95%,52%,.35); }
+  .oa-listen:hover { background: hsl(4,95%,62%); color: #120603; }
+  @media (max-width: 640px) { .oa-inner { gap: 10px; padding: 6px 12px; } .oa-what { font-size: 11.5px; white-space: normal; line-height: 1.3; } .oa-range { display: none; } .oa-keys { flex-direction: column; gap: 4px; } .oa-listen, .oa-join { padding: 5px 10px; font-size: 11px; text-align: center; } }
+  .seg.free { fill: var(--phosphor); } .seg.busy { fill: var(--busy); } .seg.temp { fill: var(--temp); }
+  .seg.unknown { fill: var(--dim); } .seg.gap { fill: transparent; }
+  .vfo { stroke: #ff3b30; stroke-width: 2; }
+  /* ★★ THE DIAL AND ITS NEEDLE. The scale is faded phosphor so it reads as the printed face of a
+     receiver; the needle is the only bright thing in the banner, because on a dial there is only
+     ever one. Earlier attempts put RED marks here and both read as faults rather than markings —
+     short ones looked like "broken remnants" of the needle, full-height ones drew "thin lines
+     over the bar" through the wording (Stuart, 2026-09-11). A green scale at the foot and a red
+     needle over it is the arrangement every real receiver already uses. */
+  /* ★★ A LIT DIAL FACE. The glow is on the GROUP, not on each of the ~97 lines — one filter pass
+     instead of ninety-seven, which matters because this repaints on every scroll frame. */
+  /* ★★★ THE APP'S OWN LED PALETTE, not the site's. These are the exact values FmdxDial.tsx uses,
+     where the note reads "Match the VFO drum's LED palette: green digits (hue 120), warm red
+     needle (hue 4), on a near-black face" — so the dial on the website is the same dial the app
+     draws, rather than a lookalike in the site's softer --phosphor. Stuart, 2026-09-11: "the
+     green needs to match the green of the dial in the FM-DX screen and the red needle too". */
+  .dial { filter: drop-shadow(0 0 3px hsla(120,100%,45%,.5)); }
+  .dial-tick { stroke: hsla(120,100%,45%,0.28); stroke-width: 1; }
+  .dial-tick.major { stroke: hsl(120,100%,45%); }
+  /* ★ The needle is the one lit thing that moves: a hot core with a red bloom around it. */
+  .vfo-sweep { stroke: hsl(4,95%,52%); stroke-width: 2;
+    filter: drop-shadow(0 0 3px hsla(4,95%,52%,.95)) drop-shadow(0 0 9px hsla(4,95%,52%,.6)); }
+
+  .vfo-cap { fill: #ff3b30; }
+
+  /* ══ HEADER ══ */
+  header { border-bottom: 1px solid var(--line); }
+  header .wrap { display: flex; align-items: center; justify-content: space-between; gap: 14px; height: 54px; }
+  .wordmark { display: flex; align-items: center; gap: 10px; text-decoration: none; color: var(--accent); letter-spacing: .22em; text-transform: uppercase; font-weight: 600; font-size: 14px; }
+  .wordmark img { width: 26px; height: 26px; display: block; }
+  header nav { display: flex; gap: 18px; font-size: 12px; letter-spacing: .08em; text-transform: uppercase; }
+  header nav a { color: var(--dim); text-decoration: none; }
+  header nav a:hover { color: var(--accent); }
+  @media (max-width: 900px) { header nav { display: none; } }
+
+  /* ══ PANELS ══ every section is a panel with hairlines, square corners, left-aligned. */
+  section { border-bottom: 1px solid var(--line); padding: 56px 0; }
+  .panel { border: 1px solid var(--line); background: var(--panel); }
+  .panel-h { display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    border-bottom: 1px solid var(--line); padding: 8px 14px; }
+  .panel-b { padding: 16px 14px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; align-items: center; }
+  .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0; border: 1px solid var(--line); }
+  .grid3 > div { padding: 22px 20px; border-right: 1px solid var(--line); }
+  .grid3 > div:last-child { border-right: 0; }
+  @media (max-width: 860px) { .grid2 { grid-template-columns: 1fr; } .grid3 { grid-template-columns: 1fr; }
+    .grid3 > div { border-right: 0; border-bottom: 1px solid var(--line); } .grid3 > div:last-child { border-bottom: 0; } }
+
+  /* buttons: keys, not pills */
+  .keys { display: flex; flex-wrap: wrap; gap: 10px; align-items: stretch; }
+  .key { display: inline-flex; align-items: center; gap: 10px; padding: 11px 16px; text-decoration: none;
+    border: 1px solid var(--line-strong); color: var(--accent); font-size: 13px; letter-spacing: .06em; text-transform: uppercase;
+    background: rgba(20,10,0,.75); }
+  .key:hover { background: rgba(255,200,0,.10); border-color: rgba(255,229,102,.55); color: #ffe566; }
+  .key.primary { background: var(--accent); color: #1a1000; border-color: var(--accent); }
+  .key.primary:hover { background: #ffe566; color: #1a1000; }
+  .key .price { font-family: var(--nixie); font-size: 15px; letter-spacing: 0; opacity: .85; text-transform: none; }
+  .fine { font-size: 12.5px; color: var(--dim); line-height: 1.55; }
+  .fine a { color: var(--accent); }
+
+  /* media in bezels: square, hairline, no glow */
+  .bezel { border: 1px solid var(--line); background: #000; display: block; }
+  video, img { max-width: 100%; }
+  .duo { display: flex; gap: 16px; align-items: flex-end; justify-content: center; }
+  .duo figure { flex: 0 1 auto; min-width: 0; }
+  .duo figure:first-child { width: 250px; max-width: 46vw; }
+  .duo figure:last-child { width: 190px; max-width: 38vw; }
+  .duo video { display: block; width: 100%; height: auto; }
+  /* ★ THE WATCH FLOATS. The Jr clip was shot against white and the white surround was the first
+   *   thing a reviewer noticed. A mask traced from the clip's own frame (assets/watch-mask.png,
+   *   the non-white body, crown included) cuts it out, so the watch sits over the spectrogram. */
+  .duo figure:last-child video { border: 0; background: transparent; -webkit-mask-image: url(assets/watch-mask.png); mask-image: url(assets/watch-mask.png); -webkit-mask-size: 100% 100%; mask-size: 100% 100%; -webkit-mask-repeat: no-repeat; mask-repeat: no-repeat; filter: drop-shadow(0 18px 28px rgba(0,0,0,.6)); }
+  figcaption { font-size: 12px; color: var(--dim); margin-top: 8px; line-height: 1.5; }
+  figure { margin: 0; }
+
+  /* ══ HERO ══ */
+  .hero { padding: 48px 0 40px; position: relative; }
+  /* ★★★ THE LIVE HF RECORD BEHIND THE WHOLE PAGE (Stuart: "needs to cover the entire background of
+   *     the entire page"). A FIXED layer under everything: the page scrolls over a picture that
+   *     stays put, so every section sits on live spectrum. Sonar Green, as the receiver's own
+   *     landing page draws it, because the type is amber and green sits on the far side of the
+   *     wheel. Dimmed by the canvas opacity, then a dark wash so the words never fight a carrier.
+   *     Panels stay their own solid colour on top. Hidden until real data has been drawn. */
+  .page-spg { position: fixed; inset: 0; z-index: 0; pointer-events: none; opacity: 0; transition: opacity 1.2s ease; }
+  .page-spg.on { opacity: 1; }
+  .page-spg canvas { position: absolute; inset: 0; width: 100%; height: 100%; opacity: .30; image-rendering: pixelated; }
+  .page-spg::after { content: ""; position: absolute; inset: 0; background: rgba(8,6,1,.58); }
+  /* ★★ EVERY WORD GETS A DARK HALO. The backdrop is live spectrum and cannot be designed around: a
+   *    strong carrier puts a bright streak straight through a line of copy. Brighter text does not
+   *    fix that; contrast does, which means darkening what is immediately behind each glyph. Two
+   *    tight shadows read as an outline, one wide one reads as a smudge (the receiver's landing
+   *    page learnt this the same way, 2026-08-06). */
+  h1, h2, h3, p, li, .lbl, .stat, figcaption, .oa-count, .hero-spg-cap { text-shadow: 0 0 4px #000, 0 0 2px #000; }
+  body > *:not(.page-spg) { position: relative; z-index: 1; }
+  /* ★ At the TOP of the hero, in phosphor green so it cannot be mistaken for a link (the links
+   *   are amber); sentence case for the same reason. Hours and window come from the data. */
+  .hero-spg-cap { display: block; margin: 0 0 22px; font-size: 12px; letter-spacing: .04em; color: var(--phosphor); text-shadow: 0 0 6px #000, 0 0 3px #000; }
+  .hero-spg-cap b { color: var(--phosphor); font-weight: 600; }
+  /* ── The live Buzzer (web/website-demo) ── */
+  .demo { max-width: 560px; }
+  .demo canvas { display: block; width: 100%; height: 300px; background: #000; border: 1px solid var(--line-strong); border-radius: 10px; }
+  .demo-ctl { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 18px; margin-top: 12px; font-size: 13px; color: var(--text); align-items: center; }
+  .demo-ctl label { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .demo-ctl input[type=range] { flex: 1; min-width: 0; accent-color: var(--accent); }
+  .demo-ctl output { width: 2.4em; text-align: right; font-variant-numeric: tabular-nums; color: var(--accent); }
+  .demo-ctl select { flex: 1; min-width: 0; background: var(--panel-2); color: var(--text); border: 1px solid var(--line-strong); border-radius: 6px; padding: 5px 6px; font: inherit; }
+  .demo-vfo { display: flex; align-items: center; gap: 8px; }
+  .demo-vfo .sws { display: flex; flex-wrap: wrap; gap: 6px; }
+  .demo-vfo .sw { width: 20px; height: 20px; border-radius: 50%; border: 2px solid rgba(0,0,0,.6); cursor: pointer; padding: 0; }
+  .demo-vfo .sw[aria-pressed="true"] { outline: 2px solid var(--text); outline-offset: 2px; }
+  .demo-ctl .key { justify-content: center; padding: 8px 14px; }
+  @media (max-width: 560px) { .demo canvas { height: 240px; } .demo-ctl { grid-template-columns: 1fr; } }
+  .hero-grid { display: grid; grid-template-columns: 1.15fr .85fr; gap: 40px; align-items: center; }
+  @media (max-width: 860px) { .hero-grid { grid-template-columns: 1fr; } }
+  .hero .num { font-size: clamp(34px, 6vw, 64px); display: block; line-height: 1; margin-bottom: 12px; }
+
+  /* ══ REFRAME ══ */
+  .reframe { padding: 40px 0; }
+  .reframe p { font-size: clamp(19px, 2.6vw, 28px); line-height: 1.3; color: var(--text); max-width: min(30ch, 100%); }
+  .reframe p b { color: var(--phosphor); }
+  .reframe .why { font-size: 15px; color: var(--prose); max-width: min(62ch, 100%); margin-top: 18px; }
+  .reframe p.fine { font-size: 12.5px; line-height: 1.55; color: var(--dim); max-width: min(70ch, 100%); margin-top: 22px; }
+  .reframe sup { font-size: .55em; line-height: 0; vertical-align: super; color: var(--dim); }
+
+  /* doors */
+  .door .n { font-family: var(--nixie); font-size: 34px; color: var(--phosphor); line-height: 1; margin-bottom: 10px; }
+  .door h3 { font-size: 20px; margin-bottom: 8px; }
+  .door p { font-size: 14px; margin-bottom: 10px; }
+  .door a.more { font-size: 12px; letter-spacing: .1em; text-transform: uppercase; text-decoration: none; }
+
+  /* ══ LISTEN NOW: the directory ══ */
+  .srv { border: 1px solid var(--line); background: var(--panel); margin-bottom: 10px; }
+  .srv-h { display: flex; align-items: baseline; gap: 12px; padding: 10px 14px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  .srv-h b { color: var(--accent); }
+  .srv-h .where { color: var(--dim); font-size: 12px; }
+  .srv-h .host { margin-left: auto; color: var(--dim); font-size: 11px; letter-spacing: .06em; }
+  /* ★ FIXED COLUMNS. Each row is its own grid, so an `auto` state column and fr ranges gave every
+   *   row a different middle edge — "full" and "0 of 10 listening" set different widths and the
+   *   range text wandered (Stuart, 2026-09-09). Name and state are fixed; the range takes the rest.
+   *   The dial kind sits on its own dim line under the range, as the directory draws it. */
+  .rad { display: grid; grid-template-columns: 250px 1fr 165px; gap: 14px; align-items: center; padding: 8px 14px; border-bottom: 1px solid rgba(255,176,0,.10); font-size: 13px; }
+  .rad .rng { color: var(--dim); }
+  .rad .rng small { display: block; font-size: 12px; color: rgba(255,160,0,.42); margin-top: 2px; }
+  .rad:last-child { border-bottom: 0; }
+  .rad .st { text-align: right; white-space: nowrap; }
+  .rad .st.free { color: var(--phosphor); } .rad .st.full { color: var(--busy); } .rad .st.unk { color: var(--dim); }
+  .dab { display: inline-block; vertical-align: middle; width: 36px; height: 21px; margin-left: 8px; }
+  .dab img { width: 36px; height: 21px; display: block; }
+  @media (max-width: 760px) { .rad { grid-template-columns: 1fr auto; } .rad .rng { grid-column: 1 / -1; } }
+  #dirNote { color: var(--dim); font-size: 12.5px; }
+  #dabNote { margin-top: 10px; display: flex; align-items: center; gap: 12px; max-width: 70ch; }
+  #dabNote .dab { flex: 0 0 36px; width: 36px; height: 21px; margin: 0; }
+
+  /* ══ SCALING PAIR ══ */
+  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; align-items: start; }
+  @media (max-width: 860px) { .pair { grid-template-columns: 1fr; } }
+  .pair video { display: block; width: 100%; height: auto; }
+
+  /* ══ HOST ══ */
+  .proof { display: grid; grid-template-columns: .55fr 1.45fr; gap: 20px; align-items: start; }
+  .stack { display: grid; gap: 20px; }
+  @media (max-width: 860px) { .proof { grid-template-columns: 1fr; } }
+  .proof img { display: block; width: 100%; height: auto; }
+  table.meter { border-collapse: collapse; width: 100%; max-width: 420px; margin: 14px 0 6px; }
+  table.meter td { border-bottom: 1px solid var(--line); padding: 6px 0; font-size: 13px; }
+  table.meter td:last-child { text-align: right; font-family: var(--nixie); font-size: 17px; color: var(--accent); }
+  table.meter td b { color: var(--phosphor); font-family: var(--nixie); font-size: 19px; }
+  /* ★ The verification block: the same plain rules as the meter table, but this one carries
+     sentences rather than figures, so the right column keeps the body font and aligns left. */
+  table.verif { border-collapse: collapse; width: 100%; margin: 14px 0 6px; }
+  table.verif td { border-bottom: 1px solid var(--line); padding: 8px 0; font-size: 13px;
+    vertical-align: top; line-height: 1.55; }
+  table.verif td:first-child { width: 34%; padding-right: 18px; color: var(--phosphor);
+    letter-spacing: .04em; }
+  .tunnel li { margin-bottom: 8px; }
+  ul.ticks { list-style: none; padding: 0; margin: 0 0 14px; }
+  ul.ticks li { position: relative; padding-left: 18px; margin-bottom: 8px; font-size: 14px; }
+  ul.ticks li::before { content: ""; position: absolute; left: 0; top: .72em; width: 8px; height: 1px; background: var(--phosphor); }
+  .vs-eq { display: flex; flex-wrap: wrap; align-items: center; gap: 14px 18px; margin: 22px 0 4px; }
+  .vs-eq .t { display: flex; align-items: center; gap: 10px; text-decoration: none; color: var(--accent); font-size: 12px; letter-spacing: .1em; text-transform: uppercase; }
+  .vs-eq .t img { width: 44px; height: 44px; display: block; border: 1px solid var(--line); }
+  .vs-eq .op { color: var(--dim); font-size: 22px; }
+  .vs-eq figcaption { flex-basis: 100%; margin-top: 4px; }
+
+  /* ══ WEAR ══ */
+  .wear-grid { display: grid; grid-template-columns: .7fr 1.3fr; gap: 30px; align-items: center; }
+  @media (max-width: 860px) { .wear-grid { grid-template-columns: 1fr; } }
+  .wear-grid img { display: block; width: 100%; max-width: 340px; margin: 0 auto; height: auto; }
+
+  /* ══ RDS / DAB ══ */
+  .rds-grid { display: grid; grid-template-columns: 1.1fr .9fr; gap: 28px; align-items: start; }
+  @media (max-width: 860px) { .rds-grid { grid-template-columns: 1fr; } }
+  .rds-grid img { display: block; width: 100%; max-width: 440px; height: auto; margin: 0 auto; }
+
+  /* ══ SCHEMES ══ */
+  .schemes { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; max-width: 760px; }
+  .schemes img { display: block; width: 100%; height: auto; }
+  @media (max-width: 640px) { .schemes { grid-template-columns: 1fr; } }
+  .rail { display: flex; gap: 10px; overflow-x: auto; padding: 4px 0 12px; scroll-snap-type: x mandatory; -webkit-overflow-scrolling: touch; margin-top: 18px; }
+  .rail::-webkit-scrollbar { height: 6px; } .rail::-webkit-scrollbar-thumb { background: var(--line-strong); }
+  .rail img { width: 180px; display: block; scroll-snap-align: start; border: 1px solid var(--line); }
+
+  /* ══ NOBODY LEFT OUT ══ */
+  .cover { display: grid; grid-template-columns: repeat(4, 1fr); border: 1px solid var(--line); }
+  .cover > div { padding: 16px 14px; border-right: 1px solid var(--line); font-size: 13px; }
+  .cover > div:last-child { border-right: 0; }
+  .cover .lbl { display: block; margin-bottom: 6px; }
+  @media (max-width: 760px) { .cover { grid-template-columns: 1fr 1fr; } .cover > div:nth-child(2) { border-right: 0; }
+    .cover > div:nth-child(-n+2) { border-bottom: 1px solid var(--line); } }
+
+  /* ══ MADE ══ */
+  .made-grid { display: grid; grid-template-columns: 1.4fr 1fr; gap: 36px; align-items: start; }
+  @media (max-width: 860px) { .made-grid { grid-template-columns: 1fr; } }
+  .stat { border-left: 1px solid var(--line-strong); padding: 6px 0 6px 16px; margin-bottom: 14px; }
+  .stat .num { font-size: 28px; display: block; line-height: 1.1; }
+  .stat .l { font-size: 12.5px; color: var(--dim); }
+
+  footer { padding: 36px 0 60px; }
+  footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 20px; align-items: flex-start; }
+  footer .links { display: flex; flex-wrap: wrap; gap: 18px; font-size: 12px; letter-spacing: .08em; text-transform: uppercase; }
+  footer .links a { text-decoration: none; color: var(--dim); }
+  footer .links a:hover { color: var(--accent); }
+
+  a:focus-visible, .key:focus-visible { outline: 2px solid var(--phosphor); outline-offset: 3px; }
+  @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto; } }
+</style>
+</head>
+<body>
+
+<!-- ★★★ THE NETWORK BAR. Live from the directory: what the network can hear, drawn as the
+     directory draws it (green free, red every radio in use, blue temporary, dim unreported), with
+     a red VFO sitting where one of the network's radios is actually tuned right now. -->
+<!-- ★★★ THE ON-AIR SIGN, kept (Stuart, 2026-09-09) and now fed by the whole network: the lamp,
+     "N receivers on N servers in N countries", and Listen now → the directory. The network's
+     coverage is drawn underneath it as the strip. Hidden until the directory answers, and hidden
+     again if it stops: an ON AIR sign that is lit when nothing is on air must never happen. -->
+<div id="onAirBar" hidden>
+  <svg id="netSvg" preserveAspectRatio="none" aria-hidden="true"></svg>
+  <div class="oa-inner">
+    <span class="oa-lamp">On air</span>
+    <a class="oa-what" id="oaWhat" href="https://vibeserver.vibesdr.net"></a>
+    <span class="oa-keys">
+      <a class="oa-listen" href="https://vibeserver.vibesdr.net">Listen now</a>
+      <a class="oa-join" href="join.html">Join the network</a>
+    </span>
+  </div>
+</div>
+
+<header>
+  <div class="wrap">
+    <a class="wordmark" href="/"><img src="assets/icon.png" alt="" />VibeSDR</a>
+    <nav>
+      <a href="#listen">Listen</a>
+      <a href="#host">Host</a>
+      <a href="#wear">Wear</a>
+      <a href="#rds">RDS + DAB+</a>
+      <a href="#works">Works with</a>
+      <a href="#made">How it's made</a>
+      <a href="https://discord.gg/pr9EjUUBCA">Discord</a>
+      <a href="https://github.com/Stuey3D/VibeSDR">Source</a>
+    </nav>
+  </div>
+</header>
+
+<!-- ══ HERO: the app ══ -->
+<div class="page-spg" id="heroSpg" aria-hidden="true"><canvas id="heroSpgCanvas"></canvas></div>
+<section class="hero">
+  <div class="wrap"><span class="hero-spg-cap" id="heroSpgCap" hidden></span></div>
+  <div class="wrap hero-grid">
+    <div>
+      <!-- ★★★ WHAT IT IS, NOT WHAT IT SCALES TO. The old headline described a FEATURE, and left a
+           first-time visitor unable to tell this was a radio at all; the scaling line it used has
+           moved down to sit over the resize demos, where it describes what is on screen. This one
+           states the design intent behind the drum and the keys.
+           ★ Nothing about HOW it is built belongs here — that is "How it's made", at the foot.
+           ★ The old wording is deliberately NOT quoted here: this comment ships to every visitor,
+             and repeating a headline we have retired would put it back in the page. -->
+      <h1>One hand. As close to a real radio as a touchscreen gets.</h1>
+      <p class="lede" style="margin-top:16px">A full SDR ecosystem, not just an app: the VibeSDR receiver, the VibeServer that feeds it, and VibeSDR Jr on your wrist, all running the same DSP and the same dial. Not a desktop app squashed down to fit a phone: every screen gets a layout designed and optimised for it, from a watch face to a monitor. Tune the shared networks it speaks, UberSDR, OpenWebRX, KiwiSDR, FM-DX, SpyServer and rtl_tcp, or plug a dongle in and tune your own. Or host your own VibeServer and share it with everyone.</p>
+      <div class="keys" style="margin-top:22px">
+        <a class="key primary" href="https://apps.apple.com/gb/app/vibesdr/id6786344049">App Store <span class="price">£2.99</span></a>
+        <a class="key" href="https://github.com/Stuey3D/VibeSDR/releases">Android APK <span class="price">free · sideload from GitHub</span></a>
+        <a class="key" href="https://groups.google.com/g/vibesdr-play-store-test">Google Play <span class="price">join the tester group</span></a>
+        <a class="key" href="https://github.com/Stuey3D/VibeSDR">Source · GPLv3</a>
+      </div>
+      <p class="fine" style="margin-top:16px">£2.99 covers Apple's developer fees. The source is free and always will be. No subscription, no account, nothing phoned home.</p>
+      <p class="fine">The APK above installs straight from GitHub and needs no Google account at all. It is registered to a verified developer, so Android installs it without the extra steps and 24-hour wait it now puts in front of apps from unverified developers.</p>
+      <p class="fine">Rather have it from Google Play? VibeSDR is in testing there, in two steps: first <a href="https://groups.google.com/g/vibesdr-play-store-test">join the tester group</a> with your Google account, then <a href="https://play.google.com/apps/testing/net.vibesdr.app">accept the test</a> and install it from the Play Store. It updates itself from then on.</p>
+      <!-- ★★★ THE LIVE BUZZER IS THE HERO (Stuart, 2026-10-04 brief; built 2026-10-14). A real recording,
+           drawn by the web client's own renderer — web/website-demo/demo.ts, built by
+           scripts/build-website-demo.mjs. It replaced the "before VibeSDR" photo here, which now illustrates
+           the story it belongs to under How it's made: as the first big image on the page, it was the one
+           search engines picked to show for "VibeSDR" (Stuart, 2026-10-14), and it is SDR++, not this app.
+           ★ Sound only on a press. The canvas has a fixed height so the page does not jump when it starts. -->
+      <figure class="demo" id="demoBox" style="margin:26px 0 0">
+        <canvas id="demoCanvas" data-src="assets/demo/" aria-label="A live waterfall of The Buzzer, UVB-76, on 4625 kHz: a recording played through VibeSDR's own waterfall renderer"></canvas>
+        <div class="demo-ctl">
+          <label>Palette <select id="demoPalette" aria-label="Waterfall palette"></select></label>
+          <div class="demo-vfo"><span>VFO</span><span id="demoVfo" class="sws"></span></div>
+          <label>Brightness <input id="demoBright" type="range" min="-20" max="20" step="1" /><output id="demoBrightVal"></output></label>
+          <label>Contrast <input id="demoContrast" type="range" min="-10" max="10" step="1" /><output id="demoContrastVal"></output></label>
+          <label>Sharpness <input id="demoSharp" type="range" min="0" max="10" step="1" /><output id="demoSharpVal"></output></label>
+          <button type="button" id="demoListen" class="key" aria-pressed="false">Listen</button>
+        </div>
+        <figcaption><b>Try your own colours.</b> The Buzzer (UVB-76) on 4625 kHz, recorded as raw IQ on an Airspy HF+ in Northampton at 22:00 BST on 04/10/26, and played through the same waterfall code as VibeSDR's web client. The page behind it follows your palette too.</figcaption>
+      </figure>
+    </div>
+    <div class="duo">
+      <figure>
+        <video class="bezel" src="assets/phone-demo.mp4" autoplay muted loop playsinline preload="auto" aria-label="VibeSDR on an iPhone, tuning across the AM band with the drum dial while the waterfall scrolls"></video>
+        <figcaption><b>VibeSDR</b> on an iPhone.</figcaption>
+      </figure>
+      <figure>
+        <video class="bezel" src="assets/watch-demo.mp4" autoplay muted loop playsinline preload="auto" aria-label="VibeSDR Jr on an Apple Watch: a live waterfall, tuned with the Digital Crown"></video>
+        <figcaption><b>VibeSDR Jr</b> on an Apple Watch. Same engine.</figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<!-- ══ DAB ══ (2026-11-20, Stuart: "our USP seems to be our DAB"). Every figure here is MEASURED: the Pi 2's own benchmark
+     on 2026-11-20 (an extra station 18.8 % of one 900 MHz core with its audio encode, 6–7 stations, 0 dropped; the
+     multiplex 66 %) and dab-station-bench (6 stations on the Pi 2, 0 frames dropped, on a deliberately damaged recording).
+     ★ On its own merits: nothing here is said against anyone else's receiver. -->
+<section id="dab">
+  <div class="wrap">
+    <span class="lbl"><span class="dab"><img src="assets/dabplus.svg" alt="DAB+" /></span> Digital radio</span>
+    <h2 style="margin-top:8px">Five people. Five different DAB stations. One Raspberry Pi 2.</h2>
+    <p style="margin-top:12px">On a shared VibeServer, each listener picks their own station on the multiplex, and everyone else keeps theirs. Nobody has to ask, and nobody gets moved. A 2015 Raspberry Pi 2 does it with room to spare: decoding the whole multiplex takes two thirds of one of its 900&nbsp;MHz cores, and each extra listener's own station, audio and all, under a fifth of another.</p>
+    <div class="grid3" style="margin-top:28px">
+      <div>
+        <h3>Built for weak signals</h3>
+        <p>DAB was written to hold on where the signal is barely there: the edge of coverage, an indoor aerial, a multiplex from the next county. Every change to the decoder is checked against recordings of weak multiplexes before it ships, and nothing goes out that loses one.</p>
+      </div>
+      <div>
+        <h3>Everything on the multiplex</h3>
+        <p>Every service appears at once, with its logo, its live text and its slideshow pictures. The receiver can tell you which transmitter you are hearing. Pick a station and it plays on the phone, in the browser or on the watch; the server does the decoding, so a watch gets DAB+ with nothing added to the watch.</p>
+      </div>
+      <div>
+        <h3>A DAB receiver, if that is all you want</h3>
+        <p>Switch every other mode off and a VibeServer becomes a DAB-only receiver: listeners arrive straight on your station. Left idle, it can sweep the band for DX and log a distant multiplex the moment one gets through. Give it a wide enough radio and listeners can each be on a different multiplex too.</p>
+      </div>
+    </div>
+    <p class="fine" style="margin-top:18px">Measured on a Raspberry Pi 2 (4 × Cortex-A7, 900 MHz, 1 GB), with the server's own benchmark: the multiplex 66 % of one core, each extra listener's station 18.8 % including its audio encoding, six to seven stations with nothing dropped. DAB+ audio is decoded on the server by its own operating-system AAC decoder; plain DAB by our own MP2 decoder, with advanced signal metrics for both. The mark appears beside a receiver in the directory only when its owner has set it up for DAB+.</p>
+  </div>
+</section>
+
+<!-- ══ LOOKS ══ (2026-10-14: V11 front panels on a Mac, Stuart's own screenshots of that evening) -->
+<section id="looks">
+  <div class="wrap">
+    <span class="lbl">Make it yours</span>
+    <h2 style="margin-top:8px">A front panel you choose, over a waterfall you colour.</h2>
+    <p class="lede">A chassis in the original style, brushed silver or black metal. A frequency display as Nixie tubes, a VCR-style dot-matrix, 14-segment glass or the classic readout. A signal meter as a bar, an LED VU strip or a lamp-lit analogue needle. Then any of 26 waterfall palettes, and any colour for the VFO. Try the palettes on the live Buzzer above.</p>
+    <div class="grid2" style="margin-top:22px">
+      <figure>
+        <img class="bezel" src="assets/shots/mac-buzzer-nixie.webp" loading="lazy" alt="VibeSDR on a Mac tuned to The Buzzer on 4625 kHz USB: Nixie tube frequency display, lamp-lit analogue signal meter and a purple waterfall, on an SDRplay RSP1B" />
+        <figcaption><b>Nixie tubes and an analogue needle.</b> The Buzzer on 4625 kHz, the station in the demo above, live on an SDRplay RSP1B.</figcaption>
+      </figure>
+      <figure>
+        <img class="bezel" src="assets/shots/mac-rtty-vfd.webp" loading="lazy" alt="VibeSDR on a Mac with a blue 14-segment display and LED VU meter, decoding a weather broadcast in RTTY on 4582 kHz" />
+        <figcaption><b>Blue 14-segment glass and an LED VU strip.</b> The RTTY decoder reading a weather broadcast on 4582 kHz, which it set up by itself: 50 baud, 450 Hz shift.</figcaption>
+      </figure>
+      <figure>
+        <img class="bezel" src="assets/shots/mac-advanced-rds-vfd.webp" loading="lazy" alt="VibeSDR on a Mac on 96.6 MHz FM with the Advanced RDS panel open: PI C363, Heart, pilot and RDS deviation, MPX signal to noise, AF list, constellation and MPX plots" />
+        <figcaption><b>The same panel on FM.</b> Heart on 96.6 MHz with Advanced RDS open: deviation, MPX signal to noise, the AF list and the constellation.</figcaption>
+      </figure>
+      <figure>
+        <img class="bezel" src="assets/shots/mac-ft8-red.webp" loading="lazy" alt="VibeSDR on a Mac with a red display and a greyscale waterfall on 7.074 MHz, the digital spots list full of FT8 callsigns from across Europe" />
+        <figcaption><b>Red on black, greyscale waterfall.</b> FT8 on 7.074 MHz in the digital spots list, with country and distance for each callsign.</figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<!-- ══ THE REFRAME ══ -->
+<section class="reframe">
+  <div class="wrap">
+    <p>Most SDR apps show you a modified copy of the server's own web client. <b>VibeSDR connects at the API level and is the client.</b> One set of controls, one familiar interface, one set of settings across every server.<sup>*</sup></p>
+    <p class="why">And because we write the demodulator too, the same signal path runs everywhere: on your phone, on the server you host, on your wrist. That one fact is what buys an FM stereo decoder with RDS station names on a watch, Advanced RDS analysis on a phone, an AGC that sorts a £30 dongle out by itself, and a server that runs on a phone.</p>
+    <div class="grid3" style="margin-top:28px">
+      <div class="door">
+        <div class="n">01</div>
+        <h3>Listen</h3>
+        <p>Yours or somebody else's: UberSDR, OpenWebRX, KiwiSDR, FM-DX, SpyServer, rtl_tcp, and every VibeServer in the network.</p>
+        <a class="more" href="#listen">Tune one now →</a>
+      </div>
+      <div class="door">
+        <div class="n">02</div>
+        <h3>Host</h3>
+        <p>Plug an SDR into a spare phone, a Mac or a Linux box. It's a receiver anyone can listen to, shared by sending a link.</p>
+        <a class="more" href="#host">Turn a spare phone into one →</a>
+      </div>
+      <div class="door">
+        <div class="n">03</div>
+        <h3>Take it with you</h3>
+        <p>In your hand or on your wrist. VibeSDR on iPhone, Android and Mac, and VibeSDR Jr, a real receiver on the Apple Watch that connects, tunes and plays by itself.</p>
+        <a class="more" href="#wear">See it on the Watch →</a>
+      </div>
+    </div>
+    <p class="fine"><sup>*</sup> Some KiwiSDRs refuse API-level connections. For those you are offered a compatibility option that shows the original Kiwi web client inside VibeSDR.</p>
+  </div>
+</section>
+
+<!-- ══ LISTEN: the network, live ══ -->
+<section id="listen">
+  <div class="wrap">
+    <span class="lbl on">01 · Listen</span>
+    <h2 style="margin-top:8px">Tune a real receiver now. Nothing to install.</h2>
+    <p class="lede">These are the VibeServers listed on the network at this moment. Open one in a browser and you get the full client: waterfall, Advanced RDS, the decoders. A new network, run by the people listening to it.</p>
+    <div id="dirList" style="margin-top:22px"></div>
+    <p id="dirNote">Loading the directory…</p>
+    <p id="dabNote" class="fine"><span class="dab"><img src="assets/dabplus.svg" alt="DAB+" /></span><span>Receivers with the DAB+ mark play DAB and DAB+ in the client, decoded on the server. <a href="#dab">How it works.</a></span></p>
+    <div class="keys" style="margin-top:16px">
+      <a class="key primary" href="https://vibeserver.vibesdr.net">Open the directory</a>
+      <a class="key" href="https://vibeserver.vibesdr.net/community-map">Community map</a>
+      <a class="key" href="join.html">Add your receiver</a>
+    </div>
+    <!-- ★★ V12 beta94 THE COMMUNITY MAP (Stuart, 2026-11-25: "A link to the map can show on the directory page and the main
+         website too"). -->
+    <p class="fine" style="margin-top:12px">The <a href="https://vibeserver.vibesdr.net/community-map">community map</a>: aircraft (ADS-B, ACARS, VDL2, HFDL, NDB and VOR beacons), shipping (AIS, DSC, NAVTEX warnings, forecasts and messages) and radiosondes, APRS, MeshCore and Meshtastic, from every VibeServer whose owner chose to share, on one world map.</p>
+  </div>
+</section>
+
+<!-- ══ SCALING: the app and the browser, side by side ══ -->
+<section>
+  <div class="wrap">
+    <span class="lbl">Scaling</span>
+    <h2 style="margin-top:8px">Old or new. Low end or high end. Big or small.</h2>
+    <p class="lede">Grab a window and drag it. The layout follows in real time and the waterfall keeps scrolling through it, never redrawing. The app does it. The built-in web client does it. The watch is the same layout at one inch. That one behaviour is what lets VibeSDR run on everything from a one-inch watch face to a large desktop display, and everything in between, all on one DSP engine.</p>
+    <div class="pair" style="margin-top:22px">
+      <figure>
+        <video class="bezel" src="assets/scaling-demo.mp4" autoplay muted loop playsinline preload="metadata" aria-label="A VibeSDR window on a Mac dragged from wide to narrow while the waterfall keeps scrolling"></video>
+        <figcaption><b>The app</b> on a Mac. Live, unedited. Landscape controls become portrait ones as the shape changes.</figcaption>
+      </figure>
+      <figure>
+        <video class="bezel" src="assets/shots/web-client-live.mp4" poster="assets/shots/web-client-live-poster.webp" autoplay muted loop playsinline preload="metadata" aria-label="The VibeServer web client in a browser, tuned to Heart on 96.6 with Advanced RDS open, being resized while the waterfall and constellation keep moving"></video>
+        <figcaption><b>The web client</b> in a browser, nothing installed. Heart on 96.6, Advanced RDS open, the window being resized.</figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<!-- ══ HOST: the call to arms ══ -->
+<section id="host">
+  <div class="wrap">
+    <span class="lbl on">02 · Host</span>
+    <h2 style="margin-top:8px">Got a spare Android phone? Plug an SDR in. It's a receiver anyone can listen to.</h2>
+    <p class="lede">In a few minutes it's a VibeServer, with Advanced RDS and the decoders included. No config file, no Docker, no reverse proxy, no port forwarding. It sorts the gain out itself. Share it by sending a link. We run one on a rugged handset that was low end when it was new in 2019, <span id="phoneAge">seven years</span> on, to prove the point: if it can do it, your old phone can.</p>
+
+    <div class="proof" style="margin-top:24px">
+      <figure>
+        <img class="bezel" src="assets/shots/xcover-server-live.webp" loading="lazy" alt="The VibeServer screen on a Samsung XCover phone with a listener connected: waterfall 5 KB/s, audio 8 KB/s, 1.2 MS/s, one core busy" />
+        <figcaption>The phone, serving. Measured while a listener was connected.</figcaption>
+        <table class="meter">
+          <tr><td>DSP load, nobody listening</td><td>8% of one core</td></tr>
+          <tr><td>DSP load, one listener on FM stereo with Advanced RDS</td><td><b>60% of one core</b></td></tr>
+          <tr><td>Whole server process, one listener on DAB+ with all 31 services' text decoding</td><td><b>1.2 cores of 8</b></td></tr>
+          <tr><td>To that listener, waterfall at 10 fps plus audio</td><td><b>35 KB/s</b></td></tr>
+          <tr><td>To that listener on DAB+, with all 31 services' text, at 8.8 fps</td><td>62 KB/s</td></tr>
+          <tr><td>To that listener, idle at 5 fps plus audio</td><td>13 KB/s</td></tr>
+          <tr><td>Sample rate</td><td>1.2 MS/s</td></tr>
+          <tr><td>Cores</td><td>8</td></tr>
+        </table>
+        <p class="fine">All figures from a Samsung Galaxy XCover 4s: released July 2019, Exynos 7885 at 14 nm, eight cores all at 1.6 GHz (two Cortex-A73, six Cortex-A53), 3 GB of RAM, a 5-inch 720p screen, about 260 euros new. DSP load read from the server's own status feed on 10 September 2026, sampled every five seconds until it settled; the DAB+ figure is the whole process, read off the server's admin page (116% of 800%) in the same session; the 35 KB/s and 62 KB/s read off the listening client's status bar in the same session. The idle figure was measured earlier, when the waterfall drops to 5 fps after 30 seconds without a touch. Sharing your radio costs about as much bandwidth as a podcast.</p>
+      </figure>
+      <div class="stack">
+      <figure>
+        <img class="bezel" src="assets/shots/mac-advanced-rds.webp" loading="lazy" alt="The Mac app listening to that phone, with Advanced RDS fully decoded: station name, RadioText, the AF list, MPX signal to noise 29 dB, constellation and MPX plots" />
+        <figcaption>The other end. The Mac app listening to that phone, with Advanced RDS fully decoded from the signal it sent: station, RadioText, AF list, MPX S/N, constellation, group share. The same DSP runs on the phone, the server and the watch, so this analysis travels with you rather than waiting on a desktop.</figcaption>
+      </figure>
+      <figure>
+        <img class="bezel" src="assets/shots/web-client-dab-xcover.webp" loading="lazy" alt="The web client in a browser tuned to DAB block 11A on that phone: the SDL National ensemble with 31 services listed, each with its logo and live programme text, Radio X Classic Rock playing, the status bar reading 62 KB/s at 8.8 fps" />
+        <figcaption>Same phone, on DAB+. The web client tuned to 11A: 31 services with their logos and every station's live text at once, Radio X playing. 62 KB/s to the listener at 8.8 fps, off the status bar.</figcaption>
+      </figure>
+      </div>
+    </div>
+
+    <div class="grid2" style="margin-top:36px; align-items:start">
+      <div class="panel">
+        <div class="panel-h"><span class="lbl">Sharing it with the world</span><span class="lbl on">tunnel</span></div>
+        <div class="panel-b">
+          <p>Turn on <b>List this server publicly</b> (<b>List on VibeSDR.net</b> on the Mac) and the server opens a Cloudflare tunnel to the directory by itself.</p>
+          <ul class="ticks tunnel">
+            <li><b>No port forwarding.</b> The tunnel dials out, so nothing opens on your router. It works behind CGNAT, where forwarding is not merely awkward but impossible.</li>
+            <li><b>No DDNS, no address to chase.</b> You get a stable name under vibeserver.vibesdr.net.</li>
+            <li><b>Your home address stays private.</b> Listeners connect to Cloudflare. They never see, and never connect to, the machine in your house.</li>
+            <li><b>HTTPS with nothing to maintain.</b> A port-forwarded server can be given a certificate &mdash; plenty of operators do &mdash; but somebody has to obtain it, renew it and keep it configured. The tunnel arrives with HTTPS already on, no certificate to manage and no port open on the router.</li>
+          </ul>
+          <p class="fine">Set a PIN and it's yours and your club's. Leave it open and it's on the directory. The settings stay behind an admin password either way.</p>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="panel-h"><span class="lbl">No spare Android?</span><span class="lbl on" id="vsVer">Mac · Linux</span></div>
+        <div class="panel-b">
+          <p>The same server runs native on Apple Silicon as a menu-bar app, and on Linux from our apt repository — 64-bit PCs and Raspberry Pis, 32-bit Raspberry Pis down to the Pi Zero, and even old 32-bit PCs and netbooks (Pentium 4 or newer). The minimum is 512&nbsp;MB of memory: a Raspberry Pi 3&nbsp;A+ with 512&nbsp;MB runs a server. Plug in an RTL-SDR, an Airspy HF+, an Airspy R2 or Mini, or an SDRplay RSP, click <b>Open in Browser</b>, and tune. Several receivers can sit behind one address; listeners pick from a front page that shows what's free.</p>
+          <ul class="ticks">
+            <li><b>macOS</b> on Apple Silicon, notarised, so it opens cleanly.</li>
+            <li><b>Linux</b>: a Raspberry Pi, an old laptop, a NUC, a home server. Debian 12 or newer, Ubuntu 22.04 or newer, and Raspberry Pi OS, in one line: <code style="overflow-wrap:anywhere">curl -fsSL https://apt.vibesdr.net/install.sh | sudo bash</code>. Run it again to update.</li>
+            <li><b>Android</b>: built into the app. Tap <b>Use as server</b>.</li>
+          </ul>
+          <div class="keys">
+            <a class="key" id="vsMac" href="https://github.com/Stuey3D/VibeSDR/releases">Download for macOS</a>
+            <a class="key" href="https://apt.vibesdr.net/">apt.vibesdr.net</a>
+          </div>
+          <p class="fine" style="margin-top:12px">Hosting needs Android, macOS or Linux. Listening needs nothing but a browser.</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- ★★ THE UBERSDR CREDIT belongs here and nowhere else: UberSDR is the protocol VibeServer
+         speaks, not the thing VibeSDR is an offshoot of. Dropped once in a rewrite; it comes with
+         this section whenever the page is rebuilt. -->
+    <figure class="vs-eq" aria-label="VibeDSP plus UberSDR equals VibeServer">
+      <span class="t"><img src="assets/family-vibedsp.png" loading="lazy" alt="" />VibeDSP</span>
+      <span class="op">+</span>
+      <a class="t" href="https://ubersdr.org" target="_blank" rel="noopener"><img src="assets/logo_ubersdr.png" loading="lazy" alt="" />UberSDR</a>
+      <span class="op">=</span>
+      <span class="t"><img src="assets/family-vibeserver.png" loading="lazy" alt="" />VibeServer</span>
+      <figcaption>The lightweight power of VibeDSP meets the networking of <a href="https://ubersdr.org" target="_blank" rel="noopener">UberSDR</a>, whose protocol VibeServer speaks.</figcaption>
+    </figure>
+  </div>
+</section>
+
+<!-- ══ WEAR ══ -->
+<section id="wear">
+  <div class="wrap wear-grid">
+    <figure>
+      <img class="bezel" src="assets/watch-wrist.jpg" loading="lazy" alt="VibeSDR Jr on an Apple Watch, on a wrist, showing a live waterfall" />
+    </figure>
+    <div>
+      <span class="lbl on">03 · Wear</span>
+      <h2 style="margin-top:8px">A complete receiver on the Apple Watch.</h2>
+      <p class="lede">Its own connection, its own audio, no phone involved. Turn the Digital Crown to tune, press and hold for the menu, leave the handset at home. A standalone SDR client on a one-inch screen cannot be bolted on. It exists because the DSP is ours.</p>
+      <p>Speaker output on models Apple allows it on; headphones on older ones.</p>
+      <div class="keys">
+        <a class="key primary" href="https://apps.apple.com/gb/app/vibesdr-jr/id6795507029">VibeSDR Jr on the App Store</a>
+        <a class="key" href="https://www.youtube.com/watch?v=3cd5RE3XRtM" target="_blank" rel="noopener">20-minute demo, unedited</a>
+      </div>
+      <p class="fine" style="margin-top:14px">Want the wrist <b>remote</b> instead? That's VibeSDR Buddy. It drives the phone app from your Watch and ships inside VibeSDR, no separate download.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ══ RDS + DAB+ ══ -->
+<section id="rds">
+  <div class="wrap">
+    <div class="rds-grid">
+      <div>
+        <span class="lbl">Advanced RDS</span>
+        <h2 style="margin-top:8px">A broadcast analyser, in your hand.</h2>
+        <p style="margin-top:12px">Not just the station name. The PI code and what it means, PTY, the traffic and music flags, RadioText and RadioText+, Long PS, the clock, the language, alternative frequencies and the other stations in the network.</p>
+        <p>Then the measurements you'd normally buy hardware for. Pilot and RDS deviation. Block error rate. A live constellation with a scatter figure, the MPX spectrum, and the symbol trace that explains the error rate at a glance.</p>
+        <p>And the RDS-to-pilot phase, the reason this panel exists. Near 0°, or near 90° for quadrature encoding, is correct. The middle ground means a transmitter fault. It will also tell you when a station's encoder isn't locked to its own pilot at all, which draws as a rotating ring rather than two lobes. That's a real fault, found on air, confirmed on two independent receivers.</p>
+        <p class="fine">Calibrated against a PIRA broadcast analyser by <a href="https://fmdx.org">Hans van Eijsden</a>, who measured our readings against professional equipment station by station until they agreed. Thank you, Hans.</p>
+        <p class="fine">DAB and DAB+ have their own section now: <a href="#dab">digital radio</a>.</p>
+      </div>
+      <figure>
+        <img class="bezel" src="assets/rds-inhand.jpg" loading="lazy" alt="The Advanced RDS panel open on a phone held in a garden: PI, station, deviation, AF list, constellation, MPX spectrum and symbol trace, with the RDS-to-pilot phase reading a rotating 47 degrees" />
+        <figcaption>BBC R3 on 98.2 MHz, in a garden, on a phone. Read the RDS-to-pilot line: <b>rotating 47°, encoder not locked to pilot</b>. The fault, caught in the open air.</figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<!-- ══ CONTROLS ══ -->
+<section id="controls">
+  <div class="wrap">
+    <span class="lbl">Two control schemes</span>
+    <h2 style="margin-top:8px">Somewhere between a HiFi tuner and a lab bench.</h2>
+    <p class="lede">Real hi-fi tuners were simple to use. SDR software is the opposite: enormously capable, and a wall of panels. VibeSDR sits in the gap, built for fingers and thumbs from the first line. Pick your decade.</p>
+    <div class="schemes" style="margin-top:22px">
+      <figure>
+        <img class="bezel" src="assets/shots/scheme-drum.jpg" loading="lazy" alt="VibeSDR tuned to The Buzzer on 4625 kHz USB with the drum control scheme: weighted tuning and zoom drums along the bottom" />
+        <figcaption><b>The drum.</b> Inspired by the tuning wheel on a seventies and eighties boombox. A weighted drum with real inertia and haptics. Spin it and it runs on. Flick it and it coasts. Catch it and it stops dead.</figcaption>
+      </figure>
+      <figure>
+        <img class="bezel" src="assets/shots/scheme-keys.jpg" loading="lazy" alt="The same screen tuned to The Buzzer on 4625 kHz USB with the button control scheme: green-on-black step and zoom keys along the bottom" />
+        <figcaption><b>The keys.</b> Inspired by the in-car digital tuners of the nineties. Tap to step with a click you can feel. Hold, and it sweeps the band, just like the real thing.</figcaption>
+      </figure>
+    </div>
+    <p class="fine" style="margin-top:10px;color:var(--phosphor)">The same station, the same screen, on 4625 kHz, the Buzzer. Only the bottom inch changes.</p>
+    <div class="rail" aria-label="More screenshots">
+      <img src="assets/shots/shot01.jpg" loading="lazy" alt="The silver faceplate with a blue VFD: 96.6 MHz FM, Heart, a magenta waterfall, stereo and 59+49 dB on the LED meter" />
+      <img src="assets/shots/shot02.jpg" loading="lazy" alt="A red display: DAB multiplex 7D, NNDAB, with Flex FM playing and its station logos listed" />
+      <img src="assets/shots/shot03.jpg" loading="lazy" alt="The FM-DX tuner: Rire et Chansons in Nice, 87.7 MHz, with its PI code, transmitter and alternative frequencies" />
+      <img src="assets/shots/shot04.jpg" loading="lazy" alt="The servers list: UberSDR receivers, favourites, and the UberSDR, Receiverbook, KiwiSDR and FM-DX directories" />
+      <img src="assets/shots/shot05.jpg" loading="lazy" alt="Amber nixie tubes: DAB multiplex 10C Northamptonshire, Heart Northants playing, with logos and now-playing text" />
+      <img src="assets/shots/shot06.jpg" loading="lazy" alt="ADS-B aircraft on 1090 MHz, decoded by an OpenWebRX server and shown in VibeSDR: altitude, heading and distance" />
+      <img src="assets/shots/shot07.jpg" loading="lazy" alt="A blue VFD on dark steel: FT8 digital spots on 7.074 MHz, callsigns, signal reports and countries" />
+      <img src="assets/shots/shot08.jpg" loading="lazy" alt="The RTTY decoder printing a DWD weather broadcast on 7645 kHz" />
+      <img src="assets/shots/shot09.jpg" loading="lazy" alt="The WEFAX decoder receiving a weather chart on 4608.1 kHz" />
+    </div>
+    <div class="grid2" style="margin-top:28px">
+      <figure>
+        <img class="bezel" src="assets/shack-tv.jpg" loading="lazy" alt="VibeSDR mirrored onto a television with a Bluetooth keyboard on the sofa" />
+      </figure>
+      <div>
+        <span class="lbl">Big screen</span>
+        <h3 style="margin-top:8px">Put it on the telly. Then sit back.</h3>
+        <p style="margin-top:10px">AirPlay Mirroring throws the receiver onto a television. A waterfall a metre wide is a different thing to one in your palm. Pair a Bluetooth keyboard and nearly every button has a key behind it: tuning, zoom, mode, step, bookmarks, the servers list, the panels. A shack, assembled from a phone and a telly.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ══ WORKS WITH ══ -->
+<section id="works">
+  <div class="wrap">
+    <span class="lbl">Works with</span>
+    <h2 style="margin-top:8px">Many kinds of server, one signal processor.</h2>
+    <p class="lede">VibeSDR connects to every server type below at the API level, so each one delivers its signal into the same place: our own DSP, hand-tuned with NEON SIMD, and a spectrum and waterfall drawn on the GPU. Set your preferred display settings once and they will follow you about.</p>
+    <ul class="ticks" style="margin-top:18px">
+      <li><b>UberSDR · OpenWebRX · KiwiSDR · Web-888</b>: the shared-receiver networks, spoken natively.</li>
+      <li><b>FM-DX Webserver</b>: the worldwide network of shared FM tuners. Station names, RadioText and distances, in stereo.</li>
+      <li><b>RTL-SDR, Airspy HF+, Airspy R2 / Mini and HackRF over USB</b> on Android. VibeSDR demodulates the raw IQ itself. SDRplay on Mac and Linux.</li>
+      <li><b>SpyServer · rtl_tcp</b>: the standard network protocols, spoken natively.</li>
+      <li><b>VibeServer</b>: your own receiver, on your own network or on the directory.</li>
+    </ul>
+    <div class="panel" style="margin-top:26px; max-width:760px">
+      <div class="panel-h"><span class="lbl">VibeIQ</span><span class="lbl on">raw IQ · rtl_tcp</span></div>
+      <div class="panel-b">
+        <h3>The raw IQ, out of any VibeServer that offers it, into your other apps.</h3>
+        <p style="margin-top:8px">Switch <b>Raw IQ out</b> on in the client's audio controls and the channel you are tuned to becomes an rtl_tcp stream. Point SDR++, SDR#, GQRX, DSD-FME or anything else that speaks rtl_tcp at it. Tuning from that app moves the dial on the receiver, and the web client keeps playing.</p>
+        <p style="margin-top:8px"><b>On your own network</b> nothing else is needed: the client shows the receiver's address and port and your app connects straight to it. A single-listener radio gives you the full 2.4 MHz; a multi-listener radio with individual VFOs gives each listener 250 kHz. <b>Through the tunnel</b> the client shows a six-character code instead. Run VibeIQ on your machine, type the code, and the stream arrives on <code>127.0.0.1:1234</code>, 48 kHz wide, which covers every digital voice and data mode.</p>
+        <p class="fine">VibeIQ is one static binary for macOS, Linux and Windows, nothing to install. Needs a receiver whose owner has enabled Raw IQ out (in the server settings; on an Android phone, <i>Use as server</i> → <b>VibeServer Full</b> → the radio tab → <b>Raw IQ</b>, under Decoders &amp; background). Not on a receiver where several listeners share one dial.</p>
+        <div class="keys"><a class="key" href="https://github.com/Stuey3D/VibeSDR/releases/tag/vibeiq-v1.0.1">Download VibeIQ 1.0.1</a></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ══ NOBODY LEFT OUT ══ -->
+<section>
+  <div class="wrap">
+    <!-- ★ The scaling half of this heading now lives over the resize demos, where it describes what
+         is on screen. What is left here is the claim those demos do not make: that it runs on the
+         cheap and the old as well as the new. One line, one place. -->
+    <h2>Nobody is left out.</h2>
+    <p class="lede">The DSP is light enough for a 2015 Raspberry Pi 2 or a 2019 budget phone to host a server, and a 1 GB Android Go handset to run the client. The Pi 2 shares a dial with everything except Advanced RDS and DAB&rsquo;s multi-station RadioText. And the Sony television in my bedroom runs one too, as VibeServer Lite on Android TV, Advanced RDS and DAB+ included. Apps for iOS, Android, Mac and Apple Watch. Everywhere else, the built-in web client with nothing to install.</p>
+    <div class="cover" style="margin-top:22px">
+      <div><span class="lbl on">iPhone · iPad · Mac</span>VibeSDR on the App Store. Runs on Apple Silicon Macs as a desktop app.</div>
+      <div><span class="lbl on">Android</span>VibeSDR, with local USB radios and the server built in. APK from GitHub.</div>
+      <div><span class="lbl on">Apple Watch</span>VibeSDR Jr, a standalone receiver. Buddy, the remote, inside VibeSDR.</div>
+      <div><span class="lbl on">Windows · Linux · TV</span>The web client every VibeServer serves. Full client, no install.</div>
+    </div>
+  </div>
+</section>
+
+<!-- ══ HOW IT'S MADE ══ -->
+<section id="made">
+  <div class="wrap made-grid">
+    <div>
+      <span class="lbl">How it's made</span>
+      <h2 style="margin-top:8px">Vibe-coded. Named so you'd know.</h2>
+      <p style="margin-top:14px">I wanted something I could use up a ladder working on antennas: tools in one hand, something to see the results on in the other, all worked with one thumb. A spectrum analyser would have done the job, but that is money spent when I already owned SDRs that could do the same. What I actually had was <a href="https://youtube.com/shorts/5HtoGd5Lco8" target="_blank" rel="noopener">SDR++ Brown on an Android phone with a Bluetooth trackball to point at it</a> &mdash; workable propped on a steering wheel, impossible up a ladder &mdash; because the interface was drawn for a desktop and something had to stand in for the mouse. <a href="https://www.youtube.com/watch?v=iY3Qxx1YU1g" target="_blank" rel="noopener">That was a session, start to finish</a>. VibeSDR exists to get rid of the trackball: it is built to feel as close to a real handheld radio as a phone can manage &mdash; a dial you turn with your thumb, not a cursor you push around a screen.</p>
+      <!-- ★ Lazy and low on the page, and served with X-Robots-Tag: noindex (website/_headers): this is SDR++
+           Brown, not VibeSDR, and as the hero image it was what search engines showed for "VibeSDR". -->
+      <figure style="margin:18px 0 0">
+        <img src="assets/shots/before-vibesdr-trackball.webp" loading="lazy" decoding="async"
+             style="width:100%;max-width:420px;height:auto;border-radius:10px;display:block"
+             alt="Before VibeSDR: SDR++ Brown on a phone in a rugged case, propped against a car steering wheel in a layby, with a Bluetooth trackball behind it." />
+        <figcaption>Before VibeSDR: SDR++ Brown on a phone propped against a steering wheel in a layby, worked with a trackball.</figcaption>
+      </figure>
+      <p style="margin-top:14px">I'm not a licensed amateur and I don't transmit. I'm a listener. It started on the east coast of England as a kid, pulling Dutch television in on an indoor aerial when the weather was exactly right. I didn't know I was watching a Sporadic-E opening. I still chase it.</p>
+      <p>I am not a developer and I won't pretend to be one. I'm the concept, the UI and the tester, and the readme says so. Claude writes the code. Every decision, every dead end and every release sign-off is mine, and the whole history, failed experiments included, is on GitHub for anyone to read. A user has already fixed a bug and sent a pull request.</p>
+      <p>Nothing ships that I haven't driven myself on real hardware. The RDS analyser was checked against a professional broadcast analyser by someone who owns one. The DAB decoder took four days of chasing a breakup before it was right. Where I couldn't test, like HackRF, I worked with someone who could.</p>
+      <p>The repository runs GitHub's CodeQL code scanning across Swift, Kotlin, C/C++, JavaScript and Python, with Dependabot watching the dependencies. That is a process, not a promise: the findings are public in the repository's Security tab, open ones included.</p>
+      <p>The App Store price covers Apple's fees. The source is GPLv3, the APK is free, and it stays that way.</p>
+      <h3 style="margin-top:26px; font-size:14px; letter-spacing:.08em; text-transform:uppercase; color:var(--accent)">What&rsquo;s verified, and how</h3>
+      <p class="fine" style="margin-top:6px">Three lists, because &ldquo;tested&rdquo; covers three different things and running them together would be the sort of claim this page exists to avoid.</p>
+      <table class="verif">
+        <tr>
+          <td>Confirmed on hardware I own</td>
+          <td><b>Apple</b> &mdash; M4 MacBook Air (where it is written), iPhone 17 Pro Max, iPhone SE 2nd generation, Apple Watch Ultra 3, Apple Watch Series 6, iPad Air M2 13&Prime;.<br>
+              <b>Android</b> &mdash; Moto G35, Samsung Galaxy Tab A9, Samsung Galaxy XCover 4s.<br>
+              <b>Running VibeServer</b> &mdash; Raspberry Pi 500, Raspberry Pi 2, the XCover 4s, a Sony Bravia Android TV (VibeServer Lite), and an 11th-generation Intel Core i5 laptop on Ubuntu 24.04 LTS.<br>
+              <b>Radios</b> &mdash; SDRplay RSP1A and RSP1B, three RTL-SDR V4, the RTL-SDR V4L and the Airspy HF+ &mdash; the last two bought specifically to build and test against.</td>
+        </tr>
+        <tr>
+          <td>Verified with someone else&rsquo;s hardware</td>
+          <td><b>HackRF</b> &mdash; made to work with TGCFabian, who owns one, over several builds.<br>
+              <b>Airspy R2 / Mini</b> &mdash; Onfliner ran the driver first, on his Mini, and reported until it worked.<br>
+              <b>Ettus USRP B210</b> (V12 betas) &mdash; made to work over many builds with a tester who owns a B210-compatible board, capturing 56&nbsp;MHz at once, shared between ten listeners.<br>
+              <b>MPX and RDS deviation</b> &mdash; measured by Onfliner against MPX Tool with a test signal from his own transmitter, and by TGCFabian against MPX Tool station by station.<br>
+              <b>Advanced RDS</b> &mdash; checked against a professional PIRA broadcast analyser by Hans van Eijsden, who owns one.</td>
+        </tr>
+        <tr>
+          <td>Not personally verified</td>
+          <td><b>HackRF Pro</b> &mdash; bought for this work, arrived faulty, awaiting an RMA.<br>
+              <b>Linux distributions other than Debian and Ubuntu.</b></td>
+        </tr>
+      </table>
+    </div>
+    <div>
+      <div class="stat"><span class="num">GPLv3</span><span class="l">full source, free forever</span></div>
+      <div class="stat"><span class="num">£2.99</span><span class="l">on the App Store, to cover the fees</span></div>
+      <div class="stat"><span class="num">0</span><span class="l">subscriptions, accounts, trackers, ads</span></div>
+      <div class="stat"><span class="num">4</span><span class="l">radio drivers built in: RTL-SDR including the latest V4L, Airspy HF+, Airspy R2 / Mini and HackRF. SDRplay through its own API</span></div>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <div>
+      <a class="wordmark" href="/"><img src="assets/icon.png" alt="" />VibeSDR</a>
+      <p class="fine" style="margin-top:10px; max-width:44ch">An SDR receiver for iOS, Android, Mac and Apple Watch, and the server that feeds it. Built and tested by one listener, released under GPL-3.0.</p>
+    </div>
+    <div class="links">
+      <a href="https://apps.apple.com/gb/app/vibesdr/id6786344049">App Store</a>
+      <a href="https://apps.apple.com/gb/app/vibesdr-jr/id6795507029">VibeSDR Jr</a>
+      <a href="https://vibeserver.vibesdr.net">Directory</a>
+      <a href="https://vibeserver.vibesdr.net/community-map">Community map</a>
+      <a href="https://apt.vibesdr.net/">apt</a>
+      <a href="https://discord.gg/pr9EjUUBCA">Discord</a>
+      <a href="https://github.com/Stuey3D/VibeSDR">GitHub</a>
+      <a href="https://github.com/Stuey3D/VibeSDR/issues">Report a bug</a>
+    </div>
+  </div>
+  <!-- ★★★ MAP DATA ATTRIBUTION. Three of these are CC BY 4.0, where crediting the source is a
+       CONDITION of the licence rather than a courtesy, so this block is load-bearing and must not
+       be trimmed for layout. It has to appear wherever the maps do — the app's About page carries
+       the same list (AGENTS.md: when something moves, fix the copy that says where it is).
+       ★ VibeSDR's maps are vector data and a shaded-relief image built from public-domain grids,
+       bundled with the app and every VibeServer. There is no tile provider and no network call. -->
+  <!-- ★★ CREDITS, SHORT, AND A LINK TO THE FULL LIST (README's Credits table, the same list as the
+       app's About page). ✗ The UberSDR credit is NOT repeated here: it lives in the VibeServer
+       section's "VibeDSP + UberSDR = VibeServer" figure and nowhere else on this page (Stuart). -->
+  <div class="wrap" style="margin-top:22px">
+    <p class="fine" style="max-width:88ch; opacity:0.75">
+      <b>Credits.</b> Tested far beyond my own bench by TGCFabian, Onfliner, Hans van Eijsden, PU5WHB,
+      xavxx and Michael DL8LDN. Built on open-source drivers and codecs &mdash; librtlsdr, libusb,
+      libairspy, libairspyhf, libhackrf, Opus, KissFFT, PFFFT, ft8_lib &mdash; and on what we learned
+      from redsea, welle.io, dablin, dab-cmdline, DAB-Radio, OpenWebRX, KiwiSDR, FM-DX Webserver,
+      SDR++ and others. Every one is named, with what it gave, in the
+      <a href="https://github.com/Stuey3D/VibeSDR#credits">full credits</a>.
+    </p>
+  </div>
+  <div class="wrap" style="margin-top:22px">
+    <p class="fine" style="max-width:88ch; opacity:0.75">
+      <b>Map data.</b> The maps are built from open data and ship with the app — no tile server, and
+      they work with no internet at all.
+      Coastlines, borders, terrain features, roads and rivers from
+      <a href="https://www.naturalearthdata.com/">Natural Earth</a> (public domain);
+      elevation and bathymetry from <a href="https://www.ncei.noaa.gov/products/etopo-global-relief-model">NOAA ETOPO</a>
+      (public domain);
+      biomes from <a href="https://ecoregions.appspot.com/">RESOLVE Ecoregions 2017</a> (CC BY 4.0);
+      lakes and reservoirs from <a href="https://www.hydrosheds.org/products/hydrolakes">HydroLAKES</a> (CC BY 4.0);
+      towns and cities from <a href="https://www.geonames.org/">GeoNames</a> (CC BY 4.0);
+      airfields and runways from <a href="https://ourairports.com/data/">OurAirports</a> (public domain);
+      sea ports from the <a href="https://msi.nga.mil/Publications/WPI">NGA World Port Index</a> (public domain);
+      and the detailed coastline &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>,
+      <a href="https://opendatacommons.org/licenses/odbl/">ODbL</a> &mdash; built in once, never fetched at runtime, and
+      published unrestricted with every release as that licence requires.
+      Drawn by <a href="https://maplibre.org/">MapLibre GL JS</a> from <a href="https://protomaps.com/">PMTiles</a> (both BSD-3-Clause),
+      with <a href="https://leafletjs.com/">Leaflet</a> (BSD-2-Clause) where a device has no WebGL.
+    </p>
+  </div>
+</footer>
+
+<script>
+/* ══ THE DIRECTORY, ON THIS PAGE ══════════════════════════════════════════════════════════════
+ * ★ Fetched straight from the directory Worker: its /api/directory already answers with
+ *   access-control-allow-origin: *, so no proxy is needed. One source feeds the bar and the list,
+ *   so they cannot disagree.
+ * ★★ FAILURE IS QUIET. No answer: the bar keeps its wording without figures, the list says so in
+ *    one line, and nothing prints a zero. */
+const DIR = 'https://vibeserver.vibesdr.net/api/directory';
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+/** ★ The directory page's own formatter (hzTxt), copied by value so the two pages agree. The old
+ *  one stripped trailing zeros off WHOLE numbers too: 500 kHz printed as "5 kHz", 60 MHz as "6 MHz"
+ *  (Stuart, 2026-09-09: "the restrictions not matching the directory page"). */
+const mhz = (h) => (h / 1e6).toFixed(3).replace(/0+$/, '').replace(/\.$/, '');
+function hz(v) { return v >= 1e6 ? `${mhz(v)} MHz` : `${Math.round(v / 1e3)} kHz`; }
+/** What a listener may actually tune on a radio, the narrower of what is allowed and what the
+ *  hardware reaches. Same order as the directory page (directory/public/index.html, radioRange),
+ *  so the two never disagree: a LOCKED radio is its window; a RESTRICTED one is its named bands,
+ *  else its allowed ranges; otherwise the hardware coverage. */
+const pairs = (v) => (Array.isArray(v) ? v : []).filter((x) => Array.isArray(x) && Number.isFinite(+x[0]) && Number.isFinite(+x[1]) && +x[1] > +x[0]).map((x) => [+x[0], +x[1]]);
+const words = (v) => (Array.isArray(v) ? v : []).filter((c) => typeof c === 'string' && c.trim()).map((c) => c.trim());
+const reachOf = (r) => {
+  // ★ A LOCKED radio reaches its window and nothing else. The RSP1B advertises 1 kHz – 2 GHz as
+  //   hardware but is fixed to 2.8–10.8 MHz, and the bar was claiming the network went to 2 GHz
+  //   (Stuart, 2026-09-09). Same rule the row's text follows.
+  const centre = Number(r.centreHz) || 0, span = Number(r.spanHz) || 0;
+  if (r.locked && centre > 0 && span > 0) return [[centre - span / 2, centre + span / 2]];
+  const allowed = pairs(r.allowed).length ? pairs(r.allowed) : pairs(r.ranges);
+  return allowed.length ? allowed : pairs(r.coverage);
+};
+function rangeText(r) {
+  const centre = Number(r.centreHz) || 0, span = Number(r.spanHz) || 0;
+  if (r.locked && centre > 0 && span > 0) return `${mhz(centre - span / 2)} – ${mhz(centre + span / 2)} MHz`;
+  const named = words(r.allowedNames).length ? words(r.allowedNames) : words(r.coverage);
+  const allowed = pairs(r.allowed).length ? pairs(r.allowed) : pairs(r.ranges);
+  const cov = pairs(r.coverage);
+  const txt = (a) => a.map(([x, y]) => `${hz(x)} – ${hz(y)}`).join(', ');
+  if (r.restricted && named.length) return named.join(', ');
+  if (r.restricted && allowed.length) return txt(allowed);
+  if (cov.length) return txt(cov) + (r.restricted ? ' · RESTRICTIONS IN PLACE' : ' · UNRESTRICTED');
+  if (named.length) return named.join(', ');
+  if (allowed.length) return txt(allowed);
+  return centre > 0 ? hz(centre) : '';
+}
+/** ★★★ THE DIRECTORY'S OWN WORDS (directory/public/index.html, radioLine). The state column and the
+ *  "kind" of dial are decided exactly as there, so the two pages never disagree about a radio
+ *  (Stuart, 2026-09-09: "the RSP1B doesn't show the fact it's multiple users with individual
+ *  VFOs"). Occupancy is said or it is not shown — never a zero filled in for a missing count. */
+function radioState(r, s) {
+  const mmss = (sec) => `${Math.floor(sec / 60)}:${String(Math.max(0, Math.floor(sec % 60))).padStart(2, '0')}`;
+  const max = Number(r.maxListeners) || (s && Number(s.maxListeners)) || 0;
+  const kind = max <= 1 ? 'one listener at a time'
+             : r.locked ? 'individual VFOs · locked RF centre'
+                        : 'shared VFO · unlocked RF centre';
+  const solo = !!(s && Array.isArray(s.radios) && s.radios.length === 1);
+  const said = Number.isFinite(Number(r.listeners)) ? Number(r.listeners)
+             : solo && Number.isFinite(Number(s.listeners)) ? Number(s.listeners) : null;
+  const freeIn = Number.isFinite(Number(r.freeInSec)) ? Number(r.freeInSec) : solo ? Number(s.freeInSec) : -1;
+  const claimable = r.claimable === true || (solo && s && s.claimable === true);
+  const isFull = said !== null && max > 0 && said >= max && !claimable;
+  const down = !!(s && s.unreachable);
+  // ★★★ HELD BY ANOTHER PROGRAM ON THAT SERVER — the server's word (inUseElsewhere), the directory's radioInUse
+  //     rule. Its listener count is 0 because nobody CAN listen, so without this it read "free", in green
+  //     (2026-10-18: the Lenovo's RSP1A, held by OpenWebRX for 17 hours).
+  const inUse = !down && (r.inUseElsewhere === true || (solo && s && s.inUseElsewhere === true));
+  const text = down ? 'not responding'
+             : inUse ? 'in use by another app'
+             : said === null ? ''
+             : isFull ? (freeIn > 0 ? `full · free in ${mmss(freeIn)}` : 'full')
+             : claimable && said >= max ? 'free · take over'
+             : max <= 1 ? 'free'
+             : `${said} of ${max} listening`;
+  const extras = [];
+  if (r.restricted && !r.locked && !(Array.isArray(r.allowedNames) && r.allowedNames.length)) extras.push('restricted range');
+  if (s && Number(s.limitMin) > 0) extras.push(`${s.limitMin} minute limit`);
+  return { kind, text, cls: down ? 'unk' : inUse || isFull ? 'full' : said === null ? 'unk' : 'free', extras };
+}
+/** The directory's own segment rule, reduced: free beats temporary-free beats unknown beats busy. */
+function segments(items) {
+  const edges = [...new Set(items.flatMap((i) => [i.lo, i.hi]))].sort((a, b) => a - b);
+  const out = [];
+  for (let k = 0; k < edges.length - 1; k++) {
+    const lo = edges[k], hi = edges[k + 1];
+    const on = items.filter((i) => i.lo <= lo && i.hi >= hi);
+    let state = 'gap';
+    if (on.length) {
+      state = on.some((i) => i.free === true && !i.temporary) ? 'free'
+            : on.some((i) => i.free === true) ? 'temp'
+            : on.some((i) => i.free === null) ? 'unknown' : 'busy';
+    }
+    const prev = out[out.length - 1];
+    if (prev && prev.state === state && prev.hi === lo) prev.hi = hi; else out.push({ lo, hi, state });
+  }
+  return out;
+}
+function drawBar(servers) {
+  const items = [], tuned = [];
+  for (const s of servers) for (const r of (s.radios || [])) {
+    // ★ Same decision as the row: full is red, free is green, unknown is null (drawn dim).
+    const c = radioState(r, s).cls; const free = c === 'unk' ? null : c === 'free';
+    for (const [lo, hi] of reachOf(r)) items.push({ lo, hi, free, temporary: !!s.temporary });
+    if (r.centreHz > 0) tuned.push(r.centreHz);
+  }
+  const svg = $('netSvg');
+  if (!items.length) { svg.innerHTML = ''; return null; }
+  const segs = segments(items);
+  const lo = Math.max(1, segs[0].lo), hi = segs[segs.length - 1].hi;
+  // ★ Log axis: 500 Hz to 2 GHz is six decades, and a linear bar would be one green pixel of HF.
+  const L = Math.log10(lo), R = Math.log10(hi);
+  const x = (v) => ((Math.log10(Math.max(v, lo)) - L) / (R - L) * 1000).toFixed(2);
+  let d = '';
+  /* ★★★ THE COVERAGE SHADING IS GONE, AND THE BANNER IS A DIAL FACE NOW (Stuart, 2026-09-11: "the
+   *    dial background needs to be pure black and it doesnt need the fainter different coloured
+   *    green line").
+   *
+   *  It used to draw each covered span twice — a 10% wash up the full height and a brighter strip
+   *  along the foot — which put a second, duller green line under the dial and tinted the black
+   *  behind it. Two greens a few percent apart read as a mistake rather than as two facts.
+   *  ★ Nothing true is lost: the range this covers is stated in words beside the counts
+   *    ("1 kHz – 1766 MHz"), and the segs are still walked below for those figures. What has gone
+   *    is a picture of the coverage nobody could read at 40 pixels tall.
+   *  ★ `segs`, `lo` and `hi` are still computed and still returned — the caller prints the range
+   *    from them, so this removes the drawing and not the data. */
+  /* ★★★ A DIAL FACE FOR THE NEEDLE TO MOVE AGAINST (Stuart, 2026-09-11: "a little thin stylised
+   *    green dial ticks so the red needle has something to move against ... so when scrolling the
+   *    page looks like you are tuning a proper dial").
+   *
+   *  ★★ EVENLY SPACED, AND DELIBERATELY SO. The first cut derived the marks from the bar's own
+   *     LOG scale, which is honest but looks broken here: 1 kHz to 1766 MHz is six decades, so
+   *     every mark below about 10 MHz piles into the left-hand edge and the rest of the dial is
+   *     bare. The directory's dial reads well because it is LINEAR — evenly spaced marks with
+   *     labels — and that even rhythm is what the eye reads as a dial. So these are gradations,
+   *     matched to the directory and the app, not a second frequency scale: the bar already
+   *     states its range in words beside the counts, and the coverage is the shading behind.
+   *  ★ Kept LOW in the banner so it is a surface, not a pattern over the wording. */
+  {
+    const MINOR = 96;
+    d += '<g class="dial">';
+    for (let i = 0; i <= MINOR; i++) {
+      const tx = (i / MINOR * 1000).toFixed(2);
+      const major = (i % 8 === 0);
+      // ★ Centred on the banner: the marks sit BEHIND the lamp, the counts and the buttons, which
+      //   ride over them on their own translucent panel. Major marks are taller, as on a dial face.
+      const h = major ? 30 : 16;
+      d += `<line class="dial-tick${major ? ' major' : ''}" x1="${tx}" y1="${50 - h / 2}" x2="${tx}" y2="${50 + h / 2}" vector-effect="non-scaling-stroke"/>`;
+    }
+    d += '</g>';
+  }
+  /* ★★★ AND A SWEEP LINE THAT FOLLOWS THE READER (Stuart, 2026-09-11). It used to be a single
+   *    needle placed on ONE tuned radio picked AT RANDOM on every directory refresh, which is why
+   *    it appeared to move for no reason anybody could see. Scroll drives it now, left to right
+   *    across the band as you read the page.
+   * ★★ IT IS A READING POSITION, NOT A DIAL, and it must not be dressed as one — a line that
+   *    sweeps wherever the reader happens to be is decoration, and calling it a VFO would be the
+   *    same overclaim as the two taken off this page this morning. The real dials are the ticks
+   *    above; this is thinner, dimmer and unlabelled.
+   * ★ Continuous, not snapped between ticks: snapping is what made it jump, and CSS transitions
+   *    do not apply to SVG x1/x2 attributes, so there was nothing smoothing it either. */
+  /* ★ A plain lit filament. An acrylic body was tried here — a gradient flank with a lit and a
+   *  shadowed edge, the trick DrumWheel.tsx uses — and it did not render cleanly at this size:
+   *  the banner is ~40px tall and the SVG is stretched with preserveAspectRatio="none", so a
+   *  shape a few user-units wide lands on fractional pixels and comes out banded. A stroked line
+   *  with a glow is immune to that, because the stroke is non-scaling (Stuart, 2026-09-11:
+   *  "remove it it doesnt render correctly in the page"). */
+  d += `<line class="vfo-sweep" id="vfoNeedle" x1="0" y1="0" x2="0" y2="100" vector-effect="non-scaling-stroke"/>`;
+  svg.setAttribute('viewBox', '0 0 1000 100');
+  svg.innerHTML = d;
+  return [lo, hi];
+}
+
+function drawList(servers) {
+  const list = $('dirList'), note = $('dirNote');
+  const up = servers.filter((s) => s && (s.radios || []).length);
+  if (!up.length) { list.innerHTML = ''; note.textContent = 'Nothing is listed at the moment. Yours could be first.'; return; }
+  const names = (() => { try { return new Intl.DisplayNames(['en-GB'], { type: 'region' }); } catch { return null; } })();
+  // ★ The list is a taste, not the directory. Six servers, then a count and the button below.
+  const SHOW = 6;
+  const shown = up.slice(0, SHOW), more = up.length - shown.length;
+  list.innerHTML = shown.map((s) => {
+    const where = [s.country && names ? names.of(s.country) : s.country, s.grid].filter(Boolean).join(' · ');
+    const host = [s.host, s.platform].filter(Boolean).join(' · ');
+    const rows = (s.radios || []).map((r) => {
+      const st0 = radioState(r, s);
+      const st = st0.text ? `<span class="st ${st0.cls}">${esc(st0.text)}</span>` : '<span class="st unk">occupancy not reported</span>';
+      const rng = esc(rangeText(r)) + `<small>${esc([st0.kind, ...st0.extras].filter(Boolean).join(' · '))}</small>`;
+      const dab = r.dab === true ? '<span class="dab" title="Set up for DAB+"><img src="assets/dabplus.svg" alt="DAB+" /></span>' : '';
+      return `<div class="rad"><span><b>${esc(r.name || r.driver || 'Radio')}</b>${dab}</span><span class="rng">${rng}</span>${st}</div>`;
+    }).join('');
+    const url = s.address ? `https://${s.address}` : (s.url || 'https://vibeserver.vibesdr.net');
+    return `<div class="srv"><div class="srv-h"><a href="${esc(url)}" rel="noopener"><b>${esc(s.name)}</b></a><span class="where">${esc(where)}</span>${s.temporary ? '<span class="lbl" style="color:var(--temp)">temporary</span>' : ''}<span class="host">${esc(host)}</span></div>${rows}</div>`;
+  }).join('');
+  note.textContent = (more > 0 ? `${more} more ${more === 1 ? 'server is' : 'servers are'} listed on the directory. ` : '') + 'Live from the directory. Occupancy is what each server reports; a single-listener radio is one person at a time.';
+}
+
+/* ══ THE LIVE HF RECORD BEHIND THE HERO ═══════════════════════════════════════════════════════
+ * Drawn from /api/spectrogram, which the Worker fills from the Pi and holds at the edge (see
+ * worker.js). Wire: "VSPW" u8 ver u16 bins u16 rows f64 centreHz f64 spanHz i64 firstMs i64 lastMs,
+ * then rows x bins bytes of dB, oldest row first. Newest row at the TOP, as the app's waterfall.
+ * ★ Auto-contrast from the data's own percentiles, as the receiver's landing page does: a fixed
+ *   window reads as fog because the noise floor moves through the day.
+ * ★ The caption prints the REAL span and window from the header. Never a fixed claim. */
+const SONAR_GREEN = [[0,0,0],[0,8,0],[0,26,0],[0,51,0],[0,80,0],[0,120,0],[0,170,0],[0,204,0],[0,255,0],[128,255,128],[204,255,204],[239,255,255]];
+function sonarGreen(t) {
+  const x = Math.max(0, Math.min(1, t)) * (SONAR_GREEN.length - 1);
+  const i = Math.min(SONAR_GREEN.length - 2, Math.floor(x)), f = x - i;
+  const a = SONAR_GREEN[i], b = SONAR_GREEN[i + 1];
+  return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f];
+}
+async function loadSpectrogram() {
+  const box = $('heroSpg'), cv = $('heroSpgCanvas'), cap = $('heroSpgCap');
+  if (!box || !cv) return;
+  try {
+    const r = await fetch('/api/spectrogram', { cache: 'no-store' });
+    if (r.status !== 200) return;
+    const buf = await r.arrayBuffer();
+    const dv = new DataView(buf), u8 = new Uint8Array(buf);
+    if (u8.length < 41 || String.fromCharCode(u8[0], u8[1], u8[2], u8[3]) !== 'VSPW') return;
+    const bins = dv.getUint16(5, true), rows = dv.getUint16(7, true);
+    const centre = dv.getFloat64(9, true), span = dv.getFloat64(17, true);
+    const first = Number(dv.getBigInt64(25, true)), last = Number(dv.getBigInt64(33, true));
+    if (rows < 2 || bins < 2 || u8.length < 41 + rows * bins) return;
+
+    const hist = new Uint32Array(256);
+    for (let i = 41; i < 41 + rows * bins; i++) hist[u8[i]]++;
+    const pct = (q) => { let seen = 0, want = rows * bins * q; for (let v = 0; v < 256; v++) { seen += hist[v]; if (seen >= want) return v; } return 255; };
+    const lo = pct(0.30), hi = Math.max(lo + 6, pct(0.998));
+
+    cv.width = bins; cv.height = rows;
+    const g = cv.getContext('2d');
+    const img = g.createImageData(bins, rows);
+    for (let row = 0; row < rows; row++) {
+      const src = 41 + row * bins, y = rows - 1 - row;           // newest at the top
+      for (let b = 0; b < bins; b++) {
+        const t = Math.pow(Math.max(0, Math.min(1, (u8[src + b] - lo) / (hi - lo))), 0.8);
+        const [cr, cg, cb] = sonarGreen(t);
+        const p = (y * bins + b) * 4;
+        img.data[p] = cr; img.data[p + 1] = cg; img.data[p + 2] = cb; img.data[p + 3] = 255;
+      }
+    }
+    g.putImageData(img, 0, 0);
+    // ★ Kept for the live demo, which repaints this through the visitor's palette, brightness and contrast
+    //   (web/website-demo/demo.ts). Whichever arrives second does the repaint.
+    window.vibeSpg = { u8, off: 41, bins, rows, lo, hi, cv };
+    if (window.vibeSpgPaint) window.vibeSpgPaint();
+    box.classList.add('on');
+
+    const hours = (last - first) / 3.6e6;
+    const stale = r.headers.get('x-stale') === '1';
+    if (cap && hours > 0 && span > 0) {
+      // ★ HONEST ABOUT AGE. `last` is the newest row the receiver recorded, not the time the page was
+      //   fetched, so the stamp is when the DATA ends. Hours are first-to-last, so a power cut that
+      //   shortens the record shortens the number. Older than a day gets its date as well.
+      const d = new Date(last), ageH = (Date.now() - last) / 3.6e6;
+      const hhmm = `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`;
+      const when = ageH < 24 ? `${hhmm} UTC` : `${d.getUTCDate()} ${d.toLocaleString('en-GB', { month: 'short', timeZone: 'UTC' })} ${hhmm} UTC`;
+      cap.innerHTML = `<b>Background:</b> ${hours.toFixed(1)} hours of signal history from an SDRplay RSP1B in Northampton, England, ${esc(mhz(centre - span / 2))} – ${esc(mhz(centre + span / 2))} MHz. Last updated ${when}${stale ? ', the receiver is not answering' : ''}.`;
+      cap.hidden = false;
+    }
+  } catch { /* no backdrop, no claim */ }
+}
+
+async function loadDirectory() {
+  try {
+    const r = await fetch(DIR, { cache: 'no-store' });
+    if (!r.ok) throw new Error(r.status);
+    const d = await r.json();
+    // ★★ b100 an APP-ONLY server (web client off, `web:false`) is in the app's list, not on a web page — the directory page
+    //    leaves it out and so does this taste of it, bar and counts included, so the two pages agree.
+    const servers = (Array.isArray(d.servers) ? d.servers : []).filter((s) => !(s && s.web === false));
+    const radios = servers.reduce((n, s) => n + (s.radios || []).length, 0);
+    const span = drawBar(servers);
+    const bar = $('onAirBar');
+    if (radios > 0 && servers.length > 0) {
+      const countries = new Set(servers.map((s) => s.country).filter(Boolean)).size;
+      const n = (k, one, many) => `<b>${k}</b> ${k === 1 ? one : many}`;
+      $('oaWhat').innerHTML = `${n(radios, 'receiver', 'receivers')} on ${n(servers.length, 'server', 'servers')}`
+        + (countries ? ` in ${n(countries, 'country', 'countries')}` : '')
+        + (span ? ` <span class="lbl oa-range" style="margin-left:8px">${esc(hz(span[0]))} – ${esc(hz(span[1]))}</span>` : '');
+      bar.hidden = false;
+    } else {
+      // ★ "0 receivers" is not an invitation. The sign goes out.
+      bar.hidden = true;
+    }
+    drawList(servers);
+  } catch (e) {
+    // ★ Quiet. The sign goes out; the list says so once.
+    $('onAirBar').hidden = true;
+    $('dirNote').textContent = 'The directory is not answering at the moment. Try vibeserver.vibesdr.net directly.';
+  }
+}
+loadDirectory();
+loadSpectrogram();
+
+/* ★★ THE ON-AIR SWEEP FOLLOWS THE READER. Top of the page is the left edge of the band, the
+ *  footer the right, mapped continuously so it glides rather than jumps. The real tuned
+ *  frequencies are the separate ticks — see drawBar().
+ *  ★ rAF-coalesced: scroll fires far faster than the screen refreshes, and this touches the DOM.
+ *  ★ Silent when the directory gave us nothing to point at: no marks, no needle, no handler work. */
+(function () {
+  let queued = false;
+  function place() {
+    queued = false;
+    const line = document.getElementById('vfoNeedle');
+    if (!line) return;
+    const doc = document.documentElement;
+    const travel = (doc.scrollHeight - window.innerHeight) || 1;
+    const p = Math.min(1, Math.max(0, window.scrollY / travel));
+    // ★ The viewBox is 0..1000, so scroll maps straight onto it: top of the page is the left edge
+    //   of the band, the footer is the right. Continuous, which is what makes it smooth.
+    const v = (p * 1000).toFixed(2);
+    line.setAttribute('x1', v);
+    line.setAttribute('x2', v);
+  }
+  window.addEventListener('scroll', function () {
+    if (!queued) { queued = true; requestAnimationFrame(place); }
+  }, { passive: true });
+  window.addEventListener('resize', function () {
+    if (!queued) { queued = true; requestAnimationFrame(place); }
+  }, { passive: true });
+})();
+// ★ The demo phone's age, computed so the sentence never dates. The Galaxy XCover 4s shipped in 2019.
+(() => {
+  const el = $('phoneAge'); if (!el) return;
+  const y = new Date().getFullYear() - 2019;
+  const words = ['', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve'];
+  if (y >= 1) el.textContent = `${words[y] || y} year${y === 1 ? '' : 's'}`;
+})();
+setInterval(loadDirectory, 60000);
+
+/* ══ THE VERSION LABEL, READ, NOT TYPED ═══════════════════════════════════════════════════════
+ * ★★★ A hand-written version rotted twice (3.1.18 while 4.1.1 shipped; 4.1.1 while 4.1.2 shipped).
+ *     GitHub names the latest Mac release; the label and the download link follow it at load.
+ *     On failure the link still goes to the releases page, and the label says nothing false. */
+(async () => {
+  try {
+    const r = await fetch('https://api.github.com/repos/Stuey3D/VibeSDR/releases?per_page=30', { headers: { accept: 'application/vnd.github+json' } });
+    if (!r.ok) return;
+    const rel = (await r.json()).find((x) => !x.draft && !x.prerelease && /^vibeserver-mac-v\d+\.\d+\.\d+$/.test(x.tag_name));
+    if (!rel) return;
+    const v = rel.tag_name.replace('vibeserver-mac-v', '');
+    $('vsMac').textContent = `Download ${v} for macOS`;
+    // ★ Only a page of OUR repository becomes the download link — anything else keeps the
+    //   releases-page href the markup already carries.
+    if (typeof rel.html_url === 'string' && rel.html_url.startsWith('https://github.com/Stuey3D/VibeSDR/'))
+      $('vsMac').href = rel.html_url;
+    $('vsVer').textContent = `Mac · Linux · v${v}`;
+  } catch {}
+})();
+</script>
+<script src="assets/demo/demo.js" defer></script>
+</body>
+</html>

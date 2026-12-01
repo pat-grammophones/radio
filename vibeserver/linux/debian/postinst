@@ -1,0 +1,320 @@
+#!/bin/sh
+# VibeServer — post-install.
+# ★★ THE THREE THINGS THAT WERE DONE BY HAND ON THE PI, and every one of them is a silent
+#    failure if skipped: without the udev reload a fresh install cannot open the radio until
+#    the next reboot; without plugdev membership the same; without a config the daemon has no
+#    settings to read.
+set -e
+
+case "$1" in
+  configure)
+    # ── A. THE RIGHT BUILD FOR THIS PROCESSOR (armhf only, 2026-09-22) ───────────
+    # ★★★ ONE armhf PACKAGE, TWO BUILDS. /usr/bin/vibeserver is ARMv7+NEON — the Pi 2's speed.
+    #     A CPU without NEON (Pi Zero, Zero W, Pi 1 — ARMv6) would die "Illegal instruction" on the
+    #     first DSP call, so it gets the SCALAR build shipped in lib/vibeserver/armv6 instead, whose
+    #     RPATH already points at its own ARMv6 librtlsdr. First thing done, before anything below
+    #     can start the daemon. Re-done on every upgrade, since dpkg puts the NEON build back.
+    #  ★ `neon` on a 32-bit kernel, `asimd` on a 64-bit kernel with a 32-bit userland.
+    if [ -x /usr/lib/vibeserver/armv6/vibeserver ] \
+       && ! grep -qwE 'neon|asimd' /proc/cpuinfo 2>/dev/null; then
+      install -m 0755 /usr/lib/vibeserver/armv6/vibeserver /usr/bin/vibeserver
+      # ★★ AND THE BUNDLED RSP SERVICE GOES: it is an ARMv7 build (OpenRSP, 2026-10-21) and would die
+      #    "Illegal instruction" in a restart loop. Its unit skips itself without the file
+      #    (ConditionFileIsExecutable), and the ARMv6 vibeserver never looks for the bundled library.
+      rm -f /usr/lib/vibeserver/openrsp/sdrplay_apiService
+      echo "VibeServer: no NEON on this processor — installed the ARMv6 (scalar) build."
+    fi
+    # ── 0. THE SERVICE ACCOUNT ───────────────────────────────────────────────
+    # ★★★ NOTHING ELSE CREATES IT, AND THE UNIT CANNOT START WITHOUT IT. The service declares
+    #     User=vibeserver, so a box where that account does not exist fails at
+    #     "Failed to determine user credentials" before a line of our code runs — and every chown
+    #     below silently no-ops (they are all `|| true`), leaving /etc/vibeserver root-owned so
+    #     the browser Save would fail later too.
+    #     ★ This survived because the account was created BY HAND on the development Pi months
+    #       ago, so every install since has been an upgrade onto a box that already had it. Only a
+    #       genuinely fresh machine can catch it, which is the entire argument for testing one.
+    #     ★★ --system: no login, no home to speak of, no password. This account exists to own a
+    #        config file and a state directory, and nothing else should be possible with it.
+    if ! getent passwd vibeserver >/dev/null; then
+      adduser --system --group --no-create-home \
+              --home /var/lib/vibeserver \
+              --gecos "VibeServer SDR" vibeserver >/dev/null 2>&1 \
+        || useradd --system --user-group --no-create-home \
+                   --home-dir /var/lib/vibeserver \
+                   --shell /usr/sbin/nologin vibeserver >/dev/null 2>&1 \
+        || true
+    fi
+    # ★ The radio is USB, and the daemon is not root: without plugdev the service user cannot open
+    #   the device even though the udev rules below grant the group.
+    if getent group plugdev >/dev/null; then
+      adduser vibeserver plugdev >/dev/null 2>&1 || true
+    fi
+    # ★★★ AND `video` ON A RASPBERRY PI — /dev/vcio_gencmd (root:video 0660) reaches the firmware, the
+    #     only place the Pi says what clock it is REALLY running at and why it is being held down.
+    #     sysfs reports the clock the kernel asked for: the Pi 500 read 2400 MHz there through a
+    #     night the firmware spent flipping to 1000 on a sagging supply (2026-09-30), so the throttle
+    #     snail and the admin CPU CLOCK tile never fired. Group membership, NOT root — Stuart: "we
+    #     will avoid root". The units allow it read-only (DeviceAllow=/dev/vcio_gencmd r); /dev/vcio
+#     itself is root-only on Pi OS, so the server asks the vcgencmd questions as text (vibe_vcio.h).
+    #  ★ Idempotent (adduser on an existing member is a no-op), and only where the group exists —
+    #    every Debian has it; a box without it has no /dev/vcio either, and the server falls back.
+    #  ★ Takes effect when the service next starts; the upgrade path below restarts it.
+    if getent group video >/dev/null; then
+      adduser vibeserver video >/dev/null 2>&1 || usermod -a -G video vibeserver >/dev/null 2>&1 || true
+    fi
+
+    # ── 1. The config: NEVER clobber the user's edits ────────────────────────
+    # ★ Copied from /usr/share on FIRST install only. Shipping it as a packaged file would let
+    #   an upgrade overwrite the name, locator and admin password someone set months ago.
+    # ★★ THE SERVER WRITES ITS OWN CONFIG NOW (config.json, saved from the browser setup page),
+    #    so the directory must belong to the service user — not just be readable by it. Without
+    #    this, Save fails with a permission error the owner cannot act on.
+    # ★★★ THIS SCRIPT IS ROOT AND /etc/vibeserver BELONGS TO THE DAEMON (2026-10-03 security pass).
+    #     Anything the daemon can write, a compromised daemon can turn into a SYMLINK — and a plain
+    #     `chown`/`chmod`/`cp` FOLLOWS it. `ln -s /etc/shadow /etc/vibeserver/config.json` followed
+    #     by the next `apt upgrade` would have handed /etc/shadow to the vibeserver user: a remote
+    #     bug in an internet-facing daemon promoted to root by our own package. So in this block:
+    #       · the DIRECTORY itself must be a real directory, not a link (a daemon cannot replace
+    #         /etc/vibeserver — /etc is root's — but an older install or a hand edit might have);
+    #       · a file is only touched if it is a REGULAR FILE and NOT a symlink; a symlink in its
+    #         place is removed, never followed (the daemon rewrites config.json from its own copy);
+    #       · `chown -h` so even a link that appears between the test and the call is not followed.
+    if [ -L /etc/vibeserver ]; then
+      echo "VibeServer: /etc/vibeserver is a symlink — refusing to touch it. Remove it and reinstall." >&2
+    else
+      mkdir -p /etc/vibeserver
+      chown -h vibeserver:vibeserver /etc/vibeserver 2>/dev/null || true
+      chmod 755 /etc/vibeserver
+      # ★ And the config itself holds the admin password and PIN in clear: owner-only, always.
+      CFG=/etc/vibeserver/config.json
+      if [ -L "$CFG" ]; then
+        echo "VibeServer: $CFG was a symlink — removed it rather than follow it." >&2
+        rm -f "$CFG"
+      elif [ -e "$CFG" ]; then
+        # ★★ OWNER AND MODE THROUGH ONE NO-FOLLOW FILE DESCRIPTOR, NOT BY NAME. A test-then-chmod
+        #    pair leaves a window in which the daemon can swap the file for a link, and chmod has no
+        #    -h on Linux — `chmod 600` through a link to /etc/passwd would lock every user out.
+        #    perl is Essential on Debian (perl-base), and its chown/chmod take a FILEHANDLE
+        #    (fchown/fchmod), so the change lands on exactly the inode that was opened with
+        #    O_NOFOLLOW — a link fails the open, a FIFO/device fails the -f, and nothing is followed.
+        perl -e 'use Fcntl; my ($p, $u) = @ARGV;
+                 sysopen(my $f, $p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) or exit 0;
+                 exit 0 unless -f $f;
+                 my (undef, undef, $uid, $gid) = getpwnam($u); exit 0 unless defined $uid;
+                 chown($uid, $gid, $f); chmod(0600, $f);' "$CFG" vibeserver || true
+      fi
+
+      # ★ The shipped defaults: copied on FIRST install only. A symlink in its place is removed, and
+      #   cp --remove-destination creates the new file with O_EXCL, so a link planted after the test
+      #   makes the copy FAIL rather than write through it. The mode comes from the source (0644)
+      #   under umask 022 — no chmod by name afterwards, for the reason above.
+      CONF=/etc/vibeserver/vibeserver.conf
+      [ -L "$CONF" ] && rm -f "$CONF"
+      if [ ! -e "$CONF" ]; then
+        ( umask 022 && cp --no-dereference --remove-destination \
+            /usr/share/vibeserver/vibeserver.conf "$CONF" ) || true
+      fi
+    fi
+
+    # ── 1b. Where the root maintenance helper writes its output ─────────────
+    # ★★★ NOT /var/lib/vibeserver. That directory belongs to the daemon, and the helper runs as
+    #     root: truncating, chmod-ing and appending to a file in it followed whatever symlink the
+    #     daemon left there. This directory is ROOT's, readable by the daemon's group and nothing
+    #     else, so the admin page can show the log and the daemon cannot redirect a root write.
+    #     The helper creates it too (an install that predates this postinst), the same way.
+    MAINT=/var/lib/vibeserver-maint
+    if [ -L "$MAINT" ]; then rm -f "$MAINT"; fi
+    install -d -o root -g vibeserver -m 0750 "$MAINT" 2>/dev/null \
+      || install -d -o root -g root -m 0755 "$MAINT"
+    # ★ The old location, removed so nothing ever reads a stale copy. rm on a symlink removes the
+    #   link, never its target.
+    rm -f /var/lib/vibeserver/maintenance.log
+
+    # ── 2. USB access without root ───────────────────────────────────────────
+    # ★ The rules file is installed by the package; udev must be told to re-read it, or the
+    #   radio stays root-only until reboot — which on a headless box in a cupboard reads as
+    #   "VibeServer cannot see my SDR".
+    if [ -x /bin/udevadm ] || [ -x /sbin/udevadm ] || command -v udevadm >/dev/null 2>&1; then
+      udevadm control --reload-rules >/dev/null 2>&1 || true
+      udevadm trigger --subsystem-match=usb >/dev/null 2>&1 || true
+    fi
+
+    # ★★ plugdev may not exist on a minimal Debian — create it rather than assume. The udev
+    #    rules grant the group, so a missing group means the rules grant nothing at all.
+    if ! getent group plugdev >/dev/null; then
+      addgroup --system plugdev >/dev/null 2>&1 || true
+    fi
+    # ★ Again here, because the group may not have existed at step 0 on a minimal image. Both
+    #   calls are idempotent; missing this one costs the daemon its access to the radio.
+    adduser vibeserver plugdev >/dev/null 2>&1 || true
+    # ★ The invoking user is the one who will run `vibeserver` interactively for the TUI.
+    #   SUDO_USER is who typed `sudo apt install`; without this they must know to add
+    #   themselves, which is exactly the sort of undocumented step that sinks an install.
+    if [ -n "$SUDO_USER" ] && [ "$SUDO_USER" != "root" ]; then
+      adduser "$SUDO_USER" plugdev >/dev/null 2>&1 || true
+      echo "VibeServer: added $SUDO_USER to 'plugdev' — log out and back in for it to take effect."
+    fi
+
+    # ── 2b. Drop the old sudo rule, if an earlier 2.0 build installed one ───
+    # ★ 2.0.0-4 shipped a /etc/sudoers.d/vibeserver that could never work (NoNewPrivileges=yes
+    #   makes sudo impossible for this service). Leaving it behind would leave a real privilege
+    #   grant lying around for no benefit at all.
+    rm -f /etc/sudoers.d/vibeserver
+
+    # ── 2b. THE PI'S USB CURRENT BUDGET ──────────────────────────────────────
+    #
+    # ★★★ SEVERAL SDRs NEED MORE CURRENT THAN A PI 5 HANDS OUT BY DEFAULT. Without this the board
+    #     caps total USB draw and devices drop off under load — it produced 66 over-current events
+    #     on the development Pi with three radios attached, and cost most of an afternoon because
+    #     it presents as a USB BANDWIDTH problem, which it is not: the same machine had run several
+    #     RSPs and dongles happily before. Nobody installing a multi-radio receiver package should
+    #     have to discover that for themselves, so it is set here rather than documented.
+    # ★★ IDEMPOTENT, and it never edits a line it did not write: an existing setting is left alone
+    #    (the owner may have set 0 deliberately, and a package that overrules a deliberate choice
+    #    is worse than one that does nothing). Appended once, with a backup taken first.
+    # ★ Pi only — the file does not exist elsewhere, and the setting means nothing there.
+    for BOOTCFG in /boot/firmware/config.txt /boot/config.txt; do
+      [ -f "$BOOTCFG" ] || continue
+      if grep -q '^[[:space:]]*usb_max_current_enable' "$BOOTCFG"; then
+        echo "VibeServer: usb_max_current_enable is already set in $BOOTCFG — left as it is."
+      else
+        cp -n "$BOOTCFG" "${BOOTCFG}.bak-vibeserver" 2>/dev/null || true
+        {
+          echo ""
+          echo "# Added by VibeServer: several SDRs draw more than the default USB budget allows."
+          echo "# Without this the Pi caps total USB current and devices drop out under load."
+          echo "usb_max_current_enable=1"
+        } >> "$BOOTCFG"
+        echo "VibeServer: enabled the Pi's full USB current budget in $BOOTCFG."
+        echo "VibeServer: this needs a REBOOT before several radios will run reliably."
+      fi
+      break
+    done
+
+    # ── 2c. A VIBESERVER PORTABLE: THE OPERATING SYSTEM, NOT JUST THIS PACKAGE ──
+    # ★★★ Stuart, 2026-10-13: "after initial setup we need to make sure that VibeServer Portables can be fully updated
+    #     without needing a full ISO again". Everything the pocket image does to the OS beyond installing us (services
+    #     off, NetworkManager's connectivity check, avahi on every interface, the journal in RAM, config.txt, /boot
+    #     read-only) lives in vibeserver-pocket-converge, shipped in this package — so a fix to any of it reaches every
+    #     box on its next Update. During an Update this runs inside overlayroot-chroot, so it writes the REAL root;
+    #     nothing is restarted, and the reboot that follows every Portable update is when it takes effect.
+    #  ★★ ONLY with the pocket marker: on every other install this block is skipped entirely. And never fatal — a
+    #     converge that cannot finish must not leave the package half-configured (the next Update runs it again).
+    #  ★ New SYSTEM packages cannot be installed from here (dpkg holds the lock): vibeserver-maintenance installs any
+    #    pocket-packages.txt names straight after the upgrade.
+    if [ -f /etc/vibeserver-pocket/enabled ] && [ -x /usr/lib/vibeserver/vibeserver-pocket-converge ] \
+       && command -v python3 >/dev/null 2>&1; then
+      /usr/lib/vibeserver/vibeserver-pocket-converge \
+        || echo "VibeServer Portable: the OS settings check did not finish — the next Update runs it again." >&2
+    fi
+
+    # ── 3. systemd ───────────────────────────────────────────────────────────
+    # ★ Enabled but NOT started: the user has not chosen a radio, a name or a location yet, and
+    #   an unconfigured server that starts itself and fails is a worse first impression than one
+    #   that waits to be asked. `vibeserver` with no arguments opens the TUI to set that up.
+    if [ -d /run/systemd/system ]; then
+      # ★★★ ASK BEFORE ANYTHING TOUCHES IT. Every line below can change whether the server is
+      #     running, and two of them do so INDIRECTLY, so a state read taken later describes what
+      #     this script did rather than what the owner had. Measured 2026-08-26: with the primary
+      #     deliberately stopped, it was active again by the end of the block and the closing
+      #     message said "restarted".
+      WAS_ACTIVE=""
+      systemctl is-active --quiet vibeserver.service && WAS_ACTIVE="yes"
+      systemctl daemon-reload >/dev/null 2>&1 || true
+      # ★★★ THE JOURNAL CAP ONLY EXISTS ONCE journald HAS RE-READ ITS CONFIG. Shipping
+      #     50-vibeserver.conf and not doing this leaves the cap inert until the next reboot — and
+      #     "installed but not in effect" is the shape of fault that costs a disk. An /etc drop-in
+      #     of the operator's own still wins; this only makes our DEFAULT take hold now.
+      # ★ A RESTART, not a signal: SIGUSR1 is journald's FLUSH and SIGUSR2 its ROTATE — neither
+      #   re-reads the config, and `systemctl reload systemd-journald` only exists on systemd 253+.
+      #   Restarting it is safe on every version: it is socket-activated, so nothing loses a message.
+      systemctl restart systemd-journald.service >/dev/null 2>&1 || true
+      systemctl enable vibeserver.service >/dev/null 2>&1 || true
+      # ★★ THE WATCHER MUST BE ENABLED OR THE MAINTENANCE BUTTONS DO NOTHING. The daemon writes
+      #    its request happily; without this unit running, nothing is watching for it, and the
+      #    admin page reports success for an action that never happens — worse than an error.
+      systemctl enable --now vibeserver-maintenance.path >/dev/null 2>&1 || true
+      # ★★ THE OTHER RADIOS. Enabled, and RUN NOW on an upgrade so a machine that was already
+      #    serving several comes back serving several — without this, the second and third radios
+      #    would quietly stay down until the next reboot and the owner would have no idea why.
+      #    On a fresh install it finds nothing configured and exits, which is correct.
+      systemctl enable vibeserver-radios.service >/dev/null 2>&1 || true
+      # ★★★ ONLY IF THE SERVER WAS ALREADY RUNNING — because this unit declares
+      #     `Wants=vibeserver.service`, so starting it STARTS THE PRIMARY as a side effect. On a
+      #     machine the owner had deliberately stopped (maintenance, a borrowed dongle, a radio
+      #     unplugged on purpose) an upgrade therefore switched the receiver back on and put it on
+      #     the air. Measured on the Pi, 2026-08-26 — and it is not what "enabled but NOT started"
+      #     four lines up promises. Restarting what was running is the intent; starting what was
+      #     stopped is not.
+      # ★★ THE BUNDLED RSP DRIVER SERVICE (OpenRSP, 2026-10-21) is not enabled: an RSP's arrival starts it
+      #    (udev, 99-vibeserver-sdr.rules), and it skips itself when a system SDRplay service is installed or
+      #    on a CPU it cannot run on. Here, BEFORE the radios that are its clients: a running one is restarted
+      #    onto the new binary (it would carry on from the deleted file, see below), and an RSP that is
+      #    ALREADY plugged in gets its service now — the udev trigger above sends "change", not the "add"
+      #    that starts it. Absent on i386 (no OpenRSP there yet): the `|| true`s cover it.
+      systemctl try-restart vibeserver-rsp.service >/dev/null 2>&1 || true
+      if grep -qsx 1df7 /sys/bus/usb/devices/*/idVendor; then
+        systemctl start vibeserver-rsp.service >/dev/null 2>&1 || true
+      fi
+      if [ -n "$WAS_ACTIVE" ]; then
+        systemctl start vibeserver-radios.service >/dev/null 2>&1 || true
+      fi
+      # ★ The wizard enables and starts the service itself (tui.cpp), so telling people to run
+      #   systemctl afterwards is wrong — and it is the sort of wrong that makes someone think a
+      #   step failed when it simply was not needed (Stuart hit exactly this, 2026-08-06).
+      # ★★★ AN UPGRADE IS NOT AN INSTALL. This told a server that has been running for weeks to
+      #     "log out and back in, then run 'vibeserver' to set it up" — advice that is not merely
+      #     unnecessary but alarming: it reads as though the upgrade had reset the machine, and it
+      #     invites an owner to re-run a wizard over a working configuration (Stuart, 2026-08-13:
+      #     "this line about logging out and in and setting up with vibeserver is incorrect for
+      #     updates as the server is already setup").
+      # ★★ dpkg tells us which this is: $2 is the OLD version on an upgrade and EMPTY on a first
+      #    install. The group change is the only reason to log out at all, and that only happens
+      #    once — so the sentence about it belongs only to the install that made it.
+      # ★★★ RESTART ON UPGRADE, OR THE OLD BINARY KEEPS SERVING. dpkg replaces the file; the
+      #     RUNNING PROCESS carries on from the deleted inode, for weeks if nobody reboots. And
+      #     every check an owner would make agrees with the wrong answer: `dpkg-query` reports the
+      #     new version (it describes the file), `systemctl is-active` says active (it is — the old
+      #     process), the journal shows fresh activity, and the line printed below used to state
+      #     the new version as fact. The only honest witness is `/proc/<pid>/exe`, which says
+      #     "(deleted)". Measured on the Pi upgrading 4.1.17-1 -> 4.1.18-1 on 2026-08-26: the
+      #     package was 4.1.18 and the page being served was still the 4.1.17 client.
+      # ★★★ Stuart's call, asked and answered: "we could do restart on upgrade". It costs the
+      #     listeners their session — but a silent no-op costs the owner their belief that an
+      #     update does anything, which is worse and lasts longer.
+      # ★★ try-restart, NOT restart: it restarts a unit that is RUNNING and leaves a stopped one
+      #    stopped. A plain `restart` would start the server on a machine the owner had
+      #    deliberately shut down, and on a fresh install would start it before the wizard has
+      #    chosen a radio — the very thing the "enabled but NOT started" note above avoids.
+      # ★★ AND THE PER-RADIO INSTANCES TOO. On a multi-radio machine the primary is
+      #    vibeserver.service and every other radio is a vibeserver@<serial>.service; restarting
+      #    only the primary would leave the second and third radios on the old build, which is the
+      #    same fault one layer down. `systemctl start vibeserver-radios.service` above does NOT
+      #    cover this: starting a unit that is already active does nothing at all.
+      # ★ WAS_ACTIVE, not a fresh is-active: see the note at the top of this block. By the time
+      #   we reach here the lines above may have started the very thing we are asking about.
+      if [ -n "${2:-}" ] && [ -n "$WAS_ACTIVE" ]; then
+        systemctl try-restart vibeserver.service >/dev/null 2>&1 || true
+        for U in $(systemctl list-units --plain --no-legend --state=active 'vibeserver@*.service' 2>/dev/null | awk '{print $1}'); do
+          systemctl try-restart "$U" >/dev/null 2>&1 || true
+        done
+      fi
+      if [ -z "${2:-}" ]; then
+        echo "VibeServer: installed. Log out and back in, then run 'vibeserver' to set it up."
+      elif [ -f /etc/vibeserver/vibeserver.conf ]; then
+        # ★ SAY WHICH OF THE TWO HAPPENED. "Upgraded to X" on a machine still running the old
+        #   build is the misdescription this whole block exists to end, so the sentence now
+        #   reports the RESTART, not just the package version.
+        if [ -n "$WAS_ACTIVE" ]; then
+          echo "VibeServer: upgraded to $(dpkg-query -W -f='${Version}' vibeserver 2>/dev/null) and restarted. Your settings are unchanged."
+        else
+          echo "VibeServer: upgraded to $(dpkg-query -W -f='${Version}' vibeserver 2>/dev/null). Your settings are unchanged."
+          echo "VibeServer: it was not running, so it has been left stopped."
+        fi
+      else
+        echo "VibeServer: upgraded. Run 'vibeserver' to set it up."
+      fi
+    fi
+    ;;
+esac
+exit 0

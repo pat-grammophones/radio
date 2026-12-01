@@ -1,0 +1,69 @@
+{
+  "_comment": "V12 SATELLITE ENGINE — the curated birds sats.json is built from (docs/v12/SATELLITE-ENGINE.md §6). Checked 2026-11-19 (beta90 additions 2026-11-21: AO-7 Mode B beacon + mode names, ISS 437.550 SSTV events, SONATE-2 SSTV 145.880, TO-108, AO-73 fc-bpsk / MO-122 fox-bpsk — docs/v12/SATELLITE-BEST.md 1.5) against AMSAT's live FM and Live Linear Satellites pages, CelesTrak's amateur + weather groups and SatNOGS. The server's built-in copy for a first boot offline is curatedCatalogue() in android/app/src/main/cpp/vibe_sat_engine.h — test-sat-engine §9 fails if the two drift. 'follow': 'mode' = SatNOGS may move this downlink (Meteor's frequency and mode change on orbit, brief §6.2 TRAP). Catalogue numbers are plain integers up to 9 digits (OMM), never 5-digit TLE fields.",
+  "groups": ["amateur", "weather"],
+  "_labelGroups": "★★ beta91 SATELLITE LABELS (docs/v12/SAT-LABELS.md): CelesTrak groups whose birds are LABEL-ONLY — named on the waterfall at their Doppler-shifted downlink, never offered in SATELLITE mode, never decoded (ORBCOMM is commercial messaging: a label, nothing else). Asked AFTER the main groups in the same round (one more URL; the same stop-on-non-200 rules), and their fetch time is kept apart (labelOrbits) so the orbit data's age is the main groups'. Every bird of the group up to `max`; the transmitter's mode is 'label', which a server older than beta91 skips (a bird with no usable downlink is not offered).",
+  "labelGroups": ["orbcomm"],
+  "constellations": [
+    { "group": "orbcomm", "prefix": "ORBCOMM", "max": 60,
+      "note": "ORBCOMM — commercial data messaging (identify only, never decoded)",
+      "transmitter": { "label": "ORBCOMM", "downlink": 137200000, "downlinkHigh": 137800000, "mode": "label", "loop": "none",
+                       "note": "ORBCOMM subscriber downlinks sit in 137.2–137.8 MHz and the satellites change channel; a bird's own channel is used only where SatNOGS DB lists exactly one alive downlink for it" } } ],
+  "satellites": [
+    { "id": "ISS", "name": "ISS", "norad": 25544, "group": "amateur", "note": "Crew contacts, events and the repeater when ARISS has it on",
+      "transmitters": [
+        { "label": "FM repeater", "downlink": 437800000, "mode": "nfm", "loop": "fll", "uplink": 145990000, "ctcss": 67.0, "note": "Cross-band repeater, uplink 145.990 MHz (67 Hz)" },
+        { "label": "Voice / SSTV", "downlink": 145800000, "mode": "nfm", "loop": "fll", "note": "School contacts and SSTV events" },
+        { "label": "APRS", "downlink": 145825000, "mode": "nfm", "loop": "fll", "consumer": "ax25-1200", "baud": 1200 },
+        { "label": "SSTV events", "downlink": 437550000, "mode": "nfm", "loop": "fll", "note": "Recent ARISS SSTV events (Robot 36) were sent here" } ] },
+    { "id": "SO-50", "name": "SO-50 (SaudiSat-1C)", "norad": 27607, "group": "amateur", "note": "FM repeater; armed by a 74.4 Hz tone, 10 minute timer",
+      "transmitters": [
+        { "label": "FM repeater", "downlink": 436795000, "mode": "nfm", "loop": "fll", "uplink": 145850000, "ctcss": 67.0, "note": "Uplink 145.850 MHz (67 Hz)" } ] },
+    { "id": "AO-123", "name": "AO-123 (ASRTU-1)", "norad": 61781, "group": "amateur", "note": "FM repeater",
+      "transmitters": [
+        { "label": "FM repeater", "downlink": 435400000, "mode": "nfm", "loop": "fll", "uplink": 145850000, "ctcss": 67.0, "note": "Uplink 145.850 MHz (67 Hz)" } ] },
+    { "id": "PO-101", "name": "PO-101 (Diwata-2)", "norad": 43678, "group": "amateur", "note": "FM repeater on a schedule",
+      "transmitters": [
+        { "label": "FM repeater", "downlink": 145900000, "mode": "nfm", "loop": "fll", "uplink": 437500000, "ctcss": 141.3, "note": "Uplink 437.500 MHz (141.3 Hz)" } ] },
+    { "id": "RS-44", "name": "RS-44", "norad": 44909, "group": "amateur", "note": "Linear transponder, inverting",
+      "transmitters": [
+        { "label": "Transponder", "downlink": 435610000, "downlinkHigh": 435670000, "mode": "usb", "loop": "none", "uplink": 145935000 },
+        { "label": "CW beacon", "downlink": 435605000, "mode": "cw", "loop": "none" } ] },
+    { "id": "FO-29", "name": "FO-29 (JAS-2)", "norad": 24278, "group": "amateur", "note": "Linear transponder on a schedule (power permitting)",
+      "transmitters": [
+        { "label": "Transponder", "downlink": 435800000, "downlinkHigh": 435900000, "mode": "usb", "loop": "none", "uplink": 145900000 },
+        { "label": "CW beacon", "downlink": 435795000, "mode": "cw", "loop": "none" } ] },
+    { "id": "AO-7", "name": "AO-7", "norad": 7530, "group": "amateur", "note": "Sunlight only; mode A or B by its own timer",
+      "transmitters": [
+        { "label": "Mode B transponder", "downlink": 145925000, "downlinkHigh": 145975000, "mode": "usb", "loop": "none", "uplink": 432125000, "modeName": "Mode B" },
+        { "label": "Mode A transponder", "downlink": 29400000, "downlinkHigh": 29500000, "mode": "usb", "loop": "none", "uplink": 145850000, "modeName": "Mode A" },
+        { "label": "Mode A beacon", "downlink": 29502000, "mode": "cw", "loop": "none", "modeName": "Mode A" },
+        { "label": "Mode B beacon", "downlink": 145977500, "mode": "cw", "loop": "none", "note": "AMSAT gives 145.9775 MHz; it has drifted to about 145.973", "modeName": "Mode B" } ] },
+    { "id": "AO-73", "name": "AO-73 (FUNcube-1)", "norad": 39444, "group": "amateur", "note": "Transponder in eclipse; telemetry in sunlight",
+      "transmitters": [
+        { "label": "Transponder", "downlink": 145950000, "downlinkHigh": 145970000, "mode": "usb", "loop": "none", "uplink": 435130000 },
+        { "label": "Telemetry", "downlink": 145935000, "mode": "usb", "loop": "none", "consumer": "fc-bpsk", "baud": 1200 } ] },
+    { "id": "JO-97", "name": "JO-97 (JY1Sat)", "norad": 43803, "group": "amateur", "note": "Linear transponder; FUNcube-format telemetry beacon",
+      "transmitters": [
+        { "label": "Transponder", "downlink": 145855000, "downlinkHigh": 145875000, "mode": "usb", "loop": "none", "uplink": 435100000 },
+        { "label": "Telemetry", "downlink": 145840000, "mode": "usb", "loop": "none", "consumer": "fc-bpsk", "baud": 1200,
+          "note": "FUNcube-format beacon; values use FUNcube-1's field names for now" } ] },
+    { "id": "MO-122", "name": "MO-122 (MESAT1)", "norad": 60209, "group": "amateur", "note": "Linear transponder",
+      "transmitters": [
+        { "label": "Transponder", "downlink": 435810000, "downlinkHigh": 435840000, "mode": "usb", "loop": "none", "uplink": 145910000 },
+        { "label": "Telemetry", "downlink": 435800000, "mode": "usb", "loop": "none", "consumer": "fox-bpsk", "baud": 1200 } ] },
+    { "id": "SONATE-2", "name": "SONATE-2", "norad": 59112, "group": "amateur", "note": "Telemetry, APRS and SSTV",
+      "transmitters": [
+        { "label": "Telemetry", "downlink": 437025000, "mode": "nfm", "loop": "none", "consumer": "ax25-9600", "baud": 9600, "note": "Germany passes only" },
+        { "label": "APRS", "downlink": 145825000, "mode": "nfm", "loop": "fll", "consumer": "ax25-1200", "baud": 1200 },
+        { "label": "SSTV", "downlink": 145880000, "mode": "nfm", "loop": "fll", "note": "Martin M1 pictures on the university's published schedule" } ] },
+    { "id": "TO-108", "name": "TO-108 (CAS-6)", "norad": 44881, "group": "amateur", "note": "Linear transponder, inverting; on intermittently",
+      "transmitters": [
+        { "label": "Transponder", "downlink": 145915000, "downlinkHigh": 145935000, "mode": "usb", "loop": "none", "uplink": 435280000 } ] },
+    { "id": "METEOR-M2-3", "name": "Meteor-M2-3", "norad": 57166, "group": "weather", "note": "Weather images (LRPT); mode and frequency can change",
+      "transmitters": [
+        { "label": "LRPT", "downlink": 137900000, "mode": "lrpt", "loop": "costas", "consumer": "lrpt", "baud": 72000, "follow": "mode" } ] },
+    { "id": "METEOR-M2-4", "name": "Meteor-M2-4", "norad": 59051, "group": "weather", "note": "Weather images (LRPT); mode and frequency can change",
+      "transmitters": [
+        { "label": "LRPT", "downlink": 137900000, "mode": "lrpt", "loop": "costas", "consumer": "lrpt", "baud": 72000, "follow": "mode" } ] }
+  ]
+}

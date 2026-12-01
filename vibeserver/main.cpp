@@ -1,0 +1,4637 @@
+// VibeServer — standalone daemon (macOS today, Linux/Raspberry Pi next).
+//
+// WHY THIS EXISTS. The server is not a phone feature that happens to run on a Mac; it is a C++
+// core (`vibedsp` + `local_sdr_shim` + `net_shim`) that Android merely wraps in JNI. Building it
+// as a plain executable gives us:
+//
+//   1. A DEV LOOP MEASURED IN SECONDS. Every server-side change previously cost an APK build, an
+//      install, and a device dance. Here it is `cmake --build` and run. That is the whole reason
+//      link management gets built here FIRST and back-ported to Android after — see
+//      briefs/BRIEF-vibeserver-macos.md, which already calls the Mac app "the shim's native test harness".
+//   2. The headless Pi daemon, nearly for free — same core, same config, systemd instead of a GUI.
+//
+// NO USB, DELIBERATELY. The IQ comes from an rtl_tcp server (`--tcp host:port`), which is the
+// exact configuration iOS already ships: `rtl_sdr_stub.h` stands in for librtlsdr, so the USB path
+// compiles but is never entered. That defers libusb/librtlsdr vendoring (BRIEF §2) without blocking
+// any of the protocol or link-management work, which is what we actually want to iterate on.
+//
+// This is the CLI harness only. The menu-bar app of briefs/BRIEF-vibeserver-macos.md is a GUI wrapped
+// around this same core later; nothing here should grow Mac-specific behaviour.
+
+#include "local_sdr_shim.h"
+#include "directory.h"
+#include <functional>
+#include <algorithm>
+#include <cctype>
+#include <fstream>
+#include <sstream>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <ctime>
+#include <cstring>
+#include <rtl-sdr.h>
+#include "rtl_eeprom.h"
+#include "radios.h"
+#include "sdr_presence.h"   // ★ unplugged vs lent — the USB bus as witness
+#include "radiodns.h"
+#include "parent_watch.h"   // die-with-the-front-door; a no-op on Linux
+#include "crash_report.h"   // ★ a fatal signal names its thread and PC in the journal (2026-10-06)
+#include "vibedsp/vibe_denormals.h"   // ★ FTZ/DAZ inherited by every thread — see main()
+#include "airspyhf_source.h"
+#include "hackrf_source.h"
+#include "airspy_source.h"
+#include "sdrplay_source.h"
+
+#include <atomic>
+#include <chrono>
+#include <cinttypes>
+#include <csignal>
+#include <sys/wait.h>
+#include <fcntl.h>
+#include <cerrno>
+#include <sys/file.h>
+#include <dirent.h>
+#include <limits.h>       // PATH_MAX, for selfExePath()
+#include <thread>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>  // _NSGetExecutablePath — macOS's /proc/self/exe
+#include <sys/sysctl.h>   // kern.bootsessionuuid — macOS's boot id, for bootId()
+#endif
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include "vibeserver_config.h"
+#include "vibe_bands.h"
+#include "vibe_dab_channels.h"   // ★ the Band III list the setup page's DAB landing offers
+#include "vibe_benchmark_dab.h"   // ★ the server benchmark and its DAB rows — see setBenchmarkHandlers below
+#include "eibi.h"
+#include "solar.h"
+#include "geoip.h"
+#include "asndb.h"
+#include "proc.h"         // vibeproc::run — the High Detail Maps download (curl, no shell)
+#include "pocket.h"        // ★ the pocket image's hotspot + captive portal — inert without its marker
+#include "moveloc.h"       // ★ the nearest town as the server moves (owner's tick) — inert when off
+#include "vibe_mapgl.h"   // the GPU map's files and its optional detail pack
+#include "mapgl_curl.h"   // the High Detail Maps downloader (shared with Mac Simple mode)
+#include "diag_scrub.h"   // ★ the daemon's own scrub of the diagnostics file before it is downloaded
+
+// ★ Declared out here on purpose: the anonymous namespace below closes long before
+//   reapRadios() is defined, so a declaration inside it would be a DIFFERENT function
+//   and the two would quietly not be the same thing.
+/** ★ Monotonic seconds — a wall clock could jump and either fire the restart at once or hold it
+ *  off for hours. */
+static double nowMonoSecs() {
+    return std::chrono::duration<double>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+void reapRadios();
+// ★ Kept so a self-restart can re-exec EXACTLY as we were started — same flags, same --radio.
+char** g_argv = nullptr;
+
+namespace {
+
+std::atomic<bool> g_stop{false};
+// ★ Also on the SIGNAL path. A clean return reaps via atexit, but Ctrl-C is the common case and it
+//   must not depend on the main loop noticing g_stop and unwinding tidily. kill() and waitpid()
+//   are async-signal-safe; this deliberately does nothing else.
+void onSignal(int) { g_stop = true; reapRadios(); }
+
+/* ★★★ A STOP THAT DOES NOT FINISH MUST NOT HOLD THE RESTART FOR 90 SECONDS (2026-10-16).
+ *  Pi 500, 20:26:53: the setup page's save restarted every radio, and radio 00000002 — a listener had
+ *  asked for DAB in the same second — logged "Stopping…", kept capturing ("capture clean" a minute
+ *  later) and never exited. systemd waited out TimeoutStopSec (90 s) and SIGKILLed it, and for that
+ *  minute and a half the front door showed NO radios, because vibeserver-radios waits for every one.
+ *  ★★ systemd's timeout is the LAST resort, not the plan: it is 90 s, and a SIGKILL leaves nothing in
+ *     the journal about what was stuck. This fires first, says WHICH STEP of the stop it was on
+ *     (LocalSdrShim::stopStage) and which threads were still alive, then leaves. Nothing is lost by
+ *     leaving: the spectrogram is saved before the stop starts, the config is on disk, and a process
+ *     exit already hands the dongle back to the kernel (see stopLocked, 2026-10-05).
+ *  ★★ 8 s, not 5: the stop itself waits up to 5 s for a radio reader that will not leave libusb and
+ *     LOGS that it gave up — the net must not cut that sentence off. VIBE_STOP_GRACE_S overrides.
+ *  ★★★ THE GUARD AGAINST A HANG MUST NOT CONTAIN ONE (the 2026-09-13 lesson: an fflush() down an
+ *      undrained pipe kept a watchdog from ever reaching _exit for forty minutes). Everything here
+ *      is write(2) on fd 2 and fixed buffers; the thread listing is the one part that touches the
+ *      filesystem, so an alarm() is armed first — if even that wedges, SIGALRM's default action ends
+ *      the process two seconds later.
+ *  ★ Exit status 0: on a stop or a restart this is the outcome that was asked for, and Restart=always
+ *    brings the radio back either way. The journal line is what makes it visible. */
+void armShutdownWatchdog() {
+    int secs = 8;
+    if (const char* e = std::getenv("VIBE_STOP_GRACE_S")) { const int v = std::atoi(e); if (v > 0) secs = v; }
+    std::thread([secs]{
+        std::this_thread::sleep_for(std::chrono::seconds(secs));
+        std::signal(SIGALRM, SIG_DFL);
+        ::alarm(2);
+        char line[512];
+        const char* stage = vibe::LocalSdrShim::stopStage();
+        int n = std::snprintf(line, sizeof line,
+            "VibeServer: shutdown did not complete in %ds — stuck at: %s — exiting anyway so the "
+            "service can restart.\n", secs, stage ? stage : "(before or after the radio's stop)");
+        if (n > 0) (void)!::write(2, line, std::min<size_t>(size_t(n), sizeof line - 1));
+#if defined(__linux__)
+        // ★ The threads still alive, by name and what the kernel says each is waiting in.
+        if (DIR* d = ::opendir("/proc/self/task")) {
+            while (dirent* de = ::readdir(d)) {
+                if (de->d_name[0] == '.') continue;
+                char path[96], comm[32] = "", wchan[64] = "";
+                auto slurp = [&](const char* what, char* out, size_t cap) {
+                    std::snprintf(path, sizeof path, "/proc/self/task/%s/%s", de->d_name, what);
+                    const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+                    if (fd < 0) return;
+                    const ssize_t r = ::read(fd, out, cap - 1);
+                    ::close(fd);
+                    out[r > 0 ? r : 0] = 0;
+                    for (char* c = out; *c; ++c) if (*c == '\n') { *c = 0; break; }
+                };
+                slurp("comm", comm, sizeof comm);
+                slurp("wchan", wchan, sizeof wchan);
+                n = std::snprintf(line, sizeof line, "VibeServer:   still running: %s %s (in %s)\n",
+                                  de->d_name, comm, wchan[0] ? wchan : "?");
+                if (n > 0) (void)!::write(2, line, std::min<size_t>(size_t(n), sizeof line - 1));
+            }
+            ::closedir(d);
+        }
+#endif
+        _exit(0);
+    }).detach();
+}
+
+struct Opts {
+    int         device  = 0;             // USB device index; <0 = use rtl_tcp instead
+    bool        useUsb  = true;          // default: drive the dongle directly
+    int         radio   = 0;             // index into the FLAT list (dongles, then RSPs, then HF+)
+    std::string radioSerial;             // ★ preferred: identity that does not move
+    bool        portGiven = false;       // an explicit --port always wins
+    bool        radioGiven = false;
+    /** ★ Set by `--serve`, which the front door passes to every radio it forks. It is the
+     *  child's only way to know it is SUPERVISED rather than run by hand — and on macOS that
+     *  decides whether it arms dieWithParent(). Killing a hand-run radio because its shell
+     *  exited would be surprising; killing a supervised one is the entire contract. */
+    bool        supervised = false;
+    /** ★ "Be the front door, but do not start any radios — something else runs them." Set on
+     *  Android, where the app process IS the radio (it owns the USB fd) and the front door is the
+     *  part with no hardware. See --no-supervise. */
+    bool        noSupervise = false;
+    bool        deviceGiven = false;     // ★ an explicit --device N names an RTL index and wins
+    // ★★★ THE ADMIN / OPERATOR SETTINGS. Without these a Pi CANNOT SAFELY BE MADE PUBLIC — Stuart,
+    // 2026-07-31. The admin password is not a convenience: it is what stands between a stranger and
+    // BIAS-T (DC on the feedline), DIRECT SAMPLING (reconfigures the front end) and CALIBRATION
+    // (miscalibrates the radio invisibly and permanently). The Mac has had all of this since v10;
+    // the headless build shipped without any of it, which made it the LEAST safe place to host.
+    std::string adminPass;
+    std::string trustedProxies;   // see LocalSdrShim::setTrustedProxies
+    int         sessionLimitMin = 0;     // per-listener minutes; 0 = unlimited
+    // ★ Gain limits, in the RADIO'S OWN units — see briefs/BRIEF-admin-gain-limits.md. Empty/-1 is the
+    //   behaviour before they existed, so an older config simply carries on as it was.
+    std::string gainLimits;              // "fm:250, 0-30M:400" — per-band ceilings
+    int         restGain = -1;           // returned to when everybody has left
+    bool        rtlAgc = false;          // VibeSDR's own AGC for the dongle — see RadioConfig
+     /* ★★★ DEFAULTS ON (2026-09-27). It defaulted to FALSE, which left the tuner's IF filter
+      *  WIDE OPEN on every fresh RTL server — the whole capture reaching the mixer. Measured
+      *  on a V4 at unchanged gain that is worth 19 dB of SNR, so the out-of-the-box default
+      *  was the degraded one, for exactly the novice on a random wire who cannot know the
+      *  setting exists. An owner who wants the whole capture now says so per band ('all'
+      *  covers the radio) rather than the other way round. */
+    bool        tunerBwAuto = true;      // tuner IF filter is MANAGED — see RadioConfig
+    int         agcLock  = -1;           // 1 = AGC forced on (RSP, Airspy HF+)
+    bool        gainLock = false;        // LEGACY radio-wide lock; fallback while gainLocks is empty
+    std::string gainLocks;               // which bands are FIXED at their ceiling — see RadioConfig
+    std::string ifGrLimits;            // SDRplay IF ceiling, per band
+    /* ★★ NOT ifGrLimits — and the compiler suggesting that name is why this one is spelled
+     *  out. ifGrLimits is the SDRplay's IF GAIN REDUCTION, a gain setting. ifBwLimits is the
+     *  RTL tuner's IF FILTER WIDTH in kHz, per band, "fm:1200". Two similar names for two
+     *  different things is how the wrong one gets wired. */
+    std::string ifBwLimits;            // RTL tuner IF filter ceiling in kHz, per band
+    std::string gainSplits;              // HackRF LNA share of the total, 0-100, per band
+    std::string gainCurves;              // Airspy R2/Mini curve per limited band: 0 linearity, 1 sensitivity
+    bool        rateLock = false;        // the sample rate is PINNED, not merely capped
+    bool        dabRateBoost = false;    // DAB may borrow 2.048 MS/s — see Config::dabRateBoost
+    int         rawIq = 0, rawIqMax = 0; // raw IQ out — see RadioConfig::rawIq
+    int         rawIqLanMaxHz = 0;       // ★ LAN raw IQ ceiling — see RadioConfig::rawIqLanMaxHz
+    int         nbWide = 1;              // wide impulse blanker — see RadioConfig::nbWide
+    std::string blockedModes;            // modes/decoders switched off — see Config::blockedModes
+    int         adminIdleMin = 30;      // admin controls re-lock after this idle; 0 = never
+    int         decoderMax = -1;        // ★ --decoder-max: overrides ServerConfig::decoderMax (-1 = the config's)
+    // ★ Local by default — the mode that behaves exactly as VibeServer always has. A new setting
+    //   must never change what an existing install does.
+    bool        publicSharing = false;
+    int         updateSrvHour = -1, updateSrvDay = -1;   // VibeServer only
+    int         updateAllHour = -1, updateAllDay = -1;   // every package
+    bool        releaseWhenIdle = false; // hand the SDR to another program while nobody listens
+    int         uncompressed    = 0;     // 0 = off, 1 = listener's choice, 2 = compatibility only
+    // Receiver identity — published to every listener, and the reason a directory entry is useful.
+    std::string rxName, rxPlace, rxIso, rxGrid, rxLat, rxLon;
+    std::string tcpHost = "127.0.0.1";   // rtl_tcp source (when --tcp is given)
+    int         tcpPort = 1234;
+    double      freq    = 9'410'000;     // Hz
+    double      rate    = 2'400'000;     // capture sample rate, Hz
+    int         gain    = -1;            // tenths of dB; <0 = auto
+    int         fftSize = 4096;
+    double      fftRate = 20;            // spectrum frames/sec — one of 20/10/5, see vibeserver_config.h
+    std::string mode    = "am";
+    std::string pin;                     // empty = open access
+    /** ★ THIS radio's own PIN, beside the master — see LocalSdrShim::setVibeServerRadioAuth. */
+    std::string radioPin;
+    double      maxBw   = 0;             // 0 = no cap  ─┐ link-management ceilings
+    double      maxFps  = 0;             // 0 = default ─┘
+    double      lockRate = 0;            // 0 = client-controlled
+    // ★★★ THE SHARED-RADIO SETTINGS. The model: the OWNER sets the radio up and locks it, and a
+    // listener gets a view and a VFO inside it — no hardware control at all (Stuart, 2026-08-02).
+    double      lockFreq = 0;            // 0 = the centre follows the VFO, as it always has
+    int         users    = 1;            // expected listeners; 1 = personal receiver
+    std::string channels;                // "" = derive from `users`; else "direct" | "shared"
+    // ★★★ OFF BY DEFAULT. It gives real bins at deep zoom, but the WIDE path is a tuned, known-good
+    // waterfall and the zoom path SUPPRESSES it — so switching it on replaces something already
+    // good with something still being tuned (Stuart, 2026-08-02: "the web client's view was
+    // already perfect before this"). Sharper bins are not worth a worse picture. Opt in with
+    // --zoom-spectrum until it can beat the wide path on LOOK as well as resolution.
+    bool        zoomSpectrum = false;
+    // ★★ Ask before tuning on a shared dial (docs/TUNING-ETIQUETTE.md). Normally per radio in config.json
+    //    (RadioConfig::askBeforeTuning); this flag is for a server run from the command line, and the tests.
+    bool        askBeforeTuning = false;
+    // ★ RSP front-end notches. OFF unless the operator asks: the RF notch covers broadcast FM.
+    double      idleGrace = 300.0;   // seconds before an unattended radio idle-parks
+    bool        rfNotch  = false;
+    /* ★ Auto notch and who may touch the notches. Carried on Opts like every other per-radio
+     *   setting, so the config -> Opts -> shim path has no gap for them to fall through. */
+    bool        autoNotch = false;
+    bool        userNotch = true;
+    /* ★ The aerial and the rest of the RSP sweep (GitHub #29, 2026-09-24). Opts is the third
+     *  struct these fields have to appear in — config, effective, and here — which is exactly the
+     *  hand-maintained shape this file keeps paying for; they are added together and copied
+     *  together in both directions so none can be forgotten by half. */
+    std::string antennaPort;
+    bool        antennaPortLocked = false;
+    std::string antennaMap;
+    bool        rspHdr = false;
+    bool        rspAmNotch = false;
+    bool        rspExtRef = false;
+    bool        dabAgcOverride = true;
+    int         dabAgcTarget = -40;
+    bool        rfAgc = false;
+    bool        rspDabDecim = false;
+    int         rfAgcStart = -1;
+    int         agcSet = -999;
+    bool        agcSetLock = false;
+    bool        dabNotch = false;
+    int         port    = 0;             // 0 = auto (48000-48049)
+    bool        web     = true;
+};
+
+/** Read VIBESERVER_ARGS="…" out of a config file and splice it into the argument list.
+ *  ★ Honours single and double quotes so a value may contain spaces — the whole reason this
+ *  exists. Comments (#) and blank lines are ignored; anything that is not VIBESERVER_ARGS is
+ *  ignored too, so the file can carry notes without confusing us. */
+static bool loadConfigFile(const std::string& path, std::vector<std::string>& out) {
+    std::ifstream f(path);
+    if (!f) { std::fprintf(stderr, "VibeServer: cannot read %s\n", path.c_str()); return false; }
+    std::string line, raw;
+    while (std::getline(f, line)) {
+        size_t p = line.find_first_not_of(" \t");
+        if (p == std::string::npos || line[p] == '#') continue;
+        if (line.compare(p, 16, "VIBESERVER_ARGS=") != 0) continue;
+        raw = line.substr(p + 16);
+        break;
+    }
+    // ★★★ STRIP THE ASSIGNMENT'S OWN QUOTES FIRST. The file holds VIBESERVER_ARGS="…" — those outer
+    // quotes belong to the shell-style assignment, not to any argument. Treating them as grouping
+    // swallowed the ENTIRE line into a single token, so the first attempt at this fix failed in a
+    // new way while looking like the old one. Strip them, THEN split, so inner quotes can do the
+    // job they are actually for: holding a value that contains a space.
+    {
+        size_t b = raw.find_first_not_of(" \t\r\n");
+        size_t e = raw.find_last_not_of(" \t\r\n");
+        if (b != std::string::npos) raw = raw.substr(b, e - b + 1); else raw.clear();
+        if (raw.size() >= 2 && (raw.front() == '"' || raw.front() == '\'') && raw.back() == raw.front())
+            raw = raw.substr(1, raw.size() - 2);
+    }
+    // shell-ish split: inner quotes group, everything else splits on whitespace
+    std::string cur; char quote = 0; bool any = false;
+    for (char c : raw) {
+        if (quote) { if (c == quote) quote = 0; else cur += c; continue; }
+        if (c == '"' || c == '\'') { quote = c; any = true; continue; }
+        if (c == ' ' || c == '\t') { if (!cur.empty()) { out.push_back(cur); cur.clear(); } continue; }
+        cur += c;
+    }
+    (void)any;
+    if (!cur.empty()) out.push_back(cur);
+    return true;
+}
+
+void usage() {
+    std::printf(
+        "VibeServer (standalone)\n\n"
+        "  --device N        RTL-SDR index to open directly (default 0)\n"
+        "  --tcp HOST:PORT   use an rtl_tcp source instead of USB\n"
+        "  --freq HZ         initial centre frequency     (default 9410000)\n"
+        "  --rate HZ         capture sample rate          (default 2400000)\n"
+        "  --gain TENTHS_DB  tuner gain, <0 = auto        (default auto)\n"
+        "  --mode MODE       am|lsb|usb|nfm|wfm|cw        (default am)\n"
+        "  --fft N           FFT size                     (default 4096)\n"
+        "  --fps N           spectrum frames/sec          (default 15)\n"
+        "  --port N          listen on this port          (default: first free 48000-48049)\n"
+        "  --pin SECRET      the FULL SERVER PIN: required from NETWORK clients for EVERY radio\n"
+        "                    on this machine (this machine itself never needs it). A PIN for a\n"
+        "                    SINGLE radio is set from the setup page instead.\n"
+        "  --max-bw HZ       server-enforced bandwidth ceiling\n"
+        "  --max-fps N       server-enforced spectrum-rate ceiling\n"
+        "  --verbose         log the per-second DSP/hand-off housekeeping too. Off by default:\n"
+        "                    it is ~60 MB of journal a day. Turn it on when diagnosing.\n"
+        "  --lock-rate HZ    pin the capture rate (clients cannot change it)\n"
+        "  --lock-freq HZ    pin the CENTRE frequency. Listeners tune freely inside the\n"
+        "                    captured window but cannot move the radio for everybody.\n"
+        "                    Required by --channels shared.\n"
+        "  --users N         how many listeners this receiver is for (default 1). This\n"
+        "                    picks the channel method: 1 = direct, 2+ = shared.\n"
+        "  --channels MODE   override that choice: direct | shared\n"
+        "  --zoom-spectrum   EXPERIMENTAL: real bins at deep zoom instead of interpolation.\n"
+        "  --ask-before-tuning  on a shared dial with company, a newcomer asks in chat before tuning.\n"
+        "  --idle-grace SEC  wait SEC after the last listener leaves before idling the radio\n"
+        "                    (default 300). Stops a page reload driving a park/wake cycle,\n"
+                    "                    which is what wedges an RSP. 0 = idle immediately.\n"
+        "  --rf-notch        SDRplay only: broadcast NOTCH (covers MW AND FM). Use on HF or\n"
+        "                    airband where a local FM transmitter overloads the front end.\n"
+                    "                    NEVER use it to receive the FM band — it removes it.\n"
+        "  --dab-notch       SDRplay only: DAB band notch, same reasoning as --rf-notch.\n"
+        "                    Off by default — it replaces the tuned wide-path waterfall.\n"
+        "                      direct  cheapest for ONE listener; cost rises with each\n"
+        "                              extra one and runs out of a core at about eight.\n"
+        "                      shared  one FFT serves everybody, so the ninth listener\n"
+        "                              costs about as much as the first. Higher fixed\n"
+        "                              cost, so it pays from about three listeners up.\n"
+        "                    Both give the same detail at high zoom.\n"
+        "  --no-web          do not serve the browser client at GET /\n"
+        "  -h, --help\n\n"
+        "By default the dongle is driven DIRECTLY over libusb — nothing else to install or run.\n"
+        "--tcp is for development against a remote or synthetic source.\n"
+        "\nReceiver identity (published to listeners)\n"
+        "  --name TEXT       receiver name shown over the spectrum\n"
+        "  --place TEXT      town or area shown beneath it\n"
+        "  --country XX      two-letter code; sets the flag and the ITU band plan\n"
+        "  --locator GRID    Maidenhead square (deliberately coarse ~4 km)\n"
+        "  --lat N --lon N   exact coordinates; these win over a locator\n"
+        "\nAccess and operator limits\n"
+        // ★★ NAME THE SCOPE, BECAUSE THERE ARE NOW TWO PINS. This one is the whole machine: it
+        //    opens — and guards — every radio on it. A radio can also hold a PIN of its OWN, and
+        //    the only place to set that is the setup page, so say so here rather than let an
+        //    owner conclude that one PIN per machine is all there is.
+        "  --pin SECRET          the FULL SERVER PIN — who may CONNECT at all, on ALL radios.\n"
+        "                        To lock ONE radio only, set that radio's own PIN on the setup\n"
+        "                        page; either key then opens it.\n"
+        "  --admin-pass SECRET   who may change settings that can DAMAGE the radio\n"
+        "  --public              this receiver is shared with strangers: the admin page adds\n"
+        "                        listeners, blocking and connection history. Without it the\n"
+        "                        server behaves exactly as before — those panels are about\n"
+        "                        managing people you do not know.\n"
+        "  --decoder-max N       decoders (RTTY, WEFAX, FT8…) the whole machine runs at once;\n"
+        "                        0 = the default for this hardware. Normally set by the benchmark.\n"
+        "  --admin-idle MIN      re-lock admin controls after MIN idle (default 30, 0 = never).\n"
+        "                        The session keeps running — only the controls lock.\n"
+        "                        (bias-T, direct sampling, calibration). Set this on any\n"
+        "                        receiver reachable from the internet.\n"
+        "  --session-limit MIN   per-listener time limit; 0 = unlimited\n"
+        "  --force-idle-saver    listeners may not switch idle power-saving off\n"
+        "  --uncompressed MODE   off | choice | compat  (raw audio is ~20x the bytes;\n"
+        "                        the Cloudflare tunnel always gets Opus; LAN and direct follow it)\n");
+}
+
+bool parse(int argc, char** argv, Opts& o) {
+    // ★★ TWO PASSES, so --config can contribute arguments. The first pass flattens argv and splices
+    // in anything a config file supplies; the second parses the result. File options come FIRST,
+    // so an explicit command-line flag always overrides the file — which is what anyone would
+    // expect when they run the binary by hand to test something.
+    std::vector<std::string> args;
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "--config") {
+            if (i + 1 >= argc) { std::fprintf(stderr, "--config needs a path\n"); std::exit(2); }
+            if (!loadConfigFile(argv[++i], args)) return false;
+        } else args.push_back(a);
+    }
+    const int n = (int)args.size();
+    auto need = [&](int& i) -> const char* {
+        if (i + 1 >= n) { std::fprintf(stderr, "%s needs a value\n", args[i].c_str()); std::exit(2); }
+        return args[++i].c_str();
+    };
+    for (int i = 0; i < n; i++) {
+        const std::string& a = args[i];
+        if (a == "-h" || a == "--help") { usage(); return false; }
+        else if (a == "--device") { o.device = std::atoi(need(i)); o.useUsb = true; o.deviceGiven = true; }
+        // ★ --radio indexes the FLAT list across all three drivers; --device is the old
+        //   dongle-only index, kept because existing installs pass it.
+        // ★★★ A NUMBER OR A SERIAL, and the serial is the one to trust. Indices are positions in
+        //     a list that CHANGES: an SDRplay held by another program does not enumerate at all,
+        //     so the moment the RSP was busy the Airspy moved from 2 to 1 — and `--radio 1` then
+        //     means a different radio than it did a minute earlier. Measured on the Pi, 2026-08-08,
+        //     while the demo itself was pinned to `--radio 1`.
+        //   ★ Anything non-numeric is a serial. Serials are what the config file stores.
+        else if (a == "--radio") {
+            const std::string v = need(i);
+            o.useUsb = true; o.radioGiven = true;
+            // ★★★ A SERIAL FIRST, AN INDEX ONLY IF IT IS NOT ONE. RTL serials are ALL DIGITS —
+            //     "00000003" on this Pi, "00000001" from the factory — so "numeric means index"
+            //     read a serial as index 3 and started the wrong radio entirely (measured
+            //     2026-08-08: `--radio 00000003` reported "using Airspy HF+ 2"). Match against
+            //     what is actually attached before falling back to a position.
+            o.radioSerial.clear(); o.radio = -1;
+            for (const auto& r : vibe::detectRadios())
+                if (r.serial == v) { o.radioSerial = v; break; }
+            if (o.radioSerial.empty()) {
+                if (!v.empty() && v.find_first_not_of("0123456789") == std::string::npos)
+                    o.radio = std::atoi(v.c_str());
+                else
+                    o.radioSerial = v;   // a serial we cannot see yet; fail with a clear reason later
+            }
+        }
+        /* ★★★ THE PARENT'S OWN FLAG, AND IT CANNOT BE READ AS A POSITION. `--radio` has to guess
+         *     between a serial and an index, and it guesses by asking what is attached RIGHT NOW —
+         *     so a radio that is momentarily absent, or one whose serial happens to be all digits,
+         *     falls through to "index N" and starts something else or nothing at all. That is not a
+         *     risk worth carrying on the path the front door uses for EVERY child it spawns, where
+         *     the value is always a serial and never a position.
+         *  ★★ Measured 2026-08-26 on the only HackRF anyone testing this owns: the front door
+         *     spawned `--radio 4` for a radio whose serial is "4", the child could not match it
+         *     against the attached list, read it as index 4 on a machine with one radio, and died
+         *     with "no HackRF at that index". The serial was right; the ARGUMENT was ambiguous.
+         *  ★ `--radio` keeps its guessing for humans typing it, where "the third radio" is a
+         *    reasonable thing to mean. */
+        else if (a == "--radio-serial") {
+            o.useUsb = true; o.radioGiven = true;
+            o.radio = -1;
+            o.radioSerial = need(i);
+        }
+        else if (a == "--tcp") {
+            o.useUsb = false;
+            std::string v = need(i);
+            auto c = v.rfind(':');
+            if (c == std::string::npos) { std::fprintf(stderr, "--tcp wants HOST:PORT\n"); std::exit(2); }
+            o.tcpHost = v.substr(0, c);
+            o.tcpPort = std::atoi(v.c_str() + c + 1);
+        }
+        else if (a == "--freq")      o.freq     = std::atof(need(i));
+        else if (a == "--rate")      o.rate     = std::atof(need(i));
+        else if (a == "--gain")      o.gain     = std::atoi(need(i));
+        else if (a == "--mode")      o.mode     = need(i);
+        /* ★★★ THE HOUSEKEEPING CHATTER, BACK ON. Off by default since 2026-09-20: the per-second
+         *     DSP-load, ghost-observer and hand-off lines were ~89% of a measured 60 MB/day on the
+         *     Pi 500, and an end user's receiver must not spend its disk saying everything is
+         *     normal. Our own debug boxes put --verbose in VIBESERVER_ARGS and keep the lot.
+         * ★ setenv, not a direct call: the shim reads VIBE_VERBOSE once, lazily, at its first log
+         *   — and this runs before any of it. Keeps one owner of the default (the shim). */
+        else if (a == "--verbose")   { ::setenv("VIBE_VERBOSE", "1", 1); }
+        else if (a == "--fft")       o.fftSize  = std::atoi(need(i));
+        else if (a == "--fps")       o.fftRate  = std::atof(need(i));
+        else if (a == "--port")      { o.port = std::atoi(need(i)); o.portGiven = true; }
+        else if (a == "--pin")       o.pin      = need(i);
+        else if (a == "--max-bw")    o.maxBw    = std::atof(need(i));
+        else if (a == "--max-fps")   o.maxFps   = std::atof(need(i));
+        else if (a == "--lock-rate") o.lockRate = std::atof(need(i));
+        else if (a == "--lock-freq") o.lockFreq = std::atof(need(i));
+        else if (a == "--users")     o.users    = std::atoi(need(i));
+        else if (a == "--channels")  o.channels = need(i);
+        else if (a == "--no-zoom-spectrum") o.zoomSpectrum = false;
+        else if (a == "--zoom-spectrum")    o.zoomSpectrum = true;
+        else if (a == "--ask-before-tuning") o.askBeforeTuning = true;
+        else if (a == "--idle-grace") o.idleGrace = std::atof(need(i));
+        else if (a == "--rf-notch")   o.rfNotch  = true;
+        else if (a == "--dab-notch")  o.dabNotch = true;
+        else if (a == "--no-web")    o.web      = false;
+        else if (a == "--admin-pass")     o.adminPass       = need(i);
+        else if (a == "--trusted-proxies") o.trustedProxies = need(i);
+        else if (a == "--session-limit")  o.sessionLimitMin = std::atoi(need(i));
+        else if (a == "--admin-idle")     o.adminIdleMin    = std::atoi(need(i));
+        else if (a == "--decoder-max")    o.decoderMax      = std::atoi(need(i));
+        else if (a == "--public")         o.publicSharing   = true;
+        // ★★★ "RUN THE SERVER, USING THE STORED CONFIG, AND DO NOT SHOW THE SETUP SCREEN."
+        //     It sets nothing — the config file already has it all. It exists because the ONLY
+        //     way to reach the server was to pass some other flag, and a user on a machine with
+        //     no systemd found that out the hard way: `vibeserver` gave them the setup screen,
+        //     whose "restart the server" does nothing without a service, so no server ever ran —
+        //     while `vibeserver --device 0` worked perfectly and looked like a lucky accident.
+        //     Now there is an honest way to say it, and the setup screen can offer it.
+        else if (a == "--serve")          { o.supervised = true; /* config supplies the rest */ }
+        // ★★★ BE THE FRONT DOOR AND NOTHING ELSE — for a host that runs the radio ITSELF.
+        //     On Linux the front door forks one process per radio, because nothing else will. On
+        //     ANDROID that is backwards: the app already holds the USB file descriptor (it comes
+        //     from UsbManager in Kotlin and cannot be re-opened by a child), so the APP is the
+        //     radio and the front door is the part that owns no hardware. Inverting it that way
+        //     means the child needs no USB, no permission and no descriptor passed to it — it is a
+        //     pure network process that routes to the radio over the hand-off socket exactly as it
+        //     does on a Pi.
+        //     ★ Without this the child would fork a SECOND copy of a radio the app is already
+        //       serving, and the two would fight over the device.
+        else if (a == "--no-supervise")   o.noSupervise = true;
+        else if (a == "--release-when-idle") o.releaseWhenIdle = true;
+        else if (a == "--uncompressed")   { std::string v = need(i);
+            o.uncompressed = (v == "choice") ? 1 : (v == "compat") ? 2 : 0; }
+        else if (a == "--name")     o.rxName  = need(i);
+        else if (a == "--place")    o.rxPlace = need(i);
+        else if (a == "--country")  o.rxIso   = need(i);
+        else if (a == "--locator")  o.rxGrid  = need(i);
+        else if (a == "--lat")      o.rxLat   = need(i);
+        else if (a == "--lon")      o.rxLon   = need(i);
+        // ★★★ AN UNKNOWN ARGUMENT MUST NOT KEEP A RECEIVER OFFLINE. This printed the usage and
+        // exited 2, which for a SERVICE means systemd restarts it, it exits 2 again, and the radio
+        // stays down until somebody SSHs in — from one stray token in a config file
+        // (Stuart, 2026-08-01: the service would not come back after a save).
+        // ★★ For a box in a loft, resilience beats strictness: say so loudly enough that it cannot
+        // be missed in the journal, ignore the token, and serve. One ignored setting is a far
+        // better outcome than no receiver.
+        // ★ Typed at a terminal it is still obvious — the warning is the first thing on screen, and
+        // `vibeserver --help` is one command away.
+        else std::fprintf(stderr, "VibeServer: ignoring unknown option \"%s\" "
+                                  "(run `vibeserver --help` for the list)\n", a.c_str());
+    }
+    return true;
+}
+
+/** ★ The address to publish in the mDNS A record: this machine's first non-loopback IPv4.
+ *  Deliberately the same thing `hostname -I | awk '{print $1}'` gives, because that is the address
+ *  the TUI prints and the two must agree — an owner told one address and advertised another has
+ *  no way to work out which is real. */
+std::string primaryIpv4() {
+    struct ifaddrs* ifa = nullptr;
+    if (getifaddrs(&ifa) != 0) return "";
+    std::string out;
+    for (struct ifaddrs* p = ifa; p; p = p->ifa_next) {
+        if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET) continue;
+        if (!(p->ifa_flags & IFF_UP) || (p->ifa_flags & IFF_LOOPBACK)) continue;
+        char buf[INET_ADDRSTRLEN] = {0};
+        auto* sin = (struct sockaddr_in*)p->ifa_addr;
+        if (inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof buf)) { out = buf; break; }
+    }
+    freeifaddrs(ifa);
+    return out;
+}
+
+/** Seed `o` from a stored config. ★ Called BEFORE the command-line pass, which is the whole
+ *  precedence rule in one line: config.json supplies the defaults, the command line overrides
+ *  them. Someone running the binary by hand to test something must always win over the file. */
+void applyConfig(const vsconfig::Config& c, Opts& o) {
+    o.rxName = c.name; o.rxPlace = c.place; o.rxIso = c.country;
+    o.rxGrid = c.locator; o.rxLat = c.lat; o.rxLon = c.lon;
+    o.pin = c.pin; o.radioPin = c.radioPin; o.adminPass = c.adminPass; o.trustedProxies = c.trustedProxies;
+    o.sessionLimitMin = c.sessionLimitMin;
+    o.gainLimits = c.gainLimits; o.restGain = c.restGain; o.agcLock = c.agcLock;
+    o.ifBwLimits = c.ifBwLimits;
+    o.gainLock = c.gainLock; o.gainLocks = c.gainLocks;
+    o.ifGrLimits = c.ifGrLimits; o.gainSplits = c.gainSplits; o.gainCurves = c.gainCurves;
+    o.rateLock = c.rateLock; o.dabRateBoost = c.dabRateBoost; o.rawIq = c.rawIq; o.rawIqMax = c.rawIqMax; o.rawIqLanMaxHz = c.rawIqLanMaxHz; o.nbWide = c.nbWide;
+    o.blockedModes = c.blockedModes;
+    o.rtlAgc = c.rtlAgc; o.tunerBwAuto = c.tunerBwAuto;
+    o.adminIdleMin    = c.adminIdleMin;
+    o.publicSharing   = (c.sharing == vsconfig::Sharing::Public);
+    o.updateSrvHour = c.updateSrvHour; o.updateSrvDay = c.updateSrvDay;
+    o.updateAllHour = c.updateAllHour; o.updateAllDay = c.updateAllDay;
+    o.freq = c.landingFreq > 0 ? c.landingFreq : c.freq;
+    o.rate = c.rate;
+    o.lockFreq = c.lockFreq; o.lockRate = c.lockRate;
+    o.gain = c.gain;
+    // ★★★ THE OWNER'S RESTING GAIN WINS AT START. `gain` is whatever was last applied — which may
+    //     be a LISTENER's setting, saved because an admin adjustment must survive a restart. If
+    //     the owner has named a gain to come back to, coming back to something else is precisely
+    //     the fault the resting gain exists to prevent: a receiver that restarts overloaded
+    //     because of what the last visitor did. -1 = they have not named one, so nothing changes.
+    if (c.restGain >= 0) o.gain = c.restGain;
+    o.mode = c.demodMode;
+    o.users = c.users;
+    o.maxBw = c.maxBw; o.maxFps = c.maxFps; o.fftRate = c.fftRate;
+    o.uncompressed = c.uncompressed;
+    o.releaseWhenIdle = c.releaseWhenIdle;
+    o.idleGrace = c.idleGrace;
+    o.rfNotch = c.rfNotch; o.dabNotch = c.dabNotch; o.zoomSpectrum = c.zoomSpectrum;
+    o.autoNotch = c.autoNotch; o.userNotch = c.userNotch;
+    // ★ The aerial (GitHub #29) — carried in BOTH directions with its neighbours. A field copied
+    //   one way only is the fault this file already records, and it is silent both ways.
+    o.antennaPort = c.antennaPort; o.antennaPortLocked = c.antennaPortLocked;
+    o.antennaMap = c.antennaMap;
+    o.rspHdr = c.rspHdr; o.rspAmNotch = c.rspAmNotch; o.rspExtRef = c.rspExtRef;
+    o.dabAgcOverride = c.dabAgcOverride; o.dabAgcTarget = c.dabAgcTarget; o.rfAgc = c.rfAgc; o.rspDabDecim = c.rspDabDecim; o.rfAgcStart = c.rfAgcStart;
+    o.agcSet = c.agcSet; o.agcSetLock = c.agcSetLock;
+    o.port = c.port; o.web = c.web;
+}
+
+/** The reverse, so a running server can hand the setup page what it is ACTUALLY doing rather than
+ *  what the file last said — the two differ the moment anyone passes a flag. */
+void configFromOpts(const Opts& o, vsconfig::Config& c) {
+    c.name = o.rxName; c.place = o.rxPlace; c.country = o.rxIso;
+    c.locator = o.rxGrid; c.lat = o.rxLat; c.lon = o.rxLon;
+    c.pin = o.pin; c.adminPass = o.adminPass; c.trustedProxies = o.trustedProxies;
+    c.sessionLimitMin = o.sessionLimitMin;
+    c.gainLimits = o.gainLimits; c.restGain = o.restGain; c.agcLock = o.agcLock;
+    c.ifBwLimits = o.ifBwLimits;
+    c.gainLock = o.gainLock; c.gainLocks = o.gainLocks;
+    c.ifGrLimits = o.ifGrLimits; c.gainSplits = o.gainSplits; c.gainCurves = o.gainCurves;
+    c.rateLock = o.rateLock; c.dabRateBoost = o.dabRateBoost; c.rawIq = o.rawIq; c.rawIqMax = o.rawIqMax; c.rawIqLanMaxHz = o.rawIqLanMaxHz; c.nbWide = o.nbWide;
+    c.blockedModes = o.blockedModes;
+    c.rtlAgc = o.rtlAgc; c.tunerBwAuto = o.tunerBwAuto;
+    c.adminIdleMin    = o.adminIdleMin;
+    c.sharing         = o.publicSharing ? vsconfig::Sharing::Public : vsconfig::Sharing::Local;
+    c.updateSrvHour = o.updateSrvHour; c.updateSrvDay = o.updateSrvDay;
+    c.updateAllHour = o.updateAllHour; c.updateAllDay = o.updateAllDay;
+    c.freq = o.freq; c.rate = o.rate;
+    c.lockFreq = o.lockFreq; c.lockRate = o.lockRate;
+    c.gain = o.gain; c.demodMode = o.mode;
+    c.users = o.users;
+    c.maxBw = o.maxBw; c.maxFps = o.maxFps; c.fftRate = o.fftRate;
+    c.uncompressed = o.uncompressed;
+    c.releaseWhenIdle = o.releaseWhenIdle;
+    c.idleGrace = o.idleGrace;
+    c.rfNotch = o.rfNotch; c.dabNotch = o.dabNotch; c.zoomSpectrum = o.zoomSpectrum;
+    c.autoNotch = o.autoNotch; c.userNotch = o.userNotch;
+    c.antennaPort = o.antennaPort; c.antennaPortLocked = o.antennaPortLocked;
+    c.antennaMap = o.antennaMap;
+    c.rspHdr = o.rspHdr; c.rspAmNotch = o.rspAmNotch; c.rspExtRef = o.rspExtRef;
+    c.dabAgcOverride = o.dabAgcOverride; c.dabAgcTarget = o.dabAgcTarget; c.rfAgc = o.rfAgc; c.rspDabDecim = o.rspDabDecim; c.rfAgcStart = o.rfAgcStart;
+    c.agcSet = o.agcSet; c.agcSetLock = o.agcSetLock;
+    c.port = o.port; c.web = o.web;
+    c.mode = o.lockFreq > 0 ? vsconfig::Mode::LockedRange : vsconfig::Mode::SingleUser;
+}
+
+}  // namespace
+
+/** ★★★ WHERE THE HAND-OFF SOCKETS LIVE — AND IT CANNOT ASSUME systemd.
+ *
+ *  RuntimeDirectory= in the unit gives us /run/vibeserver, owned and writable. But VibeServer also
+ *  runs where there is no systemd at all — tgcfabian's is a chroot on an Android phone — and there
+ *  ProtectSystem, RuntimeDirectory and the rest simply do not exist. A path that only works under
+ *  a service manager would leave those installs with a front door that can route nothing, and the
+ *  only symptom would be "no such file or directory" for every radio.
+ *
+ *  ★ So: honour an explicit override, else try /run/vibeserver, else fall back beside the state
+ *    directory, else /tmp. Every process on the machine computes it the SAME way, which is what
+ *    makes the front door and the radios agree without being told.
+ */
+/** ★★★ WHERE THIS MACHINE KEEPS ITS DATA — and it is NOT /var/lib on every machine.
+ *
+ *  The EiBi schedule, the country and network registries, the ban list, the connection log and the
+ *  spectrogram were all hardcoded to /var/lib/vibeserver. That is right on a Pi and WRONG on a
+ *  Mac, where the directory does not exist and cannot be created without root — so every one of
+ *  those silently failed there:
+ *      sh: /var/lib/vibeserver/asn.tsv.tmp: No such file or directory
+ *      curl: (23) Failure writing output to destination
+ *  which surfaced as "EiBi doesn't download", no country flags, and no network blocking (Stuart,
+ *  2026-08-11, running Full mode on macOS).
+ *
+ *  ★★ IT ALSO EXPLAINS TWO FAILING TESTS I MISREAD ALL DAY. test-geoip and test-asndb fail on a
+ *     Mac for exactly this reason, and I dismissed them three times as "network-dependent
+ *     downloads". They were a portability bug wearing a network error's clothes — the message says
+ *     "could not download", so that is what I read, and the line above it said the real cause.
+ *     ★ Lesson: when a failure has TWO lines, read the first one.
+ *
+ *  ★ VIBESERVER_DATA_DIR overrides, which is how the Mac app points at Application Support.
+ *    Falls back to the Linux location, then to the user's own directory, so a non-root run on any
+ *    platform still works instead of failing to write.
+ */
+static std::string vsDataDir() {
+    static std::string cached;
+    if (!cached.empty()) return cached;
+    auto usable = [](const std::string& d) {
+        ::mkdir(d.c_str(), 0755);
+        return ::access(d.c_str(), W_OK | X_OK) == 0;
+    };
+    if (const char* e = getenv("VIBESERVER_DATA_DIR"); e && *e && usable(e)) { cached = e; return cached; }
+#if defined(__APPLE__)
+    if (const char* home = getenv("HOME"); home && *home) {
+        const std::string d = std::string(home) + "/Library/Application Support/VibeServer";
+        if (usable(d)) { cached = d; return cached; }
+    }
+#endif
+    if (usable("/var/lib/vibeserver")) { cached = "/var/lib/vibeserver"; return cached; }
+    if (const char* home = getenv("HOME"); home && *home) {
+        const std::string d = std::string(home) + "/.vibeserver";
+        if (usable(d)) { cached = d; return cached; }
+    }
+    cached = "/tmp/vibeserver";
+    ::mkdir(cached.c_str(), 0700);
+    return cached;
+}
+
+static std::string handoffDir() {
+    auto usable = [](const std::string& d) {
+        ::mkdir(d.c_str(), 0700);
+        return ::access(d.c_str(), W_OK | X_OK) == 0;
+    };
+    if (const char* e = getenv("VIBESERVER_RUNTIME_DIR"); e && *e) { if (usable(e)) return e; }
+    if (usable("/run/vibeserver"))            return "/run/vibeserver";
+    if (usable("/var/lib/vibeserver/run"))    return "/var/lib/vibeserver/run";
+    const std::string t = "/tmp/vibeserver-" + std::to_string((int)getuid());
+    if (usable(t)) return t;
+    return "";   // ★ No home for them: routing is simply off, and the caller says so.
+}
+
+/** ★★★ ONE PROCESS PER RADIO, ENFORCED — because "the radio is in use by another program on this
+ *      machine" turned out to mean US. tgcfabian's log shows a reacquire succeeding, no IQ arriving,
+ *      and then eleven `usb_claim_interface error -6` in a row before the server concluded another
+ *      program had the dongle and let go. Nothing else on that box wanted it: a second copy of the
+ *      same radio process did (2026-08-09).
+ *
+ * ★★★ IT IS EASY TO END UP WITH TWO. Without systemd the front door forks its own radios, so every
+ *     `vibeserver --serve` started by hand adds a set; a self-restart, a crash recovery or an
+ *     impatient second launch each do the same. systemd refuses to run a unit twice and that is
+ *     exactly the protection a bare process does not get for free.
+ *
+ * ★★ flock, not a pid file. The lock dies WITH the process — including a SIGKILL, a power cut, or
+ *    the orphan case — so there is no stale file to reason about and nothing to clean up. The fd is
+ *    deliberately leaked: it must outlive this function and live as long as the process.
+ * ★ Refusing is not an error. Exiting 0 with a plain sentence is right for something a person does
+ *   by accident; a failure code here would put a red line in a journal for a non-event.
+ */
+static bool claimRadioLock(const std::string& serial) {
+    if (serial.empty()) return true;                 // nothing to key a lock on
+    const std::string dir = handoffDir();
+    if (dir.empty()) return true;                    // no writable home; do not block startup
+    const std::string path = dir + "/" + serial + ".lock";
+    const int fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) return true;                         // cannot lock: carry on rather than refuse
+    if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        std::printf("VibeServer: radio %s is already being served by another VibeServer on this "
+                    "machine — leaving it to that one.\n", serial.c_str());
+        ::close(fd);
+        return false;
+    }
+    return true;                                     // fd intentionally leaked; the lock is the point
+}
+
+/** ★★★ IS THERE ANYTHING ELSE TO START THE RADIOS? `vibeserver-radios` is a systemd unit, and
+ *      systemd is not a given: tgcfabian runs this in a chroot with no init at all, and the same is
+ *      true of Docker and WSL. Both halves are checked — `systemctl` on PATH means little if
+ *      nothing is listening to it, and /run/systemd/system is the documented way to ask whether
+ *      systemd is actually the running init. */
+static bool haveServiceManager() {
+    return ::access("/run/systemd/system", F_OK) == 0;
+}
+
+/** ★★★ THE FRONT DOOR OWNS NO RADIO — SO SOMETHING HAS TO START THE ONES BEHIND IT.
+ *
+ *      On a systemd box that is `vibeserver-radios`, which reconciles one `vibeserver@<serial>`
+ *      unit per radio. On a box WITHOUT systemd nothing did, and the result was a server that
+ *      looked completely dead: the front door came up, listed the radio, printed its port — and
+ *      every request for it failed with `handoff to /run/vibeserver/4.sock failed (No such file or
+ *      directory)`, because no process had ever created that socket. The page says "That radio is
+ *      not answering at the moment", which reads as broken hardware. tgcfabian lost an evening to it,
+ *      wiped his config five times, and was right every time that nothing else held his SDR.
+ *
+ * ★★★ AND IT IS A REGRESSION I CAUSED. A headless server is forced to Full mode (see the
+ *     `srv.fullMode = true` block above), Full mode means a front door, and a front door means
+ *     separate radio processes. Before that, one process owned the radio and no supervisor was
+ *     needed — so V2 worked on his machine and V3 could not, on identical hardware. Forcing an
+ *     architecture is only safe if you also ship the thing that architecture depends on.
+ *
+ * ★ Deliberately minimal: fork/exec ourselves with `--radio <serial>`, and kill the children when
+ *   we go. No process groups, no double-fork, and NO RESTART-ON-DEATH — systemd's `Restart=always`
+ *   does that properly where it exists, and this only has to cover the case where it does not. A
+ *   radio process that dies here stays dead until the server is restarted; that is worth knowing
+ *   and worth fixing later, but it is not what was broken.
+ */
+static std::vector<pid_t> g_radioKids;
+
+/** ★★★ ASK NICELY, THEN INSIST. A radio process that will not go leaves the SDR claimed and the
+ *      terminal full of its DSP log — precisely what tgcfabian hit: Ctrl-C returned his shell while
+ *      "[VibeLocalSDR] dsp load" kept scrolling from a process he could no longer find, because it
+ *      had been orphaned and reparented away from the tree he was looking at (2026-08-09).
+ *      "I can't even find it in my htop" is the signature of an orphan.
+ *  ★ Two seconds is generous for a clean stop and short enough that nobody sits wondering. */
+void reapRadios() {
+    for (pid_t p : g_radioKids) if (p > 0) ::kill(p, SIGTERM);
+    for (pid_t p : g_radioKids) {
+        if (p <= 0) continue;
+        int st = 0;
+        bool gone = false;
+        for (int i = 0; i < 40 && !gone; i++) {          // 40 x 50 ms = 2 s
+            if (::waitpid(p, &st, WNOHANG) == p) { gone = true; break; }
+            ::usleep(50 * 1000);
+        }
+        if (!gone) { ::kill(p, SIGKILL); ::waitpid(p, &st, 0); }
+    }
+    g_radioKids.clear();
+}
+/** ★★★ THIS PROCESS'S OWN EXECUTABLE, EXACTLY — not argv[0].
+ *
+ *  The comment at the exec site below explains why argv[0] is not good enough: run from PATH it is
+ *  the bare word "vibeserver", and execl does not search PATH, which shipped as a front door that
+ *  logged "started radio 4" and then "could not start the process for 4: No such file or
+ *  directory" (3.0.0-4). `/proc/self/exe` fixed it — on Linux.
+ *
+ *  ★★ macOS HAS NO /proc AT ALL, so there the code fell straight through to the argv[0] path it
+ *     had just been fixed not to rely on. `_NSGetExecutablePath` is the exact equivalent and is
+ *     what makes the front door's self-exec safe on a Mac, which Full mode there depends on.
+ *  ★ Returns empty if it cannot be determined; the caller keeps the execlp fallback for that. */
+/** This machine's boot: changes only when the MACHINE restarts, never when the service does (every settings save
+ *  restarts it). "" where there is no such thing — the caller then treats every start as the same boot. */
+static std::string bootId() {
+    // ★ Tests only (scripts/test-tunnel-resume.mjs): a "reboot" without rebooting the test machine.
+    if (const char* t = std::getenv("VIBESERVER_TEST_BOOT_ID"); t && *t) return t;
+#if defined(__APPLE__)
+    char b[64] = {0};
+    size_t n = sizeof b - 1;
+    if (::sysctlbyname("kern.bootsessionuuid", b, &n, nullptr, 0) == 0) return std::string(b);
+    return "";
+#else
+    std::string id;
+    if (FILE* bf = std::fopen("/proc/sys/kernel/random/boot_id", "r")) {
+        char b[64] = {0};
+        if (std::fgets(b, sizeof b, bf)) id = b;
+        std::fclose(bf);
+    }
+    while (!id.empty() && (id.back() == '\n' || id.back() == '\r')) id.pop_back();
+    return id;
+#endif
+}
+
+static std::string selfExePath() {
+#if defined(__APPLE__)
+    uint32_t sz = 0;
+    _NSGetExecutablePath(nullptr, &sz);            // first call only reports the size needed
+    std::string buf(sz ? sz : 1024, '\0');
+    if (_NSGetExecutablePath(&buf[0], &sz) != 0) return {};
+    buf.resize(std::strlen(buf.c_str()));
+    // ★ It may be a path with symlinks or "..", which exec handles fine — but realpath makes the
+    //   value we LOG the same one we ran, and that is the whole point of not using argv[0].
+    char real[PATH_MAX];
+    if (::realpath(buf.c_str(), real)) return real;
+    return buf;
+#elif defined(__linux__)
+    char real[PATH_MAX];
+    const ssize_t n = ::readlink("/proc/self/exe", real, sizeof(real) - 1);
+    if (n > 0) { real[n] = '\0'; return real; }
+    return {};
+#else
+    return {};
+#endif
+}
+
+static void superviseRadios(const char* self, const vsconfig::ServerConfig& srv) {
+    if (haveServiceManager()) return;   // ★ systemd is doing it; two supervisors would fight
+
+    std::vector<std::string> serials;
+    for (const auto& r : srv.radios)
+        if (r.enabled && r.configured && !r.serial.empty()) serials.push_back(r.serial);
+    if (serials.empty()) return;
+
+    std::printf("VibeServer: no service manager here, so this process starts the radios itself\n");
+    // ★ Children must not inherit our exit path. atexit runs on a normal return from main; the
+    //   signal handlers already installed for shutdown call exit(), so this covers both.
+    std::atexit(reapRadios);
+
+    const pid_t parentPid = ::getpid();
+    for (const auto& serial : serials) {
+        const pid_t pid = ::fork();
+        if (pid < 0) { std::fprintf(stderr, "VibeServer: could not fork for %s\n", serial.c_str()); continue; }
+        if (pid == 0) {
+            // ★★★ THE KERNEL KILLS IT, NOT OUR CLEANUP CODE. atexit does not run when a process
+            //     dies from a signal, and no handler can help if we are SIGKILLed — so a front
+            //     door that is Ctrl-C'd, crashes, or is killed outright would leave its radios
+            //     running, holding the SDR and writing to a terminal whose shell has already
+            //     returned. PR_SET_PDEATHSIG is exactly that guarantee, and it survives execve.
+            // ★★ AND THE RACE IS REAL: if the parent died between fork() and here, the signal has
+            //    already been and gone. Comparing getppid() with the parent we forked from is the
+            //    standard close — a different answer means we have already been reparented.
+#ifdef __linux__
+            ::prctl(PR_SET_PDEATHSIG, SIGKILL);
+            if (::getppid() != parentPid) ::_exit(0);
+#endif
+            // ★★ EXEC OURSELVES. `--radio <serial>` takes the front-door branch out of play in the
+            //    child (it only runs when no radio was named), so this cannot recurse.
+            // ★ The config path rides along explicitly: the child must read the same file we did,
+            //   and VIBESERVER_CONFIG may have pointed us somewhere non-default.
+            // ★★★ /proc/self/exe FIRST, AND argv[0] IS NOT A PATH. This was `execl(argv[0], …)`,
+            //     which shipped in 3.0.0-4 and failed for every user who does the normal thing:
+            //     run `vibeserver` from PATH, where argv[0] is the bare word "vibeserver" and
+            //     execl — which does NOT search PATH — returns ENOENT. The log then reads
+            //     "started radio 4 (pid 2601)" immediately followed by "could not start the
+            //     process for 4: No such file or directory", which is exactly as confusing as it
+            //     sounds. (tgcfabian, 2026-08-09.)
+            // ★★ MY TEST PASSED BECAUSE I RAN `./build/vibeserver` — argv[0] was a path, which is
+            //    the one way a user never starts it. A test whose invocation differs from the
+            //    real one is testing a different program.
+            // ★ /proc/self/exe is exact: immune to PATH, to cwd, and to a renamed argv[0]. execvp
+            //   is the fallback for anything without /proc, and it DOES search PATH.
+            // ★ selfExePath() is /proc/self/exe on Linux and _NSGetExecutablePath on macOS — the
+            //   same guarantee on both, rather than Linux being exact and the Mac silently
+            //   falling through to the argv[0] path this was fixed not to trust.
+            const std::string me = selfExePath();
+            if (!me.empty())
+                ::execl(me.c_str(), "vibeserver", "--radio-serial", serial.c_str(), "--serve",
+                        (char*)nullptr);
+            ::execlp(self, self, "--radio-serial", serial.c_str(), "--serve", (char*)nullptr);
+            std::fprintf(stderr, "VibeServer: could not start the process for %s: %s\n",
+                         serial.c_str(), strerror(errno));
+            ::_exit(127);
+        }
+        std::printf("  started radio %s (pid %d)\n", serial.c_str(), (int)pid);
+        g_radioKids.push_back(pid);
+    }
+}
+
+
+/** ★ Small and local on purpose: the shim has one, but it is a private member of an internal
+ *  class, and reaching into that to save nine lines would couple the daemon to its internals. */
+static std::string jsonEscape(const std::string& in) {
+    std::string o;
+    for (char c : in) {
+        if (c == '"' || c == '\\') { o += '\\'; o += c; }
+        else if ((unsigned char)c < 0x20)  o += ' ';
+        else o += c;
+    }
+    return o;
+}
+
+namespace { std::string g_configPath; vsconfig::Config g_runtimeConfig;
+            /** ★ The WHOLE machine, so the setup page can show a tab per radio. This process runs
+             *  exactly one of them (g_myRadioSerial); the rest it only reads and writes on their
+             *  behalf, which is why every write re-reads the file first. */
+            vsconfig::ServerConfig g_serverConfig; std::string g_myRadioSerial;
+            /// True in the process that holds the public port and owns no radio.
+            std::atomic<bool> g_amFrontDoor{false};
+
+/** ★ Where the benchmark's result and its DAB clip live: beside the config, which is the one directory the
+ *  daemon already owns on every platform. */
+static std::string vsBenchDir() {
+    const std::string p = g_configPath;
+    const size_t slash = p.find_last_of('/');
+    return slash == std::string::npos ? std::string(".") : p.substr(0, slash);
+}
+static std::string vsBenchPath() { return vsBenchDir() + "/benchmark.json"; }
+static void vsBenchSave(const std::string& j) {
+    if (j.empty()) return;
+    // ★ Written whole, then moved: a half-written result would read as a broken machine.
+    const std::string tmp = vsBenchPath() + ".tmp";
+    if (FILE* f = std::fopen(tmp.c_str(), "wb")) {
+        const bool ok = std::fwrite(j.data(), 1, j.size(), f) == j.size();
+        std::fclose(f);
+        if (ok) std::rename(tmp.c_str(), vsBenchPath().c_str()); else std::remove(tmp.c_str());
+    }
+}
+static std::string vsBenchLoad() {
+    FILE* f = std::fopen(vsBenchPath().c_str(), "rb");
+    if (!f) return "";
+    std::string out; char buf[4096]; size_t n;
+    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) out.append(buf, n);
+    std::fclose(f);
+    return out;
+}
+
+            std::atomic<bool> g_restartRequested{false};
+            /** ★ Earliest moment the restart may happen, so the HTTP reply can drain first. */
+            std::atomic<double> g_restartNotBefore{0.0};
+            /** ★ The front door's mDNS advert, held until startFrontDoor() reports the port it
+             *  actually bound — see the deferral where it is set. */
+            std::string g_mdnsPendingLabel, g_mdnsPendingIp;
+            /** ★ The port the directory should publish — set once it is genuinely known. */
+            int g_dirPort = 0;
+            std::function<void(const vsconfig::ServerConfig&, bool)> g_applyDirectory;
+            std::atomic<bool> g_locFollow{false};   // ★ see vsconfig::ServerConfig::locFollow
+            bool        g_mdnsPendingPin = false;
+            /** ★ The front door's real port, for the pocket image's captive redirect and :80 rule. */
+            std::atomic<int> g_pocketPort{0}; }
+
+
+/** ★★★ RENAME A DONGLE, THE ONE DESTRUCTIVE THING THIS PROGRAM DOES.
+ *
+ *  Two RTL dongles of the same model are indistinguishable — they ship with the same serial — so
+ *  anything that remembers per-radio settings remembers them against the WRONG radio as soon as a
+ *  second one appears. Giving each a unique serial is the fix, and it is a normal step for anyone
+ *  running several (OpenWebRX needs it too). There was simply nowhere to do it: Stuart had to boot
+ *  a Windows PC and use SDR Console (2026-08-07). A receiver that sends you to another operating
+ *  system to finish setting it up is not finished.
+ *
+ *  ★★ A BAD WRITE BRICKS THE DONGLE. Not "resets" — bricks. So, in order, and no step is optional:
+ *      1. refuse if anything else has the radio, rather than fighting it for the chip
+ *      2. read and fully PARSE the existing image; refuse anything not understood completely
+ *      3. save a byte-for-byte BACKUP to disk and print where it went
+ *      4. show old → new and make the operator type the new serial back
+ *      5. write, then reopen and READ BACK, and compare against what we meant to write
+ *  The rebuild itself is covered by test-rtl-eeprom against a real dumped image, so by the time we
+ *  get here the bytes are the part we are least worried about.
+ */
+// ── A serial change is not finished until the dongle has lost power ─────────────────────────
+//
+// ★★★ THE WINDOW THIS EXISTS TO SURVIVE. Between the EEPROM write and the power cycle, config.json
+//     names the NEW serial while the dongle on the bus still reports the OLD one — the RTL2832U
+//     only re-reads its EEPROM at power-on. Anything that reconciles units in that window
+//     (`vibeserver-radios`, a service restart, an admin pressing RESTART) would look for hardware
+//     that does not exist yet and quietly leave the radio down. The marker makes that window
+//     explicit so every reader can honour BOTH names until the reboot happens.
+// ★★ On disk, not in memory: the whole point is that it must outlive this process, including a
+//    reboot it did not schedule and a crash it did not expect.
+static std::string pendingSerialPath() { return "/var/lib/vibeserver/pending-serial.json"; }
+
+// ★★★ THIS RUNS AS ROOT (the serial rewrite needs the raw device) AND WRITES INTO THE DAEMON'S
+//     DIRECTORY. A plain fopen("w") there follows any symlink the daemon left at that name, so a
+//     compromised daemon could have pointed a root write at /etc/anything (2026-10-03 security
+//     pass). Written to a fresh temp name with O_CREAT|O_EXCL|O_NOFOLLOW — a link or a file
+//     already at that name makes the open FAIL — and renamed into place: rename REPLACES a
+//     symlink at the destination, it never writes through it.
+static void pendingSerialWrite(const std::string& oldSerial, const std::string& newSerial) {
+    ::mkdir("/var/lib/vibeserver", 0755);
+    const std::string path = pendingSerialPath();
+    const std::string tmp  = path + ".tmp";
+    ::unlink(tmp.c_str());                       // a link here is removed, never followed
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    if (FILE* f = ::fdopen(fd, "w")) {
+        std::fprintf(f, "{\"old\":\"%s\",\"new\":\"%s\",\"at\":%lld}\n",
+                     oldSerial.c_str(), newSerial.c_str(), (long long)std::time(nullptr));
+        const bool ok = std::fclose(f) == 0;
+        if (!ok || ::rename(tmp.c_str(), path.c_str()) != 0) ::unlink(tmp.c_str());
+    } else {
+        ::close(fd); ::unlink(tmp.c_str());
+    }
+}
+
+static bool pendingSerialRead(std::string& oldSerial, std::string& newSerial) {
+    FILE* f = std::fopen(pendingSerialPath().c_str(), "r");
+    if (!f) return false;
+    char buf[512] = {0};
+    const size_t n = std::fread(buf, 1, sizeof buf - 1, f);
+    std::fclose(f);
+    if (!n) return false;
+    const std::string j(buf, n);
+    auto field = [&](const char* key) {
+        const std::string k = std::string("\"") + key + "\":\"";
+        const size_t a = j.find(k);
+        if (a == std::string::npos) return std::string();
+        const size_t b = j.find('"', a + k.size());
+        return b == std::string::npos ? std::string() : j.substr(a + k.size(), b - a - k.size());
+    };
+    oldSerial = field("old");
+    newSerial = field("new");
+    return !newSerial.empty();
+}
+
+static void pendingSerialClear() { ::unlink(pendingSerialPath().c_str()); }
+
+// ── ★★★ A CONFIGURED RADIO THAT IS NOT THERE — told to the setup page, not only the journal ───
+//
+// Stuart, 2026-10-04: a radio in config.json whose serial is not attached printed "no radio with
+// serial X is attached" and exited, and systemd started it again five seconds later — for ever.
+// Only the journal knew. The owner, looking at the setup page, saw nothing at all.
+//
+// ★★ ONE SMALL FILE PER RADIO, in the same data directory as the ban list and the notice
+//    (vsDataDir), so it works wherever those do — /var/lib/vibeserver on Linux, Application Support
+//    on a Mac. Per radio, not one shared file: several radio processes fail and recover at once,
+//    and one file with several writers is a read-modify-write race on every restart.
+// ★★ WRITTEN BY THE RADIO, JUDGED BY THE FRONT DOOR. The file says only "this radio's process could
+//    not find (or could not open) its device, since T". Whether that means UNPLUGGED is decided
+//    afresh by whoever reads it, with the USB bus as the witness — see sdr_presence.h and Stuart's
+//    hard rule there: a radio lent to another program is NEVER reported as unplugged.
+// ★ Cleared by the radio the moment it opens its device, and by the front door when the owner
+//   removes, pauses or replaces it — never on a timer.
+static std::string radioStatusPath(const std::string& serial) {
+    // ★★ POCKET: IN RAM. A missing radio's process rewrites this on every 5 s restart, and it describes
+    //    only THIS boot — a card write every five seconds for a fact a reboot makes stale anyway.
+    //    /run/vibeserver is shared by the door and every radio (RuntimeDirectoryPreserve).
+    if (vibepocket::enabled() && ::access("/run/vibeserver", W_OK) == 0)
+        return "/run/vibeserver/radio-status-" + serial + ".json";
+    return vsDataDir() + "/radio-status-" + serial + ".json";
+}
+
+struct RadioStatus {
+    bool present = false;       // a file exists
+    std::string state;          // "notfound" (the driver could not name it) | "openfailed"
+    std::string detail;         // the driver's own words, for the page
+    long long since = 0, last = 0;
+};
+
+static RadioStatus radioStatusRead(const std::string& serial) {
+    RadioStatus st;
+    if (!vsconfig::validSerial(serial)) return st;
+    FILE* f = std::fopen(radioStatusPath(serial).c_str(), "r");
+    if (!f) return st;
+    char buf[1024] = {0};
+    const size_t n = std::fread(buf, 1, sizeof buf - 1, f);
+    std::fclose(f);
+    const std::string j(buf, n);
+    auto str = [&](const char* key) {
+        const std::string k = std::string("\"") + key + "\":\"";
+        const size_t a = j.find(k);
+        if (a == std::string::npos) return std::string();
+        const size_t b = j.find('"', a + k.size());
+        return b == std::string::npos ? std::string() : j.substr(a + k.size(), b - a - k.size());
+    };
+    auto num = [&](const char* key) -> long long {
+        const std::string k = std::string("\"") + key + "\":";
+        const size_t a = j.find(k);
+        return a == std::string::npos ? 0 : std::atoll(j.c_str() + a + k.size());
+    };
+    st.state = str("state");
+    if (st.state.empty()) return st;
+    st.present = true;
+    st.detail = str("detail");
+    st.since = num("since"); st.last = num("last");
+    return st;
+}
+
+static void radioStatusWrite(const std::string& serial, const std::string& driver,
+                             const std::string& state, const std::string& detail) {
+    if (!vsconfig::validSerial(serial)) return;
+    const RadioStatus prev = radioStatusRead(serial);
+    const long long now = (long long)std::time(nullptr);
+    // ★ `since` survives the 5-second restart loop, so the page can say how long it has been gone.
+    const long long since = (prev.present && prev.since > 0) ? prev.since : now;
+    std::string clean;
+    for (char c : detail) clean += (c == '"' || c == '\\' || (unsigned char)c < 0x20) ? ' ' : c;
+    if (clean.size() > 300) clean.resize(300);
+    const std::string path = radioStatusPath(serial), tmp = path + ".tmp";
+    if (FILE* f = std::fopen(tmp.c_str(), "w")) {
+        std::fprintf(f, "{\"serial\":\"%s\",\"driver\":\"%s\",\"state\":\"%s\",\"detail\":\"%s\","
+                        "\"since\":%lld,\"last\":%lld}\n",
+                     serial.c_str(), driver.c_str(), state.c_str(), clean.c_str(), since, now);
+        const bool ok = std::fclose(f) == 0;
+        if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) std::remove(tmp.c_str());
+    }
+}
+
+static void radioStatusClear(const std::string& serial) {
+    if (!vsconfig::validSerial(serial)) return;
+    ::unlink(radioStatusPath(serial).c_str());
+}
+
+/** ★★★ IS THIS CONFIGURED RADIO UNPLUGGED? See sdr_presence.h for the rule and why.
+ *  `heldUnseen` = OUR OWN radios of the same driver that should be running (enabled, configured, no
+ *  failure on file) and that the driver did not name — a sibling process streaming an RSP makes it
+ *  invisible to the SDRplay API, and without this every RSP machine with two radios would read
+ *  "uncertain" for ever. A sibling with a failure on file is NOT counted: it is not holding anything. */
+static vibe::Presence radioPresence(const vsconfig::ServerConfig& srv, const vsconfig::RadioConfig& r,
+                                    const std::vector<vibe::DetectedRadio>& detected,
+                                    const vibe::UsbBusCounts& bus) {
+    int heldUnseen = 0;
+    for (const auto& o : srv.radios) {
+        if (o.serial == r.serial || o.driver != r.driver) continue;
+        if (!o.enabled || !o.configured || o.serial.empty()) continue;
+        bool named = false;
+        for (const auto& d : detected) if (d.driver == o.driver && d.serial == o.serial) { named = true; break; }
+        if (named) continue;
+        if (radioStatusRead(o.serial).present) continue;
+        heldUnseen++;
+    }
+    return vibe::decidePresence(r.driver, r.serial, detected, bus.forDriver(r.driver), heldUnseen);
+}
+
+/** OUR other radios of this driver that should be running, each holding one device: enabled,
+ *  configured, and no failure on file. (A released one holds nothing — counted anyway, which only
+ *  ever makes knownInUseElsewhere say LESS, the safe direction.) */
+static int runningOursOf(const vsconfig::ServerConfig& srv, const vsconfig::RadioConfig& r) {
+    int n = 0;
+    for (const auto& o : srv.radios) {
+        if (o.serial == r.serial || o.driver != r.driver) continue;
+        if (!o.enabled || !o.configured || o.serial.empty()) continue;
+        if (radioStatusRead(o.serial).present) continue;
+        n++;
+    }
+    return n;
+}
+
+/** ★★★ DO WE KNOW ANOTHER PROGRAM HAS THIS RADIO? See vibe::knownInUseElsewhere for the rule.
+ *  `rspListed`: how many RSPs a working SDRplay API listed in the enumeration just taken, -1 when
+ *  unknown — pass it ONLY for a radio that enumeration did not name (see rspListedIn). */
+static bool radioKnownInUse(const vsconfig::ServerConfig& srv, const vsconfig::RadioConfig& r,
+                            const vibe::UsbBusCounts& bus, bool rtlBusy, int rspListed = -1) {
+    return vibe::knownInUseFor(r.driver, rtlBusy, bus.forDriver(r.driver), bus.claimedForDriver(r.driver),
+                               runningOursOf(srv, r), rspListed);
+}
+
+/** ★★ THE SDRplay API'S OWN WORD, from a detectRadios() taken JUST NOW (SdrplaySource::lastListOk
+ *  describes the most recent enumeration, so call this straight after it): how many RSPs the API
+ *  listed, or -1 when the API did not answer — a dead service lists nothing and proves nothing. */
+static int rspListedIn(const std::vector<vibe::DetectedRadio>& detected) {
+    if (!vibe::SdrplaySource::lastListOk()) return -1;
+    int n = 0;
+    for (const auto& d : detected) if (d.driver == "sdrplay") n++;
+    return n;
+}
+
+/** The same question asked of the SDRplay API alone, for a running radio whose take-back failed —
+ *  no RTL is opened to answer it. -1 when the API did not answer OR it does list `serial` (then the
+ *  failure was something else, and the claimed-interface rule decides). */
+static int rspListedWithout(const std::string& serial) {
+    const int n = vibe::SdrplaySource::deviceCount();
+    if (!vibe::SdrplaySource::lastListOk()) return -1;
+    for (int i = 0; i < n; i++) {
+        const std::string nm = vibe::SdrplaySource::deviceName(i);
+        const size_t sp = nm.find_last_of(' ');
+        if (sp != std::string::npos && nm.substr(sp + 1) == serial) return -1;
+    }
+    return n;
+}
+
+/** "busy" records age out like the shim's radioBusy: we only learn it by failing to take the
+ *  radio, and the other program may have let go since. A radio stuck failing at start re-writes
+ *  its record every few seconds, so a live one is always fresh. */
+static constexpr long long kInUseFreshSec = 60;
+static bool radioStatusInUseFresh(const RadioStatus& st) {
+    return st.present && st.state == "busy" && (long long)std::time(nullptr) - st.last <= kInUseFreshSec;
+}
+
+/** What the USB bus reports right now, so the page can PROVE the change took rather than assuming
+ *  it did. A verified write to a chip that never lost power still reads the old serial. */
+static std::vector<std::string> rtlSerialsOnBus() {
+    std::vector<std::string> out;
+    const uint32_t n = rtlsdr_get_device_count();
+    for (uint32_t i = 0; i < n; ++i) {
+        char sn[256] = {0};
+        if (rtlsdr_get_device_usb_strings(i, nullptr, nullptr, sn) == 0) out.push_back(sn);
+    }
+    return out;
+}
+
+/**
+ * Rewrite an RTL dongle's serial, with every guard the operation deserves.
+ *
+ * ★★★ ONE IMPLEMENTATION, TWO FRONT ENDS. The terminal asks the operator to type the new serial;
+ *     the browser asks them to confirm in a dialog. Everything BETWEEN those two moments — refuse
+ *     a chip we cannot fully parse, take a backup before touching anything, verify by re-reading
+ *     from a fresh handle — is identical, and must stay identical: this is the one operation here
+ *     that can leave a device unusable, so a second copy that drifts is not an option.
+ *
+ * @param confirm  the operator's confirmation, which must equal `newSerial`. The CLI reads it from
+ *                 the terminal; the web endpoint takes it from the request. Deliberately NOT a
+ *                 bool: "are you sure?" is answered by typing the thing, not by clicking yes.
+ * @param out      every message worth showing, success or failure. Also printed when `verbose`.
+ */
+static bool rtlSerialWrite(int index, const std::string& newSerial, const std::string& confirm,
+                           bool verbose, std::string& out) {
+    auto say = [&](const std::string& m) {
+        if (!out.empty()) out += " ";
+        out += m;
+        if (verbose) std::fprintf(stderr, "VibeServer: %s\n", m.c_str());
+    };
+
+    std::string err;
+    if (!vibe::rtlSerialAcceptable(newSerial, err)) { say(err); return false; }
+
+    const uint32_t n = rtlsdr_get_device_count();
+    if (index < 0 || (uint32_t)index >= n) {
+        say("there is no RTL-SDR " + std::to_string(index) + " (" + std::to_string(n) + " found)");
+        return false;
+    }
+    rtlsdr_dev_t* dev = nullptr;
+    if (rtlsdr_open(&dev, (uint32_t)index) != 0 || !dev) {
+        say("could not open that dongle — something else is using it. Stop the radio first.");
+        return false;
+    }
+    uint8_t buf[vibe::RTL_EEPROM_SIZE] = {0};
+    if (rtlsdr_read_eeprom(dev, buf, 0, sizeof buf) < 0) {
+        say("could not read the dongle's memory — nothing was changed.");
+        rtlsdr_close(dev); return false;
+    }
+    vibe::RtlEeprom cur;
+    if (!vibe::rtlEepromParse(buf, sizeof buf, cur, err)) {
+        // ★ The parts we could not read are exactly the parts we would destroy.
+        say(err + " — refusing to write to a chip we do not fully understand. Nothing changed.");
+        rtlsdr_close(dev); return false;
+    }
+    std::vector<uint8_t> want;
+    if (!vibe::rtlEepromWithSerial(cur, newSerial, want, err)) {
+        say(err + " — nothing was changed.");
+        rtlsdr_close(dev); return false;
+    }
+
+    // ── The backup, before anything is written ──────────────────────────────────────────────
+    // ★ NO BACKUP, NO WRITE. Without it a failed write leaves nothing to restore from, and this is
+    //   the operation where that matters most.
+    // ★★★ ROOT, WRITING INTO THE DAEMON'S DIRECTORY (2026-10-03 security pass). Three things a
+    //     compromised daemon could otherwise have used to aim this write anywhere on the machine:
+    //       · `eeprom` replaced by a symlink to a directory  → opened O_DIRECTORY|O_NOFOLLOW and
+    //         the file created RELATIVE to that descriptor, so a link there fails the open;
+    //       · a symlink planted at the backup's name           → O_CREAT|O_EXCL|O_NOFOLLOW fails;
+    //       · a serial read off the dongle containing '/' or ".." → only [A-Za-z0-9._-] survive
+    //         into the file name (the EEPROM is writable by anyone with the dongle; not trusted).
+    ::mkdir("/var/lib/vibeserver", 0755);
+    const std::string dir = "/var/lib/vibeserver/eeprom";
+    ::mkdir(dir.c_str(), 0755);
+    char stamp[32]; const std::time_t t = std::time(nullptr);
+    std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", std::localtime(&t));
+    std::string safeSerial = cur.serial.empty() ? "unnamed" : cur.serial;
+    for (char& c : safeSerial)
+        if (!std::isalnum((unsigned char)c) && c != '.' && c != '_' && c != '-') c = '_';
+    if (safeSerial[0] == '.') safeSerial = "_" + safeSerial;
+    const std::string leaf   = safeSerial + "-" + stamp + ".bin";
+    const std::string backup = dir + "/" + leaf;
+    const int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    const int bfd = dfd < 0 ? -1
+                  : ::openat(dfd, leaf.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (dfd >= 0) ::close(dfd);
+    FILE* bf = bfd >= 0 ? ::fdopen(bfd, "wb") : nullptr;
+    if (bf) {
+        const bool wrote  = std::fwrite(buf, 1, sizeof buf, bf) == sizeof buf;
+        const bool closed = std::fclose(bf) == 0;
+        if (!wrote || !closed) { say("the backup did not write fully — stopping here."); rtlsdr_close(dev); return false; }
+    } else {
+        if (bfd >= 0) ::close(bfd);
+        say("could not save a backup to " + backup + " — stopping here.");
+        rtlsdr_close(dev); return false;
+    }
+
+    if (verbose) {
+        std::printf("\n  Dongle %d:  %s %s\n", index, cur.manufacturer.c_str(), cur.product.c_str());
+        std::printf("  Serial:    %s  ->  %s\n", cur.serial.c_str(), newSerial.c_str());
+        std::printf("  Backup:    %s\n\n", backup.c_str());
+    }
+    if (confirm != newSerial) {
+        say("cancelled — nothing was changed.");
+        rtlsdr_close(dev); return false;
+    }
+
+    // ── Write, then prove it ────────────────────────────────────────────────────────────────
+    if (rtlsdr_write_eeprom(dev, want.data(), 0, (uint16_t)want.size()) < 0) {
+        say("the write failed. The dongle is probably untouched; if it now misbehaves, restore "
+            "from " + backup);
+        rtlsdr_close(dev); return false;
+    }
+    rtlsdr_close(dev);
+
+    // ★★ READ IT BACK FROM A FRESH HANDLE. Verifying from the same open handle would be happy to
+    //    hand us a cached copy of what we just sent, which proves nothing about the chip.
+    dev = nullptr;
+    if (rtlsdr_open(&dev, (uint32_t)index) == 0 && dev) {
+        uint8_t check[vibe::RTL_EEPROM_SIZE] = {0};
+        const bool readOk = rtlsdr_read_eeprom(dev, check, 0, sizeof check) >= 0;
+        rtlsdr_close(dev);
+        if (!readOk || std::memcmp(check, want.data(), want.size()) != 0) {
+            say("the dongle did not read back what we wrote. Restore it from " + backup
+                + " before using it.");
+            return false;
+        }
+        // ★★ SAYING THIS MATTERS, because otherwise the write looks like it failed. The RTL2832U
+        //    reads its EEPROM at POWER-ON, so the new serial does not appear until the device
+        //    loses power. Measured on the Pi 2026-08-07: after a verified write the chip read back
+        //    the new serial while USB still reported the old one. A REBOOT clears it (the Pi drops
+        //    port power); unbind/bind and toggling `authorized` do NOT, because neither removes
+        //    power — so "re-enumerate it in software" is advice that quietly does nothing.
+        say("Done, and verified by reading it back. Unplug the dongle and plug it back in — or "
+            "reboot — for the new serial to take effect. Until then it still reports the old one ("
+            + cur.serial + ").");
+        return true;
+    }
+    say("Written, but it could not be reopened to verify. Unplug it and plug it in again, then "
+        "check the serial. Backup: " + backup);
+    return true;
+}
+
+/** The command-line front end: confirmation is typed at the terminal. */
+static int setRtlSerial(int index, const std::string& newSerial) {
+    std::string err;
+    if (!vibe::rtlSerialAcceptable(newSerial, err)) {
+        std::fprintf(stderr, "VibeServer: %s\n", err.c_str());
+        return 1;
+    }
+    std::printf("\n  This writes to the dongle's memory. If it is interrupted the dongle can be\n"
+                "  left unusable. Do not unplug it, and do not do this on a machine that might\n"
+                "  lose power.\n\n");
+    std::printf("  Type the new serial to confirm, or anything else to cancel: ");
+    std::fflush(stdout);
+    char typed[128] = {0};
+    if (!std::fgets(typed, sizeof typed, stdin)) return 1;
+    std::string confirm(typed);
+    while (!confirm.empty() && (confirm.back() == '\n' || confirm.back() == '\r')) confirm.pop_back();
+
+    std::string out;
+    const bool ok = rtlSerialWrite(index, newSerial, confirm, /*verbose=*/true, out);
+    std::printf("\n  %s\n\n", out.c_str());
+    return ok ? 0 : 1;
+}
+
+/** True when this process owns the machine's main port — it serves the landing page and
+ *  the setup page for every radio, not just its own. */
+static bool g_isPrimaryRadio = true;
+
+/** ★ The external antenna switch (2026-10-09): connect only when the owner's setup CHANGED — a save of an unrelated
+ *  tab must not drop and re-make the broker connection (and re-query every relay) for nothing. */
+static void applyAntennaSwitch(const std::string& sw) {
+    static std::string last = "\x01";
+    if (sw == last) return;
+    last = sw;
+    vibe::LocalSdrShim::instance().setAntennaSwitch(sw);
+}
+
+// ── The receiver's published location ─────────────────────────────────────────────────────
+static Opts g_locOpts;
+/** The home location from the options — or, with `mv`, the nearest town / region while moving. Re-run
+ *  whenever moveloc.json changes (every process polls it), so listeners, maps and the listing follow. */
+static void publishLocation(const Opts& o, const vsmoveloc::Place* mv) {
+    {
+        // ★★★ DERIVE lat/lon FROM THE LOCATOR. The first version passed the grid straight through
+        // and computed no coordinates, so a receiver with only a locator set showed no place under
+        // its name and did not appear on any map (Stuart, 2026-08-01). The Mac has always done this
+        // (VibeServerApp.swift gridCentre) and only emits "grid" INSIDE the lat/lon block — so
+        // without coordinates the grid never reaches a client either.
+        // ★★ THE CENTRE OF THE SQUARE, NOT THE CORNER. A corner biases every distance by half a
+        // square in a fixed direction, which is a systematic error rather than the honest rounding
+        // the operator asked for by giving a locator in the first place. Same comment as the Mac's,
+        // and the same arithmetic, so the two agree to the metre.
+        auto gridCentre = [](const std::string& g, double& lat, double& lon) -> bool {
+            std::string u; for (char c : g) u += (char)toupper((unsigned char)c);
+            if (u.size() != 4 && u.size() != 6) return false;
+            if (!isalpha((unsigned char)u[0]) || !isalpha((unsigned char)u[1])
+                || !isdigit((unsigned char)u[2]) || !isdigit((unsigned char)u[3])) return false;
+            int f1 = u[0] - 'A', f2 = u[1] - 'A';
+            if (f1 < 0 || f1 >= 18 || f2 < 0 || f2 >= 18) return false;
+            int s1 = u[2] - '0',  s2 = u[3] - '0';
+            lon = f1 * 20.0 + s1 * 2.0 - 180.0;
+            lat = f2 * 10.0 + s2 * 1.0 - 90.0;
+            if (u.size() == 6) {
+                if (!isalpha((unsigned char)u[4]) || !isalpha((unsigned char)u[5])) return false;
+                int t1 = u[4] - 'A', t2 = u[5] - 'A';
+                if (t1 < 0 || t1 >= 24 || t2 < 0 || t2 >= 24) return false;
+                lon += t1 * (2.0 / 24.0) + (1.0 / 24.0);      // + half a sub-square
+                lat += t2 * (1.0 / 24.0) + (0.5 / 24.0);
+            } else { lon += 1.0; lat += 0.5; }                // + half a square
+            return true;
+        };
+        double la = 0, lo = 0; bool haveLL = false;
+        std::string place = o.rxPlace, grid = o.rxGrid, iso = o.rxIso;
+        if (mv && mv->valid) {
+            // ★★★ MOVING: the nearest large town (or a region) and ITS centre — never the home location's
+            //     precision, never the machine's own position. The home location returns with the tick off.
+            la = mv->lat; lo = mv->lon; haveLL = true;
+            place = mv->region ? mv->label + " (region)" : mv->label;
+            grid = mv->grid;
+            if (!mv->iso.empty()) iso = mv->iso;
+        } else if (!o.rxLat.empty() && !o.rxLon.empty()) {
+            la = atof(o.rxLat.c_str()); lo = atof(o.rxLon.c_str()); haveLL = true;
+        } else if (!o.rxGrid.empty()) {
+            haveLL = gridCentre(o.rxGrid, la, lo);            // exact coordinates win; this is the fallback
+            if (!haveLL) std::fprintf(stderr, "VibeServer: --locator \"%s\" is not a Maidenhead square "
+                                              "(expected 4 or 6 characters, e.g. IO81jm)\n", o.rxGrid.c_str());
+        }
+        std::string j; auto add = [&](const std::string& k, const std::string& v, bool quote) {
+            if (v.empty()) return;
+            if (!j.empty()) j += ",";
+            j += "\"" + k + "\":" + (quote ? "\"" + v + "\"" : v);
+        };
+        add("name",  o.rxName,  true);
+        add("iso",   iso,       true);
+        add("label", place,     true);
+        if (haveLL && la >= -90 && la <= 90 && lo >= -180 && lo <= 180) {
+            char b[64];
+            std::snprintf(b, sizeof b, "%.6f", la); add("lat", b, false);
+            std::snprintf(b, sizeof b, "%.6f", lo); add("lon", b, false);
+            // ★ Echo the operator's OWN locator when they gave one — recomputing it from the
+            // square's centre returns the same square, but showing back exactly what was typed is
+            // less confusing than showing a value they did not enter. (The Mac's words.)
+            add("grid", grid, true);
+        }
+        if (!j.empty()) vibe::LocalSdrShim::setLocationJson("{" + j + "}");
+    }
+}
+
+int main(int argc, char** argv) {
+    g_argv = argv;
+    /* ★★ FIRST, so nothing can die unrecorded (2026-10-06): the Pi 2 segfaulted four times in DAB in
+     *  one day and left only "status=11/SEGV" — no core could be written. See crash_report.h. */
+#ifdef VIBESERVER_VERSION_STR
+    vibecrash::install(VIBESERVER_VERSION_STR);
+#else
+    vibecrash::install("dev");
+#endif
+    /* ★ Denormals flushed on the main thread too, straight after the crash handler: Linux copies MXCSR/FPCR
+     *  into every thread created after this, so a radio library's own thread (libairspy's consumer, the RSP
+     *  callbacks) gets it without calling anything. The DSP threads also set it themselves (vibe_thread.h).
+     *  Why: vibedsp/vibe_denormals.h. */
+    vibe::vibeFlushDenormals();
+    /* ★ The receiver's thread split (VIBE_DSP_THREADS / VIBE_DAB_SPLIT) was set here for 32-bit ARM and small
+     *  aarch64. Since 2026-10-16 it is the default on every multi-core server, set in the shared code —
+     *  g_vsSplitDefault in local_sdr_shim.cpp — so the Mac, the Android app and Lite run the same layout. */
+    // ★ Handled before everything else: it never starts a server, and it must work on a machine
+    //   whose config is broken or absent — renaming a dongle is often what you do BEFORE setup.
+    // ★★ WHAT THE SERVER ACTUALLY SEES, in the order --radio numbers them. Needed the moment
+    //    there is more than one radio: the setup screen, the config file and --radio must all
+    //    agree about which one is "the second radio", and until now nothing could show you.
+    // ★ IDENTITY COMES FROM THREE DIFFERENT PLACES, which is why this prints it rather than
+    //   assuming. RTL dongles carry a USB serial (and ship with duplicates — see
+    //   --set-rtl-serial); the Airspy HF+ carries one too; but an SDRplay RSP presents NO USB
+    //   serial at all and is identified by a serial its own API hands out.
+    for (int i = 1; i < argc; i++) {
+        // ★★ THE SUPERVISOR ASKS US, rather than parsing JSON in shell. Which radio is primary and
+        //    which port each takes are rules with real subtleties (a disabled radio must not move
+        //    an earlier one's port), and a second implementation of them in bash would drift from
+        //    this one the first time either changed. One serial per line; the primary is NOT
+        //    listed, because it is vibeserver.service and starting it twice would fight for a USB
+        //    device with itself.
+        if (std::string(argv[i]) == "--list-secondary-radios") {
+            const char* e = getenv("VIBESERVER_CONFIG");
+            const std::string path = (e && *e) ? e : vsconfig::defaultPath();
+            vsconfig::ServerConfig srv; std::string err;
+            if (!vsconfig::loadServer(path, srv, err)) return 0;   // nothing configured yet
+            // ★★ IN FULL MODE THERE IS NO PRIMARY — the front door holds the public port and owns
+            //    no radio, so EVERY radio needs its own process. In Simple mode the one radio is
+            //    served by the main service itself, so there is nothing for the supervisor to do.
+            const int primary = vsconfig::needsFrontDoor(srv) ? -1 : vsconfig::primaryRadio(srv);
+            for (size_t k = 0; k < srv.radios.size(); k++) {
+                const auto& r = srv.radios[k];
+                if ((int)k == primary) continue;
+                if (!r.enabled || !r.configured) continue;
+                if (r.serial.empty()) continue;   // ★ cannot name a unit after nothing
+                std::printf("%s\n", r.serial.c_str());
+            }
+            return 0;
+        }
+        if (std::string(argv[i]) == "--list-radios") {
+            const auto rs = vibe::detectRadios();
+            if (rs.empty()) { std::printf("No radios found.\n"); return 1; }
+            std::printf("\n  #  driver    radio\n");
+            for (const auto& r : rs)
+                std::printf("  %d  %-9s %s%s%s\n", r.index, r.driver.c_str(), r.name.c_str(),
+                            r.serial.empty() ? "" : "  (serial ",
+                            r.serial.empty() ? "" : (r.serial + ")").c_str());
+            if (vibe::serialsCollide(rs))
+                std::printf("\n  ! Two radios report the same serial, so they cannot be told apart.\n"
+                            "    Give one a new one:  vibeserver --set-rtl-serial <#> <serial>\n");
+            std::printf("\n  Pick one with:  vibeserver --radio <#>\n\n");
+            return 0;
+        }
+        if (std::string(argv[i]) == "--set-rtl-serial") {
+            if (i + 2 >= argc) {
+                std::fprintf(stderr, "usage: vibeserver --set-rtl-serial <dongle-number> <new-serial>\n");
+                return 1;
+            }
+            return setRtlSerial(std::atoi(argv[i + 1]), argv[i + 2]);
+        }
+    }
+
+    // ★★★ LINE-BUFFER STDOUT, ALWAYS. Under systemd stdout is a PIPE, so libc block-buffers it —
+    //     and every status message this server prints sat in a 4 KB buffer until the process
+    //     EXITED. `journalctl -u vibeserver` showed nothing while it ran, then dumped the whole
+    //     boot's worth of messages at shutdown, timestamped with the moment it died.
+    // ★★ That is not a cosmetic problem: it makes the log useless for the one job it has. I lost
+    //    time to it reading "no country data yet — downloading" and "country data ready" as the
+    //    CURRENT boot re-downloading 50 MB, when both lines were half an hour old and belonged to
+    //    the previous process. A log that lies about WHEN is worse than no log.
+    // ★ Must be before any printf, hence the first line of main.
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+
+    // ★★★ NO ARGUMENTS AND A TERMINAL ⇒ A HUMAN TYPED `vibeserver`, so show the settings screen.
+    // That is the one thing a command-line-shy person will try, and answering it with a wall of
+    // flags tells them they are in the wrong place (Stuart, 2026-07-31).
+    // ★★ SAFE FOR THE SERVICE: systemd runs us with NO TTY, so an empty VIBESERVER_ARGS still
+    // starts the daemon. The TTY test is what separates the two, not the argument count alone.
+#ifdef VIBE_HAVE_TUI
+    if (argc == 1 && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO)) {
+        extern int vibeserverTui();
+        return vibeserverTui();
+    }
+#endif
+    // ── STORED CONFIG FIRST, COMMAND LINE SECOND ────────────────────────────────────────────
+    // ★★ The file supplies defaults; every flag overrides one. See vibeserver_config.h for why
+    //    the storage moved from a flag string to JSON: a browser page has to round-trip these.
+    // ★ A missing file is the NORMAL state of a fresh install — it means "not set up yet", not an
+    //   error. A malformed one is reported and IGNORED: a receiver must never stay offline
+    //   because one value is wrong.
+    Opts o;
+    vsconfig::Config cfg;
+    bool hadConfigFile = false;
+    {
+        const char* p = getenv("VIBESERVER_CONFIG");
+        g_configPath = p && *p ? p : vsconfig::defaultPath();
+        std::string err;
+        // ★★★ READ THE MACHINE, THEN TAKE THIS PROCESS'S RADIO OUT OF IT.
+        //
+        //     loadServer() understands BOTH file shapes: today's single-radio file becomes a
+        //     one-radio machine (enabled and configured, so a working receiver is not taken off
+        //     the air by gaining gates it never had), and the new shape is read as written.
+        //
+        // ★★ WHICH RADIO IS THIS PROCESS? `--radio` decides when given — that is how the
+        //    supervisor starts one process per radio. Otherwise take the first that is both
+        //    ENABLED and CONFIGURED, which for every existing install is the only one there is.
+        // ★★★ WHICH RADIO ARE WE? ASK ARGV FIRST. The config is deliberately read BEFORE the flags
+        //     (file supplies defaults, flags override) — but choosing which radio's settings to
+        //     take out of the file is not a default, it decides which file entry we are. Without
+        //     this pre-scan every process fell back to "the first ready radio" and therefore to
+        //     the PRIMARY's port, so radios two and three both tried to bind 48040 and died with
+        //     "port already in use" (measured 2026-08-08).
+        /* ★★★ BOTH SPELLINGS, BECAUSE THIS IS THE SECOND PLACE THAT PARSES THEM. The real parser
+         *     is hundreds of lines below; this pre-scan exists only to answer "which radio am I?"
+         *     before the config is read. Adding --radio-serial to the parser and not to THIS made
+         *     every instance fall back to "the first ready radio" — so vibeserver@240513CA60 and
+         *     vibeserver@DD52B980BE4946DA both decided they were 00000003, and the second and
+         *     third radios died in a restart loop claiming a lock that was not theirs. Shipped in
+         *     4.1.21 and caught on the Pi within ten minutes (2026-08-26).
+         *  ★★ The note directly above records the SAME class of failure from 2026-08-08, and the
+         *     file says it elsewhere in as many words: NAME EVERY SOURCE. Two readers of one
+         *     argument is two chances to disagree, and the one that is not updated fails silently
+         *     by falling back to something plausible. */
+        std::string wantSerial;
+        for (int k = 1; k + 1 < argc; k++) {
+            const std::string a = argv[k];
+            if (a == "--radio" || a == "--radio-serial") { wantSerial = argv[k + 1]; break; }
+        }
+
+        vsconfig::ServerConfig srv;
+        /* ★★★ A CONFIG THAT CANNOT BE READ MUST NOT LOCK THE OWNER OUT (2026-10-10, the pocket box).
+         *  First the file; if it is missing, empty or unreadable, the last good copy saveServer kept
+         *  (config.json.bak) — and that copy is written back as the config so the next start is normal.
+         *  ★★ ON THE POCKET IMAGE, IF NEITHER CAN BE READ, START AS A NEW BOX: Full mode, no radio, no
+         *     password — so the setup page offers "Choose an admin password" again and the phone can
+         *     recover it. A box with no screen and no terminal that refuses to start is a brick. Every
+         *     other install keeps today's behaviour (ignore the file, run from the command line). */
+        bool usedBackup = false;
+        bool haveCfg = vsconfig::loadServerOrBackup(g_configPath, srv, err, usedBackup);
+        if (haveCfg && usedBackup) {
+            std::fprintf(stderr, "VibeServer: %s could not be read — restored the last good copy (%s.bak)\n",
+                         g_configPath.c_str(), g_configPath.c_str());
+            std::string werr;
+            vsconfig::saveServer(g_configPath, srv, werr);
+        }
+        if (!haveCfg && vibepocket::enabled() && wantSerial.empty()) {
+            struct stat cst{};
+            const bool existed = ::stat(g_configPath.c_str(), &cst) == 0;
+            srv = vsconfig::ServerConfig{};
+            srv.fullMode = true;
+            srv.sharing  = vsconfig::Sharing::Public;
+            srv.configured = false;
+            std::string werr;
+            if (vsconfig::saveServer(g_configPath, srv, werr)) {
+                haveCfg = true; err.clear();
+                std::fprintf(stderr, "VibeServer: pocket — %s; starting as a NEW box so it can be set up "
+                                     "again from a phone\n",
+                             existed ? "the settings could not be read (nor their backup)" : "no settings yet");
+            }
+        }
+        if (haveCfg) {
+            // ★★★ AND A HEADLESS SERVER IS A SERVER FOR OTHER PEOPLE. `sharing` decides whether
+            //     the admin page offers the tools for managing strangers — who is connected and
+            //     from where, the ban list, the connection history. It defaulted to Local, which
+            //     is the right default for a Mac or a phone on someone's own network and is
+            //     nonsense here: nobody installs a headless receiver package for an audience of
+            //     themselves, and Linux has no simple/local product at all (Stuart, 2026-08-08:
+            //     "it shouldnt be in local sharing mode there isnt even an option for that in
+            //     Linux"). The result was a public receiver whose admin page hid the IP addresses,
+            //     the bans and the history — precisely the panels it exists to need.
+            // ★ Recorded in the FILE for the same reason as fullMode above: forcing it in memory
+            //   alone leaves two readers with two answers.
+            const bool wantPublic = srv.sharing != vsconfig::Sharing::Public;
+            if (!srv.fullMode || wantPublic) {
+                srv.fullMode = true;
+                srv.sharing  = vsconfig::Sharing::Public;
+                std::string werr;
+                if (!vsconfig::saveServer(g_configPath, srv, werr))
+                    std::fprintf(stderr, "VibeServer: could not record full mode — %s\n",
+                                 werr.c_str());
+            }
+
+            const vsconfig::RadioConfig* mine = nullptr;
+            if (!wantSerial.empty()) {
+                for (const auto& r : srv.radios) if (r.serial == wantSerial) { mine = &r; break; }
+            }
+            if (!mine) {
+                for (const auto& r : srv.radios) if (r.enabled && r.configured) { mine = &r; break; }
+            }
+            // ★ A machine with radios but none ready still runs: it serves the setup page, which
+            //   is exactly where the owner goes to make one ready. Refusing to start would leave
+            //   them with no way in.
+            if (mine) {
+                cfg = vsconfig::effectiveFor(srv, *mine);
+                applyConfig(cfg, o);
+                // ★★ THE PORT COMES FROM THE MACHINE, not from this radio in isolation: which port
+                //    a radio answers on depends on whether it is the primary, and that is a
+                //    property of the whole list. Computed here rather than stored, so it cannot
+                //    drift from what the supervisor and the landing page believe.
+                const size_t idx = (size_t)(mine - &srv.radios[0]);
+                if (!o.portGiven) o.port = vsconfig::portForRadio(srv, idx);
+                g_isPrimaryRadio = ((int)idx == vsconfig::primaryRadio(srv));
+                g_myRadioSerial = mine->serial;
+            } else {
+                // ★★★ THE ADMIN PASSWORD BELONGS TO THE MACHINE, NOT TO A RADIO — and every
+                //     machine-wide setting used to be applied INSIDE the `if (mine)` above, so a
+                //     server with no ready radio started with no admin password, no PIN, no name
+                //     and no trusted proxies.
+                //
+                //     That is exactly the state the TUI wizard leaves behind: it writes the
+                //     password, sets `configured = false` because "the BROWSER finishes setup",
+                //     and sends the owner to the setup page. The setup page then refused the
+                //     password they had just chosen, because this process had never been told it.
+                //     **The one path into a fresh install was the one path that could not
+                //     authenticate.** (Found on a from-scratch Pi, 2026-08-08.)
+                //
+                // ★★ It could only ever happen on a genuinely fresh install. Every developer box
+                //    and every upgrade already has a configured radio, so `mine` is non-null and
+                //    the settings arrive by the other branch. Same class as the missing
+                //    `vibeserver` account — see fresh_install_gates.
+                //
+                // ★ A default radio, so the machine-wide fields flow through the SAME
+                //   effectiveFor/applyConfig path as always rather than a second hand-copied list
+                //   that would drift from it. The port is restored: `effectiveFor` takes it from
+                //   the radio, and a radio we do not have has none — the front door binds
+                //   `g_serverConfig.port` regardless, but leaving a 0 here is a trap for later.
+                const int keepPort = o.port;
+                applyConfig(vsconfig::effectiveFor(srv, vsconfig::RadioConfig{}), o);
+                o.port = keepPort;
+                /* ★★★ A POCKET BOX IS "SET UP" WHEN ITS OWNER SAYS SO, RADIO OR NOT (2026-10-10).
+                 *  effectiveFor() ANDs the machine's flag with the RADIO's, and the stand-in radio
+                 *  above is never configured — so a pocket box finished from the phone before its
+                 *  dongle was plugged in stayed "not set up" for ever: no <name>.local advert (the
+                 *  ONE way its owner finds it again on the home Wi-Fi), the setup page as its front
+                 *  page, and the page's "back up" wait never ending. The radio is added later from
+                 *  the same page (sdr-change), which is the whole point of a box with no terminal.
+                 *  ★ Pocket image only: elsewhere a zero-radio machine keeps today's behaviour. */
+                if (vibepocket::enabled()) cfg.configured = srv.configured;
+            }
+            // ★★★ A HEADLESS SERVER IS ALWAYS FULL. Simple mode is a GUI idea — plug a radio into
+            //     a Mac or a phone, press start, share it on the network — and this build has no
+            //     GUI to offer it in (Stuart, 2026-08-08: "only MacOS and Android with proper
+            //     GUI's get the simple mode ... headless pi will always follow the full mode").
+            // ★ So the front door is unconditional here: 48000 lists the radios and serves setup
+            //   and admin, every radio sits behind it, and there is no "primary" special case to
+            //   reason about anywhere. One shape, whether the machine has one radio or four.
+            // ★★★ AND WRITE IT DOWN, not just believe it. Forcing this in memory alone left two
+            //     readers with two answers: the daemon started a front door because it thought the
+            //     machine was Full, while `--list-secondary-radios` read the FILE, saw Simple,
+            //     treated the first radio as "primary" and refused to start it — so the RSP never
+            //     came up and nothing said why (2026-08-08).
+            // ★ Every other reader — the supervisor, the router, portForRadio — takes it from the
+            //   file, so the file is where the truth has to live.
+            /* ★★★ "START THE TUNNEL AGAIN AFTER A REBOOT" — EVERY SERVER THIS PAGE CONFIGURES (Stuart, 2026-10-16).
+             *  It was the Portable's alone ("Resume the tunnel after a restart", dirResume, under a second
+             *  "Enable the tunnel" switch that did the same job as "List this server publicly"). Now it sits
+             *  under that one switch on every server: OFF by default on a Portable — it powers on Personal,
+             *  its tunnel stopped (~30 MB of cloudflared back on a 512 MB board) and nothing listed — and ON
+             *  by default everywhere else, which is what those servers always did.
+             *  ★★ ONE RULE, TWO READERS: a never-chosen value (-1) is settled HERE and written to the file,
+             *     so the page shows exactly what the server will do. On a Portable the old dirResume carries
+             *     over (an owner who ticked it keeps it).
+             *  ★★ ON A NEW BOOT, NOT A NEW PROCESS. Every settings save restarts this service; keying on
+             *     process start would un-share the box each time the owner saved anything. bootId() changes
+             *     only when the machine itself restarts.
+             *  ★ Even when on, a Portable's tunnel waits for real internet (vibedir::setInternet, fed by the
+             *    pocket service). Front door only (the radios read the file after us). */
+            if (wantSerial.empty()) {
+                const bool pocket = vibepocket::enabled();
+                if (srv.tunnelResume < 0) {
+                    srv.tunnelResume = pocket ? (srv.dirResume ? 1 : 0) : 1;
+                    std::string werr;
+                    if (!vsconfig::saveServer(g_configPath, srv, werr))
+                        std::fprintf(stderr, "VibeServer: could not record the tunnel's after-reboot default (%s)\n", werr.c_str());
+                }
+                // ★ The Portable keeps the mark where it always was, so an update does not read as a new boot.
+                const std::string mark = pocket ? vibepocket::paths().portFile + ".boot" : g_configPath + ".boot";
+                const std::string boot = bootId();
+                std::string seen;
+                if (FILE* mf = std::fopen(mark.c_str(), "r")) {
+                    char b[64] = {0};
+                    if (std::fgets(b, sizeof b, mf)) seen = b;
+                    std::fclose(mf);
+                }
+                while (!seen.empty() && (seen.back() == '\n' || seen.back() == '\r')) seen.pop_back();
+                // ★ No mark yet = the first start of a build that keeps one: not a reboot we can vouch for.
+                if (srv.dirList && srv.tunnelResume == 0 && !boot.empty() && !seen.empty() && boot != seen) {
+                    srv.dirList = false;
+                    std::string werr;
+                    if (vsconfig::saveServer(g_configPath, srv, werr))
+                        std::printf("VibeServer: restarted — not listed, tunnel stopped (\"Start the tunnel again after a "
+                                    "reboot\" is off; list it again from the setup page)\n");
+                    else
+                        std::fprintf(stderr, "VibeServer: could not record the listing as off (%s)\n", werr.c_str());
+                }
+                // ★ Remember this boot, so a restart within it keeps whatever the owner chose.
+                if (!boot.empty()) {
+                    std::string perr;
+                    vibepocket::writePrivate(mark, boot + "\n", perr);
+                }
+            }
+            g_serverConfig = srv;
+            hadConfigFile = true;
+        } else if (!err.empty()) {
+            std::fprintf(stderr, "VibeServer: ignoring %s — %s\n", g_configPath.c_str(), err.c_str());
+        }
+    }
+    if (!parse(argc, argv, o)) return 0;
+    // What the server is ACTUALLY running, flags included — this is what the setup page reads.
+    g_runtimeConfig = cfg;
+    configFromOpts(o, g_runtimeConfig);
+
+    // ★★★ AN EXISTING INSTALL MUST NOT BE DEMOTED TO "NOT SET UP" BY AN UPGRADE.
+    // Every VibeServer deployed before config.json existed is configured through VIBESERVER_ARGS
+    // and has no config file — so on first run of a new build, `configured` would be false and
+    // GET / would answer the SETUP PAGE instead of the receiver. That is not a cosmetic
+    // regression: a working public receiver would start asking every visitor for an admin
+    // password. It happened to the live Pi demo the moment this shipped (2026-08-05).
+    // ★★ So: no config file, but the command line supplied REAL settings ⇒ this is an existing
+    //    deployment and it is already configured. A genuinely fresh install has an EMPTY
+    //    VIBESERVER_ARGS (that is what the package ships), so it still gets the setup page.
+    // ★ Deliberately generous about what counts. Being wrong in this direction leaves an owner
+    //   configuring by hand as they always have; being wrong the other way takes a working
+    //   receiver off the air.
+    if (!hadConfigFile) {
+        g_runtimeConfig.configured =
+            !o.adminPass.empty() || !o.pin.empty() || !o.rxName.empty() ||
+            o.lockFreq > 0 || o.users > 1 || o.sessionLimitMin > 0 || o.lockRate > 0;
+        if (g_runtimeConfig.configured)
+            std::fprintf(stderr, "VibeServer: no %s yet — running from the command line as before. "
+                                 "Settings you save in the browser will create it.\n",
+                         g_configPath.c_str());
+    }
+
+    std::signal(SIGINT,  onSignal);
+    std::signal(SIGTERM, onSignal);
+    // A client vanishing mid-write must not kill the daemon.
+    std::signal(SIGPIPE, SIG_IGN);
+
+    using vibe::LocalSdrShim;
+
+    // ── Server-side policy, ALL of it before start() (the shim reads these once). ────────────
+    // This is the whole point of the harness: these are the levers the operator gets, and the
+    // ones Jr has been asking the server to honour with nothing on the other end.
+    LocalSdrShim::setServeOnLan(true);          // bind 0.0.0.0, not loopback
+    LocalSdrShim::setVibeServerPort(o.port);    // 0 = auto-scan
+    LocalSdrShim::setVibeServerAuth(o.pin);     // empty = open; loopback is always exempt
+    // ★ ...and this radio's own, which opens THIS radio only. Either is accepted; see vsAuthOk.
+    LocalSdrShim::setVibeServerRadioAuth(o.radioPin);
+    LocalSdrShim::setVibeServerLimits(o.maxBw, o.maxFps);
+    LocalSdrShim::setVibeServerLockedRate(o.lockRate);
+    LocalSdrShim::setVibeServerRateLock(o.rateLock);
+    LocalSdrShim::setVibeServerDabRateBoost(o.dabRateBoost);
+    LocalSdrShim::setVibeServerRawIq(o.rawIq, o.rawIqMax, o.rawIqLanMaxHz);
+    LocalSdrShim::setVibeServerNbWide(o.nbWide);
+    LocalSdrShim::setVibeServerBlockedModes(o.blockedModes);
+
+    // ── Channel method: decided ONCE, here, and never again while the process runs ──────────
+    // Stuart, 2026-08-02: "never switch methods live, it is in the setup". Switching mid-stream
+    // would swap filter state under a running demodulator — the same discontinuity that leaves
+    // RDS half-dead after an idle resume.
+    // ★★★ SEVERAL LISTENERS NO LONGER IMPLIES SHARED CHANNELS. The channelizer hands each listener
+    //     their own slice of one captured band, which is the right answer for a LOCKED receiver
+    //     and is meaningless on an unlocked one: there, everybody is on the SAME dial and the
+    //     hardware really retunes, so there is one channel and no slicing to do. Deriving it from
+    //     the user count alone refused the FM-DX arrangement two lines below, with a message
+    //     telling the owner to lock a centre they deliberately left free (Stuart, 2026-08-20).
+    //  ★ An explicit --channels still wins, as it always did.
+    bool shared = o.channels.empty() ? (o.users > 1 && o.lockFreq > 0.0)
+                                     : (o.channels == "shared");
+    if (!o.channels.empty() && o.channels != "shared" && o.channels != "direct") {
+        std::fprintf(stderr, "VibeServer: --channels must be 'direct' or 'shared'\n");
+        return 2;
+    }
+    // ★★★ Shared channels are slices of ONE FFT of ONE captured band. If a listener can move the
+    // hardware centre, that band moves under everybody and the slices stop meaning anything — so
+    // this is a precondition, not a preference. Refused loudly rather than quietly downgraded: an
+    // operator who asked for a multi-user receiver should not discover at showtime that it built
+    // a single-user one.
+    if (shared && o.lockFreq <= 0.0) {
+        std::fprintf(stderr,
+            "VibeServer: a shared receiver needs a locked centre — add --lock-freq HZ\n"
+            "            (e.g. --lock-freq 6500000 --rate 8000000 covers 2.5-10.5 MHz)\n");
+        return 2;
+    }
+    if (o.lockFreq > 0.0) {
+        LocalSdrShim::setVibeServerLockedCentre(o.lockFreq);
+        o.freq = o.lockFreq;              // the locked centre IS the capture centre
+        std::printf("VibeServer: centre LOCKED at %.3f MHz — listeners tune inside %.3f-%.3f MHz\n",
+                    o.lockFreq / 1e6, (o.lockFreq - o.rate / 2) / 1e6, (o.lockFreq + o.rate / 2) / 1e6);
+    }
+    LocalSdrShim::setVibeServerSharedChannels(shared);
+    LocalSdrShim::setVibeServerZoomSpectrum(o.zoomSpectrum);
+    LocalSdrShim::setVibeServerIdleGrace(o.idleGrace);
+    LocalSdrShim::setVibeServerRfNotch(o.rfNotch);
+    // ★ The front end as the owner last left it. Applied after the start-up AGC sequence — see
+    //   the kick's final step, which is the only point where it will not be immediately undone.
+    LocalSdrShim::setVibeServerSavedFrontEnd(g_runtimeConfig.lnaState, g_runtimeConfig.ifGr,
+                                             g_runtimeConfig.ifAgc);
+    LocalSdrShim::setVibeServerDabNotch(o.dabNotch);
+    /* ★★ AFTER the two starting states, deliberately: rfNotch/dabNotch above are where the filters
+     *  START, and auto takes them over from the first retune onward. Setting auto first would read
+     *  as if the starting states were ignored, which they are not — they are what the radio comes
+     *  up with before anybody has tuned anywhere. */
+    LocalSdrShim::setVibeServerAutoNotch(o.autoNotch);
+    LocalSdrShim::setVibeServerUserNotch(o.userNotch);
+    /* ★ The aerial, before the radio is asked for anything: setRspAntenna remembers the choice
+     *  even with no radio open yet, and applyDesiredDsp re-states it on every device. The MAP is
+     *  set after it, so an automatic rule wins over a stale fixed choice at the first tick. */
+    if (!o.antennaPort.empty()) LocalSdrShim::instance().setRspAntenna(o.antennaPort);
+    LocalSdrShim::instance().setRspAntennaMap(o.antennaMap);
+    LocalSdrShim::instance().setAntennaLocked(o.antennaPortLocked);
+    if (o.rspHdr)     LocalSdrShim::instance().setRspHdr(true);
+    if (o.rspAmNotch) LocalSdrShim::instance().setRspAmNotch(true);
+    if (o.rspExtRef)  LocalSdrShim::instance().setRspExtRef(true);
+    LocalSdrShim::setVibeServerDabAgc(o.dabAgcOverride, o.dabAgcTarget);
+    LocalSdrShim::setVibeServerRfAgc(o.rfAgc);
+    LocalSdrShim::setVibeServerRspDabDecim(o.rspDabDecim);
+    LocalSdrShim::setVibeServerRfAgcStart(o.rfAgcStart);
+    /* ★ The owner's AGC target, applied at start-up. -999 means they never chose one, so the
+     *  radio keeps SDRplay's own working point rather than us inventing a value. */
+    if (o.agcSet > -100) LocalSdrShim::instance().setIfAgcSetPoint(o.agcSet);
+    LocalSdrShim::setVibeServerAgcSetLock(o.agcSetLock);
+    // ★ SAY WHAT THE FRONT END WILL DO. These are set once at startup and a listener cannot
+    //   change them on a locked receiver, so if the operator's intent and the radio disagree
+    //   there is otherwise NOTHING on screen or in the log to reveal it — which is exactly the
+    //   position the notches were in (2026-08-03).
+    std::printf("VibeServer: front end — RF notch %s, DAB notch %s, idle grace %.0fs\n",
+                o.rfNotch ? "ON" : "off", o.dabNotch ? "ON" : "off", o.idleGrace);
+    /* ★ SAY WHAT THE FRONT END WILL DO — the same reasoning as the line above, which exists
+     *   because an operator's intent and the radio disagreeing is otherwise invisible. Auto notch
+     *   OVERRIDES those starting states from the first retune, so not saying so would make the
+     *   line above a half-truth. */
+    if (o.autoNotch)
+        std::fprintf(stderr, "VibeServer: automatic notch filtering is ON — the RF and DAB notches "
+                             "follow the tuned frequency, and the states above are only where they "
+                             "start.%s\n", o.userNotch ? "" : " Listeners may not change them.");
+    else if (!o.userNotch)
+        std::fprintf(stderr, "VibeServer: the notch filters are reserved to the operator.\n");
+    // ★ --users is now the real listener cap, not just the channel-method hint.
+    LocalSdrShim::setVibeServerMaxUsers(o.users);
+
+    // ── ★★★ THE CONFIG API ────────────────────────────────────────────────────────────────
+    // The daemon owns persistence; the shim owns the HTTP surface. Registering these is what
+    // turns GET/POST /vibeserver/config from 501 into a working endpoint — and the browser setup
+    // page is a CLIENT of it, so the app becomes a second client later with no work here.
+    LocalSdrShim::setConfigured(g_runtimeConfig.configured);
+    // ★ Where a NEW session starts. Falls back to the startup frequency when the owner has not
+    //   set a separate landing one, so "where new listeners start" always means something.
+    LocalSdrShim::setVibeServerLanding(
+        g_runtimeConfig.landingFreq > 0 ? g_runtimeConfig.landingFreq : g_runtimeConfig.freq,
+        g_runtimeConfig.demodMode);
+    // ★★ Only an owner-chosen landing outranks the remembered dial after a start (the shim's RULE 0);
+    //    the startup-frequency fallback above does not, so a DAB receiver with no landing set still
+    //    comes back on the multiplex it was left on.
+    LocalSdrShim::setVibeServerLandingExplicit(g_runtimeConfig.landingFreq > 0);
+    // ★ And the multiplex it was left on, so a DAB receiver comes back as a DAB receiver rather
+    //   than on the DAB frequency in the default mode — see setVibeServerDabChannel.
+    LocalSdrShim::setVibeServerDabChannel(g_runtimeConfig.dabChannel, uint32_t(std::max(0, g_runtimeConfig.dabSid)));
+    // ★★★ AND A DAB STATION AS THE LANDING, when the owner chose one. The config readers have already
+    //     cleared it if "dab" is blocked (dropBlockedDabLanding); the shim refuses it again at the
+    //     moment of landing if the radio cannot do DAB. See the precedence note in the accept path.
+    LocalSdrShim::setVibeServerLandingDab(g_runtimeConfig.landingDabChannel,
+                                          uint32_t(std::max(0, g_runtimeConfig.landingDabSid)));
+
+    // ── ★★★ mDNS: ADVERTISE THE NAME THE OWNER CHOSE ────────────────────────────────────────
+    // This was STORED and never acted on — main.cpp never called startMdns at all, so the Linux
+    // daemon has never advertised itself. `vibeserver.local` appearing to work on the Pi was the
+    // OS's own avahi publishing the machine's HOSTNAME; the name set in the setup page did
+    // nothing (Stuart, 2026-08-05: "the mdns address doesnt appear to be working, direct IP is").
+    // ★★ A setting that is saved, echoed back and never acted on is worse than one that is
+    //    missing — the page tells the owner it worked.
+    // ★ Gated on `configured`, so an unconfigured server is never discoverable: that is what
+    //   keeps the app from meeting a server it has no setup flow for.
+    // ★★★ NEVER ADVERTISE WITHOUT A NAME THE OWNER CHOSE. mdnsLabel("") falls back to
+    //     "vibeserver", so an unnamed server claims `vibeserver.local` — and EVERY unnamed server
+    //     on the network claims the SAME one. Worse than two of ours clashing: a Raspberry Pi
+    //     whose hostname is "VibeServer" already publishes that name through avahi, so an unnamed
+    //     instance elsewhere on the LAN silently steals the address people use to reach the real
+    //     receiver. Seen live on 2026-08-05 — a test server on a laptop took vibeserver.local
+    //     away from the Pi and SSH to it started failing.
+    //     ★ The friendly name is set in the browser during setup, which is exactly when a server
+    //       becomes worth finding — so "no name yet" and "not ready to advertise" are one state.
+    const std::string wantName = g_runtimeConfig.mdnsName.empty()
+                               ? g_runtimeConfig.name : g_runtimeConfig.mdnsName;
+    // ★★★ ONE FUNCTION TURNS THE CONFIG INTO THE LISTING'S WISHES, and it is called from BOTH
+    //     startup and every save. Two copies of this mapping is how a switch ends up working on
+    //     one path and not the other — which is exactly what happened on Android, where flipping
+    //     temporary on an already-listed server worked and setting it up from scratch did not.
+    //  ★★ Only the FRONT DOOR lists. On a multi-radio machine the radios are separate processes
+    //     behind one address; if each listed itself the directory would carry three entries all
+    //     claiming the same door. A single-radio server IS its own front door, so it still lists.
+    //  ★ The share length is sent as a CHANGE only when the owner has just made one; a renewal
+    //    sends -1 so it can never nudge a temporary share into the future one ping at a time.
+    g_applyDirectory = [](const vsconfig::ServerConfig& srv, bool ownerChanged) {
+        g_locFollow.store(srv.locFollow);     // ★ the owner's "update as I move about" tick, live on save
+        if (!g_amFrontDoor.load() && srv.radios.size() > 1) return;
+        // ★★ POCKET: ONE TUNNEL, THE DOOR'S. A one-radio machine lists from the radio process as
+        //    well, which is a second cloudflared (~30 MB — Stuart's Pi 2 runs two). On a 512 MB box
+        //    the door's listing is the one that matters, and only the door hears the internet gate.
+        if (vibepocket::enabled() && !g_amFrontDoor.load()) return;
+        vibedir::Settings d;
+        d.listed  = srv.configured && srv.dirList;
+        d.name    = srv.dirName.empty() ? srv.name : srv.dirName;
+        d.locator = srv.locator;
+        // ★★ MOVING: the listing's pin is the nearest town's square (or a region's), never home's or ours.
+        if (srv.locFollow) { bool ch; const auto mv = vsmoveloc::current(ch); if (mv.valid) d.locator = mv.grid; }
+        // ★ The port the DOOR bound, not the one the radio-selection left in `o.port`.
+        d.port    = g_dirPort;
+        d.publicUrl = srv.dirPublicUrl;
+        d.shareForSec = ownerChanged ? srv.dirShareSec : -1;
+        vibedir::apply(d);
+    };
+    vibedir::setStateDir(vsDataDir());
+    vsmoveloc::setDir(vsDataDir());
+    // ★★★ NOT CALLED HERE. `o.port` is not the door's port at this point in main() — the door
+    //     binds later and startFrontDoor() RETURNS what it got — and advertising the wrong port
+    //     is a mistake this file has already made once, loudly, with mDNS: it advertised a RADIO's
+    //     port as the front door's, which WORKS well enough to look healthy while being the one
+    //     port an owner cannot forward. A directory listing pointed at the wrong port would be the
+    //     same bug with a public audience. So the listing is deferred to where the port is real.
+
+    /* ★★★ A PORTABLE PUBLISHES ONE NAME, THROUGH AVAHI (Stuart, 2026-10-25: "realistically the only .local address open
+     *  after setup should be the one the user sets"). avahi already answers for the box's hostname, on IPv4 and IPv6 and
+     *  every interface; our responder answers IPv4 only and would be a second responder (the same label from two is a
+     *  conflict avahi "solves" by renaming). So on a Portable the advertising process — the front door, or the only
+     *  process in Simple mode — hands the name to the root service (vibepocket::writeMdnsName) and runs NO responder;
+     *  the root service makes it the hostname and publishes the _vibesdr._tcp service beside it. "" = nothing to publish. */
+    const bool pocketBox = vibepocket::enabled();
+    if (pocketBox && !(vsconfig::needsFrontDoor(g_serverConfig) && o.radioGiven)) {
+        // ★ The MACHINE's "set up" too: the name is the owner's only once the owner has finished setup.
+        const bool adv = g_serverConfig.configured && g_runtimeConfig.configured && g_runtimeConfig.mdnsAdvertise
+                         && !wantName.empty();
+        const std::string label = adv ? vsconfig::mdnsLabel(wantName) : std::string();
+        std::string perr;
+        // ★ The front door's port is not known yet (it binds later and writes pocket-port): 0 = "the door's". Simple mode: ours.
+        const int mport = vsconfig::needsFrontDoor(g_serverConfig) ? 0 : o.port;
+        if (!vibepocket::writeMdnsName(label, mport, !o.pin.empty(), perr))
+            std::fprintf(stderr, "VibeServer: pocket — could not hand the mDNS name to the root service (%s)\n", perr.c_str());
+        else if (!label.empty())
+            std::printf("VibeServer: pocket — %s.local is published by the box (avahi), with _vibesdr._tcp\n", label.c_str());
+    }
+    if (!pocketBox && g_runtimeConfig.configured && g_runtimeConfig.mdnsAdvertise && !wantName.empty()) {
+        const std::string label = vsconfig::mdnsLabel(wantName);
+        const std::string ip = primaryIpv4();
+        // ★★ NO ADDRESS YET IS STARTED ANYWAY (the pocket box boots before its Wi-Fi joins): the responder waits for
+        //    one and announces then (mdns_responder.cpp loop). Refusing here left the box unlisted for good.
+        if (ip.empty() && !label.empty())
+            std::printf("VibeServer: no network address yet — %s.local will be announced as soon as there is one\n",
+                        label.c_str());
+        if (!label.empty()) {
+            // ★★★ PUBLISH THE SERVICE, NOT JUST THE NAME. This called startMdns(), which answers
+            //     HOSTNAME queries only — so `vibeserver.local` resolved while the Pi never
+            //     appeared in the app's, the watch's or any client's Discovered list. Every Linux
+            //     VibeServer has been undiscoverable since the daemon shipped (Stuart,
+            //     2026-08-12: "the Pi is not advertising over MDNS either"). On Android NsdManager
+            //     publishes the service and on the Mac it is NetService; Linux had neither, and
+            //     nothing in the logs said so — an A record answering correctly looks like mDNS
+            //     working.
+            // ★★ ONLY THE PROCESS A CLIENT SHOULD CONNECT TO ADVERTISES. With a front door that is
+            //    the DOOR — one instance name, on the one port an owner forwards, with the picker
+            //    behind it. The radios behind it must stay quiet: they share this binary and this
+            //    code path, so three radios would publish three records under the SAME instance
+            //    name and resolvers would take whichever landed first.
+            const bool behindDoor = vsconfig::needsFrontDoor(g_serverConfig) && o.radioGiven;
+            const bool isDoor      = vsconfig::needsFrontDoor(g_serverConfig) && !o.radioGiven;
+            // ★★★ THE DOOR MUST ADVERTISE ITS OWN PORT, AND `o.port` IS NOT IT. With no --radio,
+            //     the radio-selection above falls through to "the first enabled radio" and sets
+            //     `o.port = portForRadio(...)` — so the front door, which BINDS
+            //     g_serverConfig.port, carried the FIRST RADIO's port in `o.port`. It advertised
+            //     48001: clients discovered the RTL directly and the door — the landing page, the
+            //     picker, the one port an owner forwards — was never announced at all (Stuart,
+            //     2026-08-13: "only for port 48001 so the RTL-SDR only not the front door").
+            //     ★★ It advertised something that WORKS, which is why it looked healthy: you get a
+            //        receiver, just not the way in. A wrong port here cannot fail loudly.
+            const int advPort = isDoor ? g_serverConfig.port : o.port;
+            // ★★★ THE DOOR'S PORT IS NOT KNOWN YET, HERE. startFrontDoor() RETURNS the port it
+            //     actually bound — `g_serverConfig.port` is 0 when the owner has not pinned one,
+            //     meaning "assign one" — and it does not run until several hundred lines below
+            //     this. So the door advertised port 0, and a servicePort of 0 means HOSTNAME ONLY:
+            //     the service vanished from the network entirely, having merely been wrong before
+            //     (Stuart, 2026-08-13: "mdns is no longer responding since you moved it from the
+            //     radio port to the landing screen port"). Fixing the port took the advert away.
+            //     ★★ So the door's advert is DEFERRED to the moment it has a real port. A radio
+            //        knows its own port here and still advertises immediately.
+            if (isDoor && advPort <= 0) {
+                g_mdnsPendingLabel = label;
+                g_mdnsPendingIp    = ip;
+                g_mdnsPendingPin   = !o.pin.empty();
+                std::printf("VibeServer: %s.local will advertise once the front door has a port\n",
+                            label.c_str());
+            } else if (behindDoor) {
+                LocalSdrShim::startMdns(label, ip);      // name only — the door does the rest
+                std::printf("VibeServer: %s.local resolves here; the front door advertises the service\n",
+                            label.c_str());
+            } else {
+                LocalSdrShim::startMdnsService(label, ip, advPort, !o.pin.empty());
+                std::printf("VibeServer: advertising as %s.local (%s) and _vibesdr._tcp on %d%s\n",
+                            label.c_str(), ip.c_str(), advPort, isDoor ? " (front door)" : "");
+            }
+        } else {
+            std::fprintf(stderr, "VibeServer: cannot advertise on mDNS — no name set\n");
+        }
+    }
+    /* ★★★ THE BENCHMARK, WIRED (Stuart, 2026-09-19). What this box can actually carry, measured on the box —
+     *  Lite runs it at first setup and switches red features off; the full versions offer it in setup as advice.
+     *  ★★ THE RADIO GOES OFF THE AIR FOR THE RUN. Measuring while capturing would measure the two fighting for
+     *     the cores and give every row a number nobody can act on — and the listener's audio would break anyway.
+     *     So: refuse while anyone is listening (unless the owner forces it), stop the radio, measure, save, and
+     *     then restart the process so the radio comes back exactly as it started rather than half-reconstructed
+     *     here. The reply goes out FIRST; the restart follows a moment later, as the settings save does.
+     *  ★ The result is saved beside the config, so the admin page can show it without re-running. */
+    LocalSdrShim::setBenchmarkHandlers(
+        [](bool force, std::string& err) -> std::string {
+            /* ★★★ START IT AND ANSWER AT ONCE — NEVER MEASURE ON THE HTTP THREAD (2026-09-20). Two separate
+             *  faults, one cause:
+             *   1. `shim.stop()` closes the client sockets and JOINS the per-listener and radio threads. This
+             *      request is served ON one of the server's own connection threads, so stopping from here made
+             *      it wait for itself: the whole server wedged and answered nothing until it was restarted.
+             *      The repo's own "shim gets stuck" note in stopLocked() is the same shape.
+             *   2. Even without that, a reply held for two minutes cannot cross a Cloudflare tunnel — the origin
+             *      timeout returns an HTML error page at ~100 s, which is what the setup page choked on.
+             *  So: validate here, hand the work to a thread of its own, and report progress separately. The page
+             *  follows vibe::benchProgressJson() and picks the result up when it is saved. */
+            auto& p = vibe::benchProgress();
+            if (p.running.load()) { err = "a benchmark is already running"; return ""; }
+            auto& shim = LocalSdrShim::instance();
+            const int listeners = shim.listenerCount();
+            if (listeners > 0 && !force) {
+                err = std::to_string(listeners) + (listeners == 1 ? " listener is" : " listeners are")
+                    + " connected — the radio goes off the air for the measurement";
+                return "";
+            }
+            // ★ Claimed HERE, before the thread starts, so a second press cannot slip past the check above.
+            p.running.store(true);
+            p.step.store(0); p.steps.store(0);
+            { std::lock_guard<std::mutex> lk(p.m); p.label = "starting"; }
+            std::thread([] {
+                /* ★★★ RELEASE THE RADIO, DO NOT STOP THE SERVER (2026-09-20). shim.stop() takes the HTTP server
+                 *  down with it, so the page had nothing left to ask for progress — it went silent for the whole
+                 *  run and then the process restarted. releaseRadio() is built for exactly this: it quiesces the
+                 *  source and stops the DSP while the HTTP server, admin page and config stay up, and
+                 *  reacquireRadio() takes it back. No restart, so nobody has to wait for the server to come home.
+                 *  ★ What stops is anything needing IQ — that is the honest cost of measuring, and it is why this
+                 *    refuses to run while somebody is listening. */
+                auto& shim = LocalSdrShim::instance();
+                const bool held = shim.isRunning() && !shim.radioIsReleased();
+                const bool released = held && shim.releaseRadio();
+                const std::string clip = vibe::ensureDabClip(vsBenchDir());
+                const std::string j = vibe::runBenchmark(nullptr, 6.0, -2,
+                                                         [&] { return vibe::runDabRows(clip, 6.0); });
+                vsBenchSave(j);
+                if (released) {
+                    /* ★★★ GIVE THE DEVICE TIME TO LET GO, AND KEEP ASKING. An immediate reacquire lost the race
+                     *  with libusb releasing the interface — `usb_claim_interface error -6` (BUSY), and the
+                     *  server then sat there SERVING WITH NO RADIO, which is the worst of both worlds: up,
+                     *  listed, and deaf. Measured on the Pi 2, 2026-09-20.
+                     *  ★★ And if it still will not come back, RESTART rather than stay deaf: systemd (or the
+                     *     self-exec) rebuilds the radio from the saved configuration, which is proven. */
+                    std::string err;
+                    bool back = false;
+                    for (int i = 0; i < 10 && !back; ++i) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(i == 0 ? 500 : 2000));
+                        back = shim.reacquireRadio(err);
+                    }
+                    if (!back) {
+                        std::fprintf(stderr, "VibeServer: the radio did not come back after the benchmark (%s) — "
+                                             "restarting to rebuild it\n", err.c_str());
+                        vibe::benchProgress().running.store(false);
+                        std::this_thread::sleep_for(std::chrono::seconds(2));
+                        if (haveServiceManager()) { std::fflush(nullptr); _exit(0); }
+                        reapRadios();
+                        const std::string me = selfExePath();
+                        if (!me.empty()) execv(me.c_str(), g_argv);
+                        execvp(g_argv[0], g_argv);
+                        _exit(0);
+                    }
+                }
+                vibe::benchProgress().running.store(false);
+            }).detach();
+            return "{\"started\":true}";
+        },
+        []() -> std::string { return vsBenchLoad(); });
+
+    LocalSdrShim::setConfigHandlers(
+        []() -> std::string {
+            // ★★ THE WHOLE MACHINE, with THIS radio's live values folded in. The page needs every
+            //    radio to draw its tabs, but it must also show what the radio in front of you is
+            //    ACTUALLY running — those differ the moment anyone passes a flag, and a settings
+            //    page showing the file while the radio obeys something else is a page that lies.
+            /* ★★★ FROM THE FILE AS IT IS NOW, NOT THIS PROCESS'S COPY FROM START-UP (Stuart, 2026-10-17, the Pi 2:
+             *  the setup page said "Full · 20 fps" on a radio capped at 5 and running at 5). Every process — the
+             *  front door and each radio — keeps its own g_serverConfig and refreshes it only on ITS OWN saves.
+             *  The cap was saved through the radio process at 13:40; the front door had read the file at 13:33,
+             *  so it went on handing the page the old 20 — and a Save from that page would have sent the 20
+             *  straight back. The save paths already re-read the file before merging (see below); the read did
+             *  not. The file is the one shared truth, so read it; this process's copy is the fallback only when
+             *  there is no file (flags-only start) or it will not parse. */
+            vsconfig::ServerConfig out;
+            { std::string e; if (g_configPath.empty() || !vsconfig::loadServer(g_configPath, out, e)) out = g_serverConfig; }
+            for (auto& r : out.radios) {
+                if (r.serial.empty() || r.serial != g_myRadioSerial) continue;
+                const auto& c = g_runtimeConfig;
+                r.mode = c.mode; r.freq = c.freq; r.rate = c.rate;
+                r.lockFreq = c.lockFreq; r.lockRate = c.lockRate;
+                r.gain = c.gain; r.lnaState = c.lnaState; r.ifGr = c.ifGr; r.ifAgc = c.ifAgc;
+                r.demodMode = c.demodMode; r.landingFreq = c.landingFreq;
+                r.landingDabChannel = c.landingDabChannel; r.landingDabSid = c.landingDabSid;
+                r.landingDabService = c.landingDabService;
+                r.users = c.users; r.maxBw = c.maxBw; r.maxFps = c.maxFps; r.fftRate = c.fftRate;
+                r.uncompressed = c.uncompressed;
+                r.releaseWhenIdle = c.releaseWhenIdle;
+                r.idleGrace = c.idleGrace;
+                r.rfNotch = c.rfNotch; r.dabNotch = c.dabNotch; r.zoomSpectrum = c.zoomSpectrum;
+                r.autoNotch = c.autoNotch; r.userNotch = c.userNotch;
+                r.dabAgcOverride = c.dabAgcOverride; r.dabAgcTarget = c.dabAgcTarget; r.rfAgc = c.rfAgc; r.rspDabDecim = c.rspDabDecim;
+                r.rfAgcStart = c.rfAgcStart;
+                r.agcSet = c.agcSet; r.agcSetLock = c.agcSetLock;
+                break;
+            }
+            /* ★★ AND WHERE THE LISTING ENDED UP. vibedir::statusJson() was written for the setup
+             *  page and never read by anything, so the desktop owner ticked "List this server
+             *  publicly" and was told nothing — while the phone shows "accessible from
+             *  <slug>.vibeserver.vibesdr.net" straight away (Stuart, 2026-09-15: "we are missing
+             *  the friendly name return like we have on Android"). Folded into the config the page
+             *  already fetches; the page reads it back on load and on a poll. */
+            std::string j = vsconfig::toJson(out);
+            // ★ The JSON ends "}\n", so j.back() was never '}' and dirStatus NEVER reached the setup page
+            //   (found 2026-09-28). Splice before the LAST brace, wherever the trailing whitespace is.
+            if (const auto at = j.rfind('}'); at != std::string::npos) j.insert(at, ",\"dirStatus\":" + vibedir::statusJson());
+            /* ★★ THE BAND III BLOCK NAMES, FROM THE TABLE THE RECEIVER TUNES — for the DAB landing
+             *  station's block selector, whose stored value is an INDEX into that table. Sent here as
+             *  well as in /vibeserver/hardware so a radio that is not running (no hardware answer)
+             *  still offers the same list, in the same order, rather than a copy in the page. */
+            {
+                std::string b = ",\"dabBlocks\":[";
+                for (size_t i = 0; i < vibedab::kBandIIICount; ++i)
+                    b += std::string(i ? "," : "") + "\"" + vibedab::kBandIII[i].name + "\"";
+                b += "]";
+                // ★ The LAST brace, not the last byte: toJson ends the object with a newline.
+                const size_t close = j.rfind('}');
+                if (close != std::string::npos) j.insert(close, b);
+            }
+            return j;
+        },
+        [](const std::string& json, std::string& err) -> bool {
+            // ★★★ RE-READ BEFORE WRITING, ALWAYS. There are now several writers: this process,
+            //     every OTHER radio's process (each persists its own gain when an admin changes
+            //     it), and the TUI. Writing back a copy loaded at startup would silently revert
+            //     whatever another radio had saved in the meantime — the same read-modify-write
+            //     race the TUI already learned about, multiplied by the number of radios.
+            vsconfig::ServerConfig next;
+            std::string ignored;
+            if (!vsconfig::loadServer(g_configPath, next, ignored)) next = g_serverConfig;
+            if (!vsconfig::fromJson(json, next, err)) return false;
+            /* ★★★ A BLANK NAME MEANS "THE NAME IT HAD BEFORE ANYBODY CHANGED IT". The radio's
+             *  `label` is what listeners see, and until now it could only be changed by editing
+             *  config.json by hand (Kiko did, 2026-09-27). The setup page now edits it, and clearing
+             *  the box must not leave a radio called nothing: it is refilled from the device's OWN
+             *  current name, exactly as first detection names it. That also cures the other half of
+             *  Kiko's report — the label was cached at first detection, so renaming the dongle's
+             *  EEPROM never reached listeners; clearing the name now picks the new one up.
+             *  ★ Display only: nothing here touches the hardware.
+             *  ★ Enumerates ONLY when a label actually came back blank, so an ordinary save never
+             *    walks the USB bus under a running radio. */
+            {
+                bool anyBlank = false;
+                for (const auto& r : next.radios)
+                    if (r.label.find_first_not_of(" \t") == std::string::npos) { anyBlank = true; break; }
+                if (anyBlank) {
+                    const auto found = vibe::detectRadios();
+                    for (auto& r : next.radios) {
+                        if (r.label.find_first_not_of(" \t") != std::string::npos) continue;
+                        r.label.clear();
+                        for (const auto& d : found)
+                            if (d.driver == r.driver && !r.serial.empty() && d.serial == r.serial) {
+                                r.label = d.name; break;
+                            }
+                        // ★ Not attached right now: fall back to what every reader already falls back
+                        //   to (`r.label.empty() ? r.driver : r.label`), stated rather than left blank.
+                        if (r.label.empty()) r.label = r.driver;
+                    }
+                }
+            }
+
+            // ★★ A RESTART IS ASKED FOR, NOT ASSUMED. The setup page saves a tab at a time — and a
+            //    tab save that bounced every listener off the OTHER radios would make the page
+            //    unusable. "Save and reboot server" sends restart=1; per-tab saves do not, and the
+            //    page says the change applies on the next restart.
+            bool wantRestart = json.find("\"restart\":true") != std::string::npos
+                            || json.find("\"restart\": true") != std::string::npos;
+            if (wantRestart) next.configured = true;
+            /* ★★★ THE POCKET BOX MAY NOT FINISH SETUP WITHOUT ITS OWN SECURED HOTSPOT. Setup is what
+             *  ends the OPEN "VibeServer" hotspot's reason to exist — and with no fallback hotspot
+             *  saved, a box out of range of every network would have nowhere to go but back to an
+             *  open one, now serving a configured receiver to anyone nearby. Refused HERE, not only
+             *  in the page, because the rule belongs to the box (the same "enforce at the save"
+             *  rule as the PIN collision). Only when the root service has SAID there is none: a
+             *  missing state file must never block a save. */
+            if (wantRestart && vibepocket::enabled()) {
+                const auto ps = vibepocket::readState();
+                // ★★ Not on a box with NO Wi-Fi (a Pi 2 on Ethernet, 2026-10-13): there is no hotspot to set, and
+                //    demanding one would leave it unable ever to finish setup.
+                if (ps.present && ps.hasWifi && !ps.apSet) {
+                    err = "set this box's own hotspot name and password first (the Wi-Fi card) — "
+                          "it is where the box goes when none of your networks is in range";
+                    return false;
+                }
+            }
+
+            if (!vsconfig::saveServer(g_configPath, next, err)) return false;
+            g_serverConfig = next;
+            // ★★ THE LISTING FOLLOWS THE SAVE. Without this the switch wrote the file and changed
+            //    nothing until a restart — the same trap the gain settings fell into above, and
+            //    an owner turning public listing OFF would have stayed listed for as long as the
+            //    server kept running.
+            if (g_applyDirectory) g_applyDirectory(next, true);
+
+            // Keep this process's own view in step, so the page does not show stale values back.
+            for (const auto& r : next.radios)
+                if (!r.serial.empty() && r.serial == g_myRadioSerial) {
+                    g_runtimeConfig = vsconfig::effectiveFor(next, r);
+                    // ★★★ AND APPLY THE ONES THAT PROTECT THE RADIO, NOW. These were set ONCE, in
+                    //     main(), so saving them wrote the file and changed nothing until a
+                    //     restart — an owner set the RTL to return to 8.7 dB, came back a few
+                    //     times, and found it still sitting at 15.7 where the last listener left
+                    //     it (Stuart, 2026-08-13). The setting was saved correctly and was simply
+                    //     never told to anybody.
+                    // ★★ These three in particular CANNOT wait for a restart: they exist to stop a
+                    //    listener overloading the front end, and "next restart" on an unattended
+                    //    receiver can be weeks. A per-tab save deliberately does not bounce
+                    //    listeners, which makes applying live the only way they take effect at all.
+                    // ★ Everything else here still needs a restart, and the page still says so —
+                    //   sample rate and ports cannot change under a running capture.
+                    LocalSdrShim::setGainLimits(g_runtimeConfig.gainLimits);
+                    // ★ The aerials, live (2026-10-09): the external switch, the per-band aerial list and the lock.
+                    applyAntennaSwitch(r.antennaSwitch);
+                    LocalSdrShim::instance().setRspAntennaMap(g_runtimeConfig.antennaMap);
+                    LocalSdrShim::instance().setAntennaLocked(g_runtimeConfig.antennaPortLocked);
+                    // ★ In the same breath as the gain ceilings, for the same reason: both are
+                    //   the owner's per-band rules and a path that applies one without the
+                    //   other enforces half of what the setup screen shows.
+                    LocalSdrShim::setIfBwLimits(g_runtimeConfig.ifBwLimits);
+                    // ★ The lock and its two companions ride with the ceilings — they are the same
+                    //   setting read a different way, so they must land in the same breath or a
+                    //   live save leaves the server enforcing half of what the page shows.
+                    LocalSdrShim::setGainLock(g_runtimeConfig.gainLock);
+                    LocalSdrShim::setGainLocks(g_runtimeConfig.gainLocks);
+                    LocalSdrShim::setIfGrFloors(g_runtimeConfig.ifGrLimits);
+                    LocalSdrShim::setGainSplits(g_runtimeConfig.gainSplits);
+                    LocalSdrShim::setGainCurves(g_runtimeConfig.gainCurves);
+                    LocalSdrShim::setVibeServerRateLock(g_runtimeConfig.rateLock);
+                    LocalSdrShim::setRestGain(g_runtimeConfig.restGain);
+                    // ★ Both, together: the AGC raises the ceiling to the tuner's maximum, so it
+                    //   must be applied where the gain settings are, not somewhere that could run
+                    //   before the radio exists (which is exactly how it failed on Android).
+                    LocalSdrShim::instance().setVibeAgcRtl(g_runtimeConfig.rtlAgc || g_runtimeConfig.agcLock == 1);
+                    LocalSdrShim::instance().setTunerBwAuto(g_runtimeConfig.tunerBwAuto);
+                    LocalSdrShim::setAgcLock(g_runtimeConfig.agcLock == 1);
+                    LocalSdrShim::setVibeServerTuneLimits(
+                        g_runtimeConfig.mode == vsconfig::Mode::LockedRange ? "" : g_runtimeConfig.allowRanges,
+                        g_runtimeConfig.mode == vsconfig::Mode::LockedRange ? "" : g_runtimeConfig.blockRanges);
+                    // ★★ WHERE THE NEXT LISTENER STARTS — live, because it is read only at a new
+                    //    session, so there is nobody to disturb, and an owner who sets a DAB landing
+                    //    station should not have to restart to see it. (A save that blocks DAB has
+                    //    already had its landing cleared by the config reader — dropBlockedDabLanding.)
+                    LocalSdrShim::setVibeServerLanding(
+                        g_runtimeConfig.landingFreq > 0 ? g_runtimeConfig.landingFreq : g_runtimeConfig.freq,
+                        g_runtimeConfig.demodMode);
+                    LocalSdrShim::setVibeServerLandingExplicit(g_runtimeConfig.landingFreq > 0);
+                    LocalSdrShim::setVibeServerLandingDab(g_runtimeConfig.landingDabChannel,
+                                                          uint32_t(std::max(0, g_runtimeConfig.landingDabSid)));
+                    std::printf("VibeServer: gain limits/rest gain/AGC lock applied live "
+                                "(rest=%d, agcLock=%d)\n", g_runtimeConfig.restGain,
+                                g_runtimeConfig.agcLock);
+                    break;
+                }
+            if (next.configured) LocalSdrShim::setConfigured(true);
+            // ★★★ LET THE ANSWER GET OUT FIRST. Restarting is requested from inside the HTTP
+            //     handler, and the main loop can act on it before the reply has finished crossing
+            //     the network — on a self-restart (no systemd) execv() replaces the process and
+            //     drops every socket instantly. The save SUCCEEDS and the browser sees a dead
+            //     connection, so the page reports "Could not reach the server" about a change it
+            //     just made. It works from curl on the machine itself and fails for the same
+            //     server over Tailscale, which is the shape of a flush race, not a logic error
+            //     (tgcfabian, 2026-08-09).
+            // ★ A deadline rather than a sleep: the handler must return promptly so the response is
+            //   written at all, and the main loop simply waits until this moment to act.
+            if (wantRestart) {
+                g_restartNotBefore.store(nowMonoSecs() + 1.5);
+                g_restartRequested.store(true);
+            }
+            return true;
+        });
+
+    // ── ★★★ RADIOS THAT HAVE GONE, RADIOS THAT HAVE ARRIVED (Stuart, 2026-10-04) ───────────────
+    // The setup page asks on load and on "Check again" — ON DEMAND ONLY. Never a timer, never a
+    // hotplug loop: repeated USB probing has disturbed running radios before, and the owner looking
+    // at the page is the only moment the answer is wanted.
+    //
+    // ★★★ THE NOTICES, AND WHO GETS WHICH:
+    //   • "missing" (alarm, tab highlighted) — PROVABLY absent from the bus, released or not; or NOT
+    //     set to be released and the bus cannot tell unplugged from held — nothing else should be
+    //     holding it, so it is unplugged or it has failed.
+    //       variant "absent" = provably not on the bus; "failed" = on the bus or unknowable, and
+    //       not opening — the page adds "or the radio may have failed".
+    //   • "soft" (notice, no highlight) — set to be released when idle AND the bus cannot say
+    //     whether it is unplugged or lent. Another program may well have it.
+    //   • "inuse" — KNOWN to be held elsewhere (named on the bus, would not open). Never called
+    //     unplugged (Stuart's hard rule). Release ON: a plain line, it is on loan. Release OFF: a
+    //     problem to fix — something else took it, and VibeServer cannot serve it.
+    // ★ A radio whose process is running has no status file at all, released or not — so a radio
+    //   lent out while VibeServer stays up never appears here in the first place.
+    LocalSdrShim::setSdrChangeHandlers(
+        []() -> std::string {
+#if defined(__APPLE__)
+            /* ★★ ON A MAC THE APP'S OWN WINDOW MANAGES THE RADIOS (Stuart, 2026-10-04: "the mac is a gui so
+             *  this isnt really needed for that"). Its rescan + Start already adds them, and its writeConfig
+             *  re-adds any attached radio a browser Remove took out — two managers would fight. Only the
+             *  display order stays, which the app does not offer. */
+            return "{\"managedByApp\":true}";
+#endif
+            vsconfig::ServerConfig srv; std::string err;
+            if (!vsconfig::loadServer(g_configPath, srv, err)) srv = g_serverConfig;
+            const auto detected = vibe::detectRadios();
+            const int rspListed = rspListedIn(detected);   // ★ straight after the enumeration it describes
+            const auto bus = vibe::usbBusCounts();
+            auto label = [](const vsconfig::RadioConfig& r) { return r.label.empty() ? r.driver : r.label; };
+
+            std::string missing, paused, found;
+            auto add = [](std::string& list, const std::string& item) { list += (list.empty() ? "" : ",") + item; };
+            std::vector<std::string> absentSerials;   // ★ the ONLY radios a Replace may point at
+            for (size_t i : vsconfig::displayOrder(srv)) {
+                const auto& r = srv.radios[i];
+                if (r.serial.empty()) continue;
+                const std::string head = "{\"serial\":\"" + jsonEscape(r.serial) + "\",\"driver\":\""
+                                       + jsonEscape(r.driver) + "\",\"label\":\"" + jsonEscape(label(r)) + "\""
+                                       + ",\"release\":" + (r.releaseWhenIdle ? "true" : "false");
+                if (!r.enabled) {
+                    const auto p = radioPresence(srv, r, detected, bus);
+                    if (p == vibe::Presence::Absent) absentSerials.push_back(r.serial);
+                    add(paused, head + ",\"presence\":\"" + vibe::presenceName(p) + "\"}");
+                    continue;
+                }
+                if (!r.configured) continue;              // not served: no process, nothing to miss
+                const RadioStatus st = radioStatusRead(r.serial);
+                if (!st.present) continue;                // its process opened the radio: all well
+                vibe::Presence p;
+                if (st.state == "busy") {
+                    // ★ KNOWN another program's (its process proved it from the bus) — while fresh.
+                    if (!radioStatusInUseFresh(st)) continue;
+                    p = vibe::Presence::Busy;
+                } else {
+                    p = radioPresence(srv, r, detected, bus);
+                    if (p == vibe::Presence::Attached) {
+                        if (st.state == "notfound") continue; // back on the bus; its process takes it next
+                        // ★ Named but would not open: another program's only if the bus proves it.
+                        p = radioKnownInUse(srv, r, bus, false) ? vibe::Presence::Busy
+                                                                : vibe::Presence::Uncertain;
+                    } else if (p == vibe::Presence::Uncertain && radioKnownInUse(srv, r, bus, false, rspListed)) {
+                        p = vibe::Presence::Busy;
+                    }
+                }
+                /* ★★★ KNOWN TO BE IN SOMEONE ELSE'S HANDS → "inuse", whatever the release setting.
+                 *  An owner experimenting over SSH can leave another app running that grabs the dongle
+                 *  at boot before VibeServer does (Stuart, 2026-10-04) — they need telling. With
+                 *  release OFF it is worded as a problem to fix; with release ON it is a plain line. */
+                std::string notice;
+                if (p == vibe::Presence::Busy)          notice = "inuse";
+                else if (p == vibe::Presence::Absent)   notice = "missing";
+                else if (!r.releaseWhenIdle)            notice = "missing";   // nothing else should have it
+                else                                    notice = "soft";      // released + cannot tell
+                if (p == vibe::Presence::Absent) absentSerials.push_back(r.serial);
+                add(missing, head + ",\"presence\":\"" + vibe::presenceName(p) + "\",\"notice\":\"" + notice
+                           + "\",\"variant\":\"" + (p == vibe::Presence::Absent ? "absent" : "failed")
+                           + "\",\"since\":" + std::to_string(st.since)
+                           + ",\"detail\":\"" + jsonEscape(st.detail) + "\"}");
+            }
+            // ── New radios: attached, named, and not in the config ───────────────────────────
+            for (size_t k = 0; k < detected.size(); k++) {
+                const auto& d = detected[k];
+                if (d.serial.empty()) continue;           // cannot be identified, so cannot be adopted
+                int same = 0; bool firstOfSerial = true;
+                for (size_t m = 0; m < detected.size(); m++)
+                    if (detected[m].serial == d.serial) { same++; if (m < k) firstOfSerial = false; }
+                if (!firstOfSerial) continue;
+                // ★★ RTL EEPROM COLLISIONS: two dongles answering to one serial cannot both be
+                //    adopted, and guessing which settings belong to which is how a locked range
+                //    lands on the wrong receiver. Say so; the page points at "Change this dongle's
+                //    serial" rather than offering ADD or REPLACE.
+                const bool collides = same > 1;
+                bool known = false;
+                for (const auto& r : srv.radios) if (r.serial == d.serial) { known = true; break; }
+                if (known && !collides) continue;
+                std::string repl;
+                if (!collides)
+                    for (size_t i : vsconfig::displayOrder(srv)) {
+                        const auto& r = srv.radios[i];
+                        if (r.driver != d.driver) continue;
+                        if (std::find(absentSerials.begin(), absentSerials.end(), r.serial) == absentSerials.end()) continue;
+                        add(repl, "{\"serial\":\"" + jsonEscape(r.serial) + "\",\"label\":\"" + jsonEscape(label(r))
+                                  + "\",\"paused\":" + (r.enabled ? "false" : "true") + "}");
+                    }
+                add(found, "{\"serial\":\"" + jsonEscape(d.serial) + "\",\"driver\":\"" + jsonEscape(d.driver)
+                           + "\",\"name\":\"" + jsonEscape(d.name) + "\",\"collides\":" + (collides ? "true" : "false")
+                           + ",\"replace\":[" + repl + "]}");
+            }
+            return "{\"busOk\":" + std::string(bus.ok ? "true" : "false")
+                 + ",\"missing\":[" + missing + "],\"paused\":[" + paused + "],\"found\":[" + found + "]}";
+        },
+        [](const std::string& body, int& status) -> std::string {
+            auto field = [&](const char* key) {
+                const std::string k = std::string("\"") + key + "\"";
+                size_t a = body.find(k);
+                if (a == std::string::npos) return std::string();
+                a = body.find(':', a + k.size());
+                if (a == std::string::npos) return std::string();
+                a = body.find('"', a);
+                if (a == std::string::npos) return std::string();
+                const size_t b = body.find('"', a + 1);
+                return b == std::string::npos ? std::string() : body.substr(a + 1, b - a - 1);
+            };
+            auto fail = [&](int code, const std::string& why) {
+                status = code;
+                return "{\"error\":\"" + jsonEscape(why) + "\"}";
+            };
+            const std::string action = field("action");
+            const std::string serial = field("serial");
+            const std::string newSerial = field("newSerial");
+#if defined(__APPLE__)
+            if (action != "order") return fail(409, "radios on a Mac are added and removed in the VibeServer app");
+#endif
+
+            // ★★★ RE-READ BEFORE WRITING — the same rule as the config save: other radio processes
+            //     persist into this file, and a copy from startup would revert what they wrote.
+            vsconfig::ServerConfig next; std::string err;
+            if (!vsconfig::loadServer(g_configPath, next, err)) next = g_serverConfig;
+
+            if (action == "order") {
+                // ★ Display only: /vibeserver/radios re-reads the file on every request, so the new
+                //   order is live at once — no restart, nobody dropped.
+                std::vector<std::string> serials;
+                const size_t a = body.find("\"order\"");
+                const size_t lb = a == std::string::npos ? a : body.find('[', a);
+                const size_t rb = lb == std::string::npos ? lb : body.find(']', lb);
+                if (rb == std::string::npos) return fail(400, "no order given");
+                const std::string arr = body.substr(lb + 1, rb - lb - 1);
+                for (size_t p = arr.find('"'); p != std::string::npos; ) {
+                    const size_t q = arr.find('"', p + 1);
+                    if (q == std::string::npos) break;
+                    serials.push_back(arr.substr(p + 1, q - p - 1));
+                    p = arr.find('"', q + 1);
+                }
+                if (serials.size() > 64) return fail(400, "too many radios");
+                if (!vsconfig::setDisplayOrder(next, serials, err)) return fail(400, err);
+                if (!vsconfig::saveServer(g_configPath, next, err)) return fail(400, err);
+                g_serverConfig = next;
+                return "{\"ok\":true,\"restart\":false}";
+            }
+
+            if (!vsconfig::validSerial(serial)) return fail(400, "that is not a usable serial");
+            std::string newDriver, newLabel;
+            const vsconfig::RadioConfig* target = nullptr;
+            for (const auto& r : next.radios) if (r.serial == serial) { target = &r; break; }
+            const bool wasServed = target && target->enabled && target->configured;
+
+            if (action == "add" || action == "replace") {
+                // ★★ THE NEW RADIO MUST BE ON THE BUS NOW, and its driver and name come from the
+                //    driver — never from the request. One enumeration, on demand, as the page asked.
+                const std::string want = action == "add" ? serial : newSerial;
+                if (!vsconfig::validSerial(want)) return fail(400, "the new radio's serial is not usable");
+                const auto detected = vibe::detectRadios();
+                int same = 0;
+                for (const auto& d : detected)
+                    if (d.serial == want) { same++; newDriver = d.driver; newLabel = d.name; }
+                if (same == 0) return fail(409, "that radio is not attached any more — check again");
+                if (same > 1)
+                    return fail(409, "two radios answer to serial " + want + " — give one a new serial first "
+                                     "(Change this dongle's serial)");
+                if (action == "replace") {
+                    if (!target) return fail(400, "no radio with that serial is set up here");
+                    // ★★★ NEVER RE-POINT A RADIO THAT MIGHT ONLY BE ON LOAN. Re-checked here, not
+                    //     trusted from the page: only a radio PROVABLY absent from the bus may have
+                    //     its settings handed to new hardware.
+                    if (radioPresence(next, *target, detected, vibe::usbBusCounts()) != vibe::Presence::Absent)
+                        return fail(409, "'" + (target->label.empty() ? target->driver : target->label)
+                                         + "' may still be attached (or in use by another program), so it "
+                                           "cannot be replaced — remove or pause it instead");
+                }
+            }
+            if (!vsconfig::applySdrChange(next, action, serial, newSerial, newDriver, newLabel, err))
+                return fail(400, err);
+            if (!vsconfig::saveServer(g_configPath, next, err)) return fail(400, err);
+            g_serverConfig = next;
+            // ★ The old serial's record means nothing once the entry is gone, paused or re-pointed.
+            if (action == "remove" || action == "pause" || action == "replace") radioStatusClear(serial);
+            if (g_applyDirectory) g_applyDirectory(next, true);
+
+            // ★★ THE SAME RESTART THE SETUP PAGE'S "APPLY AND RESTART" USES — and only when the set
+            //    of served radios actually changed. Adding a radio does not (it is not configured
+            //    yet), and removing or resuming one nobody serves bounces every listener for nothing.
+            bool restart = false;
+            if (action == "remove" || action == "pause") restart = wasServed;
+            else if (action == "replace") restart = wasServed;
+            else if (action == "resume") restart = target != nullptr && target->configured;
+            if (restart) {
+                g_restartNotBefore.store(nowMonoSecs() + 1.5);
+                g_restartRequested.store(true);
+            }
+            return std::string("{\"ok\":true,\"restart\":") + (restart ? "true" : "false") + "}";
+        });
+
+    // ── ★★★ THE POCKET VIBESERVER (2026-10-10) ──────────────────────────────────────────────────
+    // A Pi with its own hotspot, set up from an iPhone — no terminal, so no TUI. Registered only on
+    // the FRONT DOOR of a box carrying the image's marker; on every other install this is skipped and
+    // the shim has no handler, so none of /vibeserver/pocket/* or the captive portal exists.
+    // See pocket.h and docs/POCKET-VIBESERVER-PI3A.md.
+    if (!o.radioGiven && vibepocket::enabled()) {
+        LocalSdrShim::setPocketHttpHandler([](const LocalSdrShim::PocketHttpRequest& in,
+                                              LocalSdrShim::PocketHttpReply& out) -> bool {
+            vibepocket::Req rq;
+            rq.method = in.method; rq.path = in.path; rq.host = in.host; rq.peer = in.peer;
+            rq.body = in.body; rq.viaTunnel = in.viaTunnel; rq.adminOk = in.adminOk;
+            vibepocket::Hooks h;
+            // ★ FROM THE FILE, each time: the TUI, the setup page and the claim all write it, and a
+            //   copy held here would answer "not set up" to a box that has just been set up.
+            h.configured = [] { vsconfig::ServerConfig c; std::string e;
+                                return vsconfig::loadServer(g_configPath, c, e) && c.configured; };
+            h.adminSet   = [] { vsconfig::ServerConfig c; std::string e;
+                                return vsconfig::loadServer(g_configPath, c, e) && !c.adminPass.empty(); };
+            h.port       = [] { return g_pocketPort.load(); };
+            h.hostname   = [] { char b[256] = {0}; ::gethostname(b, sizeof b - 1); return std::string(b); };
+            h.serverName = [] { return g_serverConfig.name; };
+            /* ★★★ THE FIRST-RUN PASSWORD — what the TUI's step 2 (and optional step 3) does, from the
+             *  browser. Read-modify-write like every other writer of this file; `configured` stays
+             *  false, because — exactly as after the TUI — the BROWSER finishes setup. Applied live, so
+             *  the page signs in with it on the very next request, with no restart. */
+            h.claim = [](const std::string& pass, const std::string& pin, std::string& err) {
+                vsconfig::ServerConfig next; std::string ignored;
+                if (!vsconfig::loadServer(g_configPath, next, ignored)) next = g_serverConfig;
+                if (!next.adminPass.empty()) { err = "an admin password is already set"; return false; }
+                next.adminPass = pass;
+                next.pin = pin;
+                next.fullMode = true;                              // ★ a headless box is always Full
+                next.sharing = vsconfig::Sharing::Public;
+                if (!vsconfig::saveServer(g_configPath, next, err)) return false;
+                g_serverConfig = next;
+                LocalSdrShim::setVibeServerAdminSecret(pass);
+                LocalSdrShim::setVibeServerAuth(pin);
+                std::printf("VibeServer: pocket first run — admin password set from the browser%s\n",
+                            pin.empty() ? "" : ", with a server PIN");
+                return true;
+            };
+            vibepocket::Reply rp;
+            if (!vibepocket::handle(rq, rp, h)) return false;
+            out.code = rp.code; out.status = rp.status; out.contentType = rp.contentType;
+            out.location = rp.location; out.body = rp.body;
+            return true;
+        });
+        std::printf("VibeServer: pocket image — hotspot and captive portal routes enabled\n");
+        // ★★ NO TUNNEL UNTIL THE POCKET SERVICE SAYS THERE IS INTERNET. A box that boots into its own
+        //    hotspot must not spend its first minutes spawning cloudflared at a network with no way out.
+        vibedir::setInternet(false);
+    }
+
+    // ── Which radios this machine offers ────────────────────────────────────────────────────
+    // ★★ ANSWERED FROM THE FILE, re-read each time, because the OTHER radios are separate
+    //    processes and this one cannot see their live state. What it can state truthfully is what
+    //    the owner configured and which port each answers on — enough for the landing page to
+    //    offer them, and honest about being a directory rather than a status board.
+    /* ★★★ WHICH RADIOS DOES THIS PIN OPEN? Only this process can answer: each radio runs
+     *  separately and knows just its own PIN, while the front door holds the whole config.
+     *  ★★ ONE PROOF, TESTED AGAINST EVERY KEY. The listener types a single code and we work out
+     *     what it fits — the master opens every radio, a radio's own opens that radio. That is
+     *     what lets a club hand a member exactly the radios they are licensed for without asking
+     *     them which one they meant.
+     *  ★★ THE ANSWER IS IDS, NEVER WHICH KEY FITTED, and a wrong PIN returns the same empty list
+     *     as a PIN for a radio that does not exist — otherwise this becomes an oracle for probing
+     *     what a machine is hiding.
+     *  ★ Radios with no PIN are NOT listed here: they need no unlocking, the list already shows
+     *    them as open, and naming them would tell a stranger which are which. */
+    LocalSdrShim::setUnlockHandler([](const std::string& nonce, const std::string& token,
+                                      bool isAdmin) -> std::string {
+        vsconfig::ServerConfig srv; std::string err;
+        if (!vsconfig::loadServer(g_configPath, srv, err)) srv = g_serverConfig;
+        /* ★ The admin password opens every radio, so it sweeps the list exactly as the master PIN
+         *  does — "no point being admin if you cannot access the radios" (Stuart, 2026-09-23). */
+        const bool master = isAdmin || LocalSdrShim::verifyPinProof(srv.pin, nonce, token);
+        std::string j = "{\"radios\":[";
+        bool first = true;
+        for (const auto& r : srv.radios) {
+            if (!r.enabled || !r.configured) continue;
+            const bool mine = master || (!r.pin.empty()
+                                         && LocalSdrShim::verifyPinProof(r.pin, nonce, token));
+            if (!mine) continue;
+            // ★ A radio with no PIN of its own is already open; only the master's sweep includes it.
+            if (!master && r.pin.empty()) continue;
+            if (!first) j += ',';
+            first = false;
+            j += "\"" + jsonEscape(vsconfig::radioId(r.serial)) + "\"";
+        }
+        j += "]}";
+        return j;
+    });
+
+    LocalSdrShim::setRadiosHandler([]() -> std::string {
+        vsconfig::ServerConfig srv; std::string err;
+        if (!vsconfig::loadServer(g_configPath, srv, err)) srv = g_serverConfig;
+        const int primary = vsconfig::primaryRadio(srv);
+        // ★★ SAY WHAT THIS PROCESS IS. The page draws itself differently on the front door: there
+        //    is no radio here, so START has nothing to start and a listener count is not ours to
+        //    report. Without this the page offered both and then failed with "enter a server
+        //    address" (Stuart, 2026-08-08: "why is there a start button?").
+        // ★★ THE OWNER'S STANDING MESSAGE TRAVELS WITH THE DIRECTORY, because the directory is
+        //    what the landing screen renders. Machine-level, beside the machine's name — the
+        //    radios array below carries the per-radio aerial.
+        // ★ Sent only when set: absent means "show nothing", and almost every server will send
+        //   nothing. See ServerConfig::landingMessage for why this is NOT the transient notice.
+        std::string j = std::string("{\"frontDoor\":")
+                      + (g_amFrontDoor.load() ? "true" : "false")
+                      + ",\"proto\":" + std::to_string(LocalSdrShim::protoNumber())
+                      + ",\"minProto\":" + std::to_string(LocalSdrShim::minProtoNumber())
+                      + ",\"name\":\"" + jsonEscape(srv.name) + "\"";
+        if (!srv.landingMessage.empty())
+            j += ",\"landingMessage\":\"" + jsonEscape(srv.landingMessage) + "\"";
+        // ★★★ RE-CHECKED HERE, not trusted from the config. safeLinkUrl() already ran when the
+        //     file was read, but this is the point where the value becomes an href in somebody
+        //     else's browser — and "validate at both ends" means the render side checks too,
+        //     however sure the load side was.
+        if (const std::string u = vsconfig::safeLinkUrl(srv.landingLinkUrl); !u.empty()) {
+            j += ",\"landingLinkUrl\":\"" + jsonEscape(u) + "\"";
+            if (!srv.landingLinkLabel.empty())
+                j += ",\"landingLinkLabel\":\"" + jsonEscape(srv.landingLinkLabel) + "\"";
+        }
+        j += ",\"radios\":[";
+        bool first = true;
+        /* ★★ IN THE OWNER'S DISPLAY ORDER (RadioConfig::order), stable, array order when unset. Every
+         *  reader of this list — the landing cards, the directory, the app's picker — keeps the order
+         *  it is given, so this one sort is what puts them all in the order the owner dragged.
+         *  ★★★ `i` is still the ARRAY index, and portForRadio(srv, i) / primary below still read the
+         *      array: reordering the cards must never move a radio's port. */
+        for (size_t i : vsconfig::displayOrder(srv)) {
+            const auto& r = srv.radios[i];
+            if (!r.enabled || !r.configured) continue;   // ★ both gates, same as the supervisor
+            /* ★★★ THE LOWEST CLIENT PROTOCOL WITH CONTROLS FOR THIS RADIO (BRIEF-v11 §7) — set
+             *     from the DRIVER here, never listed in an app, so new hardware needs no app
+             *     change to be handled right. Every driver shipping today is drivable by the
+             *     10.3.1 app (proto 0); a driver whose controls only a newer app has gets a
+             *     higher number here, and: a V11 app greys it out ("Unsupported SDR — update
+             *     VibeSDR"), a legacy requester (proto 0) is simply not told about it. */
+            const int minProto = 0;   // rtlsdr, sdrplay, airspyhf, hackrf — all in the locked core
+            if (minProto > LocalSdrShim::radiosRequestProto()) continue;
+            if (!first) j += ",";
+            first = false;
+            // ★★ THE ID IS WHAT LINKS USE. The serial stays in the JSON because the setup page
+            //    matches its own radios against this list by it, but it no longer reaches a URL —
+            //    which is where it was visible to everyone: address bar, history, bookmarks, and
+            //    any link a listener passed on (Stuart, 2026-08-09).
+            j += "{\"id\":\"" + jsonEscape(vsconfig::radioId(r.serial)) + "\"";
+            j += ",\"minProto\":" + std::to_string(minProto);
+            /* ★★★ IS THIS RADIO BEHIND A PIN OF ITS OWN? The list is what a listener sees before
+             *  choosing, so it must say which radios they can actually walk into — a locked one is
+             *  drawn greyed rather than hidden, so the machine tells the truth about what it has
+             *  and a member who holds the right PIN knows there is something to unlock.
+             *  ★★ THE PIN ITSELF NEVER APPEARS HERE, only whether there is one. This endpoint is
+             *     open by design (a listener choosing between receivers has not authenticated yet),
+             *     so anything on it is public.
+             *  ★★★ NOT "locked" — THAT NAME IS TAKEN, by this very object, for a radio whose
+             *     CENTRE the owner has pinned (Mode::LockedRange, further down). Two keys of the
+             *     same name in one JSON object is not an error anywhere: the second simply wins,
+             *     so a PIN flag called `locked` would have been silently overwritten by the tuning
+             *     mode and the directory would have read one as the other. */
+            j += ",\"pinLocked\":" + std::string(r.pin.empty() ? "false" : "true");
+            /* ★★★ IN USE BY ANOTHER APP ON THIS SERVER — only when KNOWN (its process proved it from
+             *  the USB bus and the record is fresh). The landing cards, the directory and the app's
+             *  picker then show it as unavailable instead of a radio that "is not responding" or,
+             *  worse, FREE. Absent = unknown, never "free" — and nothing about WHO has it. */
+            if (radioStatusInUseFresh(radioStatusRead(r.serial))) j += ",\"inUseElsewhere\":true";
+            j += ",\"serial\":\"" + jsonEscape(r.serial) + "\"";
+            // ★ PUBLIC listing — the landing page renders this, so the serial comes out of the
+            //   name. The setup and admin pages read the config API instead and keep the full one.
+            j += ",\"label\":\"" + jsonEscape(vsconfig::publicLabel(r.label.empty() ? r.driver : r.label)) + "\"";
+            j += ",\"driver\":\"" + jsonEscape(r.driver) + "\"";
+            // ★ The aerial, per radio — what the listener is actually working with. Omitted when
+            //   unset so an unconfigured radio renders exactly as it does today.
+            if (!r.antenna.empty())
+                j += ",\"antenna\":\"" + jsonEscape(r.antenna) + "\"";
+            // ★ Which picture to draw beside it. A key, so an older client that does not know
+            //   this one simply draws its default.
+            if (!r.antennaIcon.empty())
+                j += ",\"antennaIcon\":\"" + jsonEscape(r.antennaIcon) + "\"";
+            // ★ The aerial's ranges and filters, for the landing cards and the directory — the owner's
+            //   text, parsed by the clients. Omitted when unset (2026-10-06).
+            if (!r.antennaRanges.empty())
+                j += ",\"antennaRanges\":\"" + jsonEscape(r.antennaRanges) + "\"";
+            if (!r.antennaFilters.empty())
+                j += ",\"antennaFilters\":\"" + jsonEscape(r.antennaFilters) + "\"";
+            j += ",\"port\":" + std::to_string(vsconfig::portForRadio(srv, i));
+            // ★★★ WHAT THIS RADIO CAN HEAR, AND WHETHER THE OWNER HAS NARROWED IT. The directory
+            //     published only the frequency it happens to be parked on, which makes three very
+            //     different receivers look interchangeable — a dongle that reaches 1.7 GHz and an
+            //     HF+ that stops at 31 MHz both showed one number (Stuart, 2026-08-09).
+            // ★★ TWO SETS, DELIBERATELY. `coverage` is the hardware's own reach and `allowed` is
+            //    what the owner permits within it. A listener who cannot tune somewhere deserves to
+            //    know WHICH wall they hit: "this radio cannot hear it" and "the operator does not
+            //    allow it" are different facts, and reporting the second as the first tells someone
+            //    the hardware is broken when it is policy.
+            // ★ A locked window counts as a restriction even with no lists set — it is the most
+            //   restrictive thing an owner can do.
+            {
+                const vibebands::Ranges cov = vibebands::driverCoverage(r.driver);
+                const vibebands::Ranges perm =
+                    vibebands::permitted(cov, r.allowRanges, r.blockRanges);
+                // ★★★ A LOCKED WINDOW IS NOT A "RESTRICTION" TO ANNOUNCE — IT IS THE COVERAGE.
+                //     A shared receiver IS its window: saying "1 kHz – 2000 MHz, restrictions in
+                //     place" about a radio fixed to 2.8–10.8 MHz is technically true and useless.
+                //     State the window and be done (Stuart, 2026-08-09). `locked` plus the centre
+                //     and span already carry it, so the client can say it plainly.
+                // ★ This flag is for the other case: a radio that can roam, whose owner has allowed
+                //   or blocked specific bands. That is where a listener needs the detail.
+                const bool restricted = !r.allowRanges.empty() || !r.blockRanges.empty();
+                if (!cov.empty())  j += ",\"coverage\":" + vibebands::toJson(cov);
+                if (!perm.empty()) j += ",\"allowed\":"  + vibebands::toJson(perm);
+                // ★★★ AND NAME THEM WHERE THEY HAVE NAMES. A restricted radio was publishing the
+                //     HARDWARE's reach — "1 kHz – 31 MHz, 60 MHz – 260 MHz · RESTRICTIONS IN
+                //     PLACE" — which describes a receiver nobody can use as advertised. What a
+                //     visitor wants is the two words that say what it is FOR: "AM (medium wave)
+                //     broadcast, FM broadcast" (Stuart, 2026-08-20).
+                //  ★ Server-side because the BAND PLAN is server-side, and it is region-aware:
+                //    medium wave ends at 1606.5 kHz here and 1705 in the Americas.
+                if (restricted && !perm.empty()) {
+                    const std::string labels =
+                        vibebands::labelsJson(perm, vibebands::defaultRegion());
+                    if (labels != "[]") j += ",\"allowedNames\":" + labels;
+                }
+                j += std::string(",\"restricted\":") + (restricted ? "true" : "false");
+                if (!r.allowRanges.empty())
+                    j += ",\"allowList\":\"" + jsonEscape(r.allowRanges) + "\"";
+                if (!r.blockRanges.empty())
+                    j += ",\"blockList\":\"" + jsonEscape(r.blockRanges) + "\"";
+            }
+            j += ",\"primary\":" + std::string((int)i == primary ? "true" : "false");
+            j += ",\"users\":" + std::to_string(r.users);
+            j += ",\"mine\":" + std::string(r.serial == g_myRadioSerial ? "true" : "false");
+            // What the listener actually wants to know: where it is pointed.
+            const double centre = r.lockFreq > 0 ? r.lockFreq : r.freq;
+            j += ",\"centreHz\":" + std::to_string((long long)centre);
+            j += ",\"spanHz\":" + std::to_string((long long)(r.lockRate > 0 ? r.lockRate : r.rate));
+            j += ",\"mode\":\"" + jsonEscape(r.demodMode) + "\"";
+            j += ",\"locked\":" + std::string(r.mode == vsconfig::Mode::LockedRange ? "true" : "false");
+            j += "}";
+        }
+        return j + "]}";
+    });
+
+    // ── Space weather ───────────────────────────────────────────────────────────────────────
+    // ★ One request an hour on a detached thread, and the handler only ever READS the cache — so
+    //   a page load never waits on NOAA and a network outage costs freshness, not the page.
+    LocalSdrShim::setSolarHandler([]() -> std::string {
+        const auto s = vssolar::current();
+        if (!s.valid()) return "";
+        // ★ Daylight AT THE RECEIVER decides which column applies, and the receiver's longitude is
+        //   the only thing that can answer that — a UTC hour would be right for one meridian only.
+        //   Rough local solar time is plenty: we are choosing between "day" and "night", not
+        //   computing a sunrise.
+        // ★★★ THE REAL SUN, AND THE LOCATOR IF THAT IS ALL WE HAVE. lat/lon are optional on the
+        //     setup page and were EMPTY on the very server this was written for — but the locator
+        //     was filled in, and a locator IS a position. Deriving one from the other is what
+        //     makes the setting the owner actually filled in do the work (Stuart, 2026-08-06).
+        //     ★ And the day/night test is now sun-above-horizon rather than a 07:00-19:00 window,
+        //       which was wrong by hours: at 52°N in August the sun is up at 04:30, so the server
+        //       reported NIGHT through a summer morning and predicted 80m "Excellent" on a band
+        //       that was plainly a daytime Fair.
+        double lat = 0, lon = 0;
+        bool havePos = false;
+        try {
+            if (!g_runtimeConfig.lat.empty() && !g_runtimeConfig.lon.empty()) {
+                lat = std::stod(g_runtimeConfig.lat);
+                lon = std::stod(g_runtimeConfig.lon);
+                havePos = true;
+            }
+        } catch (...) { havePos = false; }
+        if (!havePos && !g_runtimeConfig.locator.empty())
+            havePos = vssolar::gridToLatLon(g_runtimeConfig.locator, lat, lon);
+        const std::time_t t = std::time(nullptr);
+        // ★ With no position at all, fall back to Greenwich rather than refusing: a day/night
+        //   verdict that is right for most of Europe beats no conditions panel at all, and the
+        //   owner can fix it by filling in one field.
+        const bool day = vssolar::sunUp(havePos ? lat : 51.5, havePos ? lon : 0.0, t);
+
+        char head[256];
+        snprintf(head, sizeof head,
+                 "{\"sfi\":%.0f,\"kp\":%.1f,\"updated\":\"%s\",\"day\":%s,\"bands\":{",
+                 s.sfi, s.kp, s.updated.c_str(), day ? "true" : "false");
+        std::string j = head;
+        static const char* kBands[] = {"160m","80m","60m","40m","30m","20m","17m","15m","12m","10m"};
+        bool first = true;
+        for (const char* b : kBands) {
+            const std::string v = vssolar::bandVerdict(s, b, day);
+            if (v.empty()) continue;
+            if (!first) j += ",";
+            first = false;
+            j += "\"" + std::string(b) + "\":\"" + v + "\"";
+        }
+        return j + "}}";
+    });
+    {
+        std::thread([]{
+            std::this_thread::sleep_for(std::chrono::seconds(25));
+            for (;;) {
+                if (vssolar::needsRefresh()) {
+                    std::string e;
+                    if (!vssolar::fetch(e) && !e.empty())
+                        std::fprintf(stderr, "VibeServer: space weather unavailable — %s\n", e.c_str());
+                }
+                std::this_thread::sleep_for(std::chrono::minutes(15));
+            }
+        }).detach();
+    }
+
+    /* ★★ POCKET: "THE RADIO IS IN USE" (2026-10-10). The Own Wi-Fi hold (vibeserver-pocket) lasts while the radio is
+     *  used and ends after 30 quiet minutes — but the Wi-Fi service runs as root and knows nothing of listeners, and
+     *  the box's radios are separate processes. So every process touches one file while anyone is listening on it,
+     *  every 30 s. /run is RAM: no SD-card write. Pocket image only; nothing elsewhere. */
+    if (vibepocket::enabled() && ::access("/run/vibeserver", W_OK) == 0) {
+        // ★ Looked at every 2 s, written AT ONCE when the first listener arrives (the idle CPU governor waits on it —
+        //   vibeserver-pocket), then every 30 s while anyone stays.
+        std::thread([]{
+            int since = 30;
+            bool was = false;
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+                const bool on = LocalSdrShim::instance().listenerCount() > 0;
+                since += 2;
+                if (on && (!was || since >= 30)) {
+                    const int fd = ::open("/run/vibeserver/pocket-active", O_WRONLY | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644);
+                    if (fd >= 0) { ::futimens(fd, nullptr); ::close(fd); }
+                    since = 0;
+                }
+                was = on;
+            }
+        }).detach();
+    }
+
+    // ── EiBi ────────────────────────────────────────────────────────────────────────────────
+    // ★ Published from the cache at start-up so search works immediately, then refreshed in the
+    //   BACKGROUND: a receiver must not wait on eibispace.de to start serving listeners.
+    // ★★★ WRITE, THEN REMEMBER THAT IT IS NOT DONE YET. The dongle must be let go before it can
+    //     be written — this process has it open, and rtlsdr_open() from here would simply fail, so
+    //     the GUI would report "something else is using it" and the something else would be us.
+    //     Released with the same mechanism that shares an SDR with OpenWebRX, and taken back after.
+    // ★★ THE CONFIG FOLLOWS THE SERIAL, because a radio's identity in config.json IS its serial: a
+    //    rename would otherwise orphan every setting on that tab and the dongle would come back
+    //    looking like brand new hardware. Renamed in the same breath as the write that caused it,
+    //    and the pending marker keeps the OLD name working until the power cycle.
+    LocalSdrShim::setRtlSerialHandler([](const std::string& newSerial, std::string& msg) -> bool {
+        const std::string oldSerial = g_myRadioSerial;
+        const bool wasRunning = LocalSdrShim::instance().releaseRadio();
+
+        int index = -1;
+        const uint32_t n = rtlsdr_get_device_count();
+        for (uint32_t i = 0; i < n; ++i) {
+            char sn[256] = {0};
+            if (rtlsdr_get_device_usb_strings(i, nullptr, nullptr, sn) == 0
+                && (oldSerial.empty() || oldSerial == sn)) { index = (int)i; break; }
+        }
+        bool ok = false;
+        if (index < 0) msg = "could not find this dongle on the USB bus.";
+        else ok = rtlSerialWrite(index, newSerial, newSerial, /*verbose=*/false, msg);
+
+        if (ok) {
+            pendingSerialWrite(oldSerial, newSerial);
+            if (!oldSerial.empty() && oldSerial != newSerial) {
+                vsconfig::ServerConfig srv;
+                std::string err;
+                if (vsconfig::loadServer(g_configPath, srv, err)) {
+                    for (auto& r : srv.radios)
+                        if (r.serial == oldSerial) { r.serial = newSerial; break; }
+                    if (!vsconfig::saveServer(g_configPath, srv, err))
+                        msg += " (this radio's settings could not be renamed: " + err + ")";
+                    else
+                        msg += " Its settings have been moved to the new serial.";
+                }
+            }
+        }
+        if (wasRunning) {
+            std::string err;
+            if (!LocalSdrShim::instance().reacquireRadio(err))
+                msg += " The radio could not be restarted (" + err + ").";
+        }
+        return ok;
+    });
+
+    LocalSdrShim::setRtlSerialStatusHandler([]() -> std::string {
+        std::string oldS, newS;
+        const bool pending = pendingSerialRead(oldS, newS);
+        const auto bus = rtlSerialsOnBus();
+        // ★ TOOK = the new serial is on the bus and the old one is not. Checking only for the new
+        //   one would call it done on a machine where a SECOND dongle already had that serial.
+        bool hasNew = false, hasOld = false;
+        for (const auto& s : bus) { if (s == newS) hasNew = true; if (!oldS.empty() && s == oldS) hasOld = true; }
+        std::string j = "{\"pending\":" + std::string(pending ? "true" : "false");
+        if (pending) j += ",\"old\":\"" + oldS + "\",\"new\":\"" + newS + "\""
+                        + ",\"took\":" + std::string((hasNew && !hasOld) ? "true" : "false");
+        j += ",\"bus\":[";
+        for (size_t i = 0; i < bus.size(); ++i) j += (i ? ",\"" : "\"") + bus[i] + "\"";
+        j += "]}";
+        // ★ Cleared only once PROVEN, never on a timer: a marker that expires on its own would let
+        //   the reconciliation forget the old name while the dongle still answers to it.
+        if (pending && hasNew && !hasOld) pendingSerialClear();
+        return j;
+    });
+
+    // ★ RadioDNS station logos. Free and unlicensed to USE (radiodns.org) — but the DATA belongs
+    //   to each broadcaster and carries their terms; see briefs/BRIEF-radiodns-logos.md.
+    vsradiodns::setDir(vsDataDir());
+    {
+        /* ★ DAB transmitter names need to know where we are to say how far away they are. Exact
+         *  coordinates win; the locator (a 4 km square) is the fallback; nothing means codes and
+         *  names without distances. Same derivation the conditions panel uses. */
+        double la = 0, lo = 0; bool have = false;
+        try {
+            if (!g_runtimeConfig.lat.empty() && !g_runtimeConfig.lon.empty()) {
+                la = std::stod(g_runtimeConfig.lat); lo = std::stod(g_runtimeConfig.lon); have = true;
+            }
+        } catch (...) { have = false; }
+        if (!have && !g_runtimeConfig.locator.empty()) have = vssolar::gridToLatLon(g_runtimeConfig.locator, la, lo);
+        if (have) LocalSdrShim::setReceiverPosition(la, lo);
+        LocalSdrShim::loadDabTransmitterLists(vsDataDir());
+    }
+    LocalSdrShim::setStationLogoHandler([](const std::string& pi, const std::string& ecc,
+                                           double hz) -> std::string {
+        // ★★★ DERIVE THE ECC WHEN THE STATION DOES NOT SEND ONE, OR THIS FEATURE MOSTLY NEVER
+        //     RUNS. The ECC rides in RDS group 1A and many encoders never transmit it: on one
+        //     receiver, BBC Radio 1 (which does send 1A) got its real artwork while Heart on the
+        //     same aerial fell back to a generic favicon purely because its transmitter volunteers
+        //     no country. The app has derived it since 08-11; the browser never could, because the
+        //     country table lived only in the app's TypeScript — so this closes the gap for EVERY
+        //     client at once, which is the whole reason the lookup is server-side.
+        // ★★ From the RECEIVER's own country, and it is self-checking: eccForIso returns nothing
+        //    unless that country actually sits at this PI's country nibble, so a foreign station
+        //    is declined rather than mislabelled.
+        // ★ The receiver's country is a HINT, not a requirement — it is tried first and the rest
+        //   of the candidates follow. See logoForAuto: depending on it outright is what made this
+        //   silently do nothing on a server with no country configured.
+        return vsradiodns::logoForAuto(pi, ecc, hz, g_runtimeConfig.country);
+    });
+    /* ★★★ THE NAME FROM THE SAME LOOKUP — it was fetched and thrown away (2026-09-22). logoFor's
+     *  `nameOut` carries the broadcaster's own <mediumName> from SI.xml, and the bookmark learner
+     *  needs exactly that for a station whose PS marquees and can therefore never settle a name of
+     *  its own (Kiko's 94.5: "UMUARAMA" / "MASSA" rotating, logo resolving perfectly).
+     *  ★ Same ECC derivation as the logo handler above, for the same reason: most encoders never
+     *    send group 1A, so without it the lookup mostly would not run at all. */
+    LocalSdrShim::setStationNameHandler([](const std::string& pi, const std::string& ecc,
+                                           double hz) -> std::string {
+        std::string name;
+        vsradiodns::logoForAuto(pi, ecc, hz, g_runtimeConfig.country, &name);
+        return name;
+    });
+    LocalSdrShim::setLogoBytesFetcher([](const std::string& url) { return vsradiodns::fetchIsBinarySafe() ? vsradiodns::httpGetRaw(url) : std::string(); });
+    LocalSdrShim::setDabLogoHandler([](const std::string& ecc, const std::string& eid,
+                                       const std::string& sid, int scids) -> std::string {
+        // ★ DAB always transmits its ECC (FIG 0/9), so no derivation is needed here.
+        return vsradiodns::logoForDab(ecc, eid, sid, scids);
+    });
+    // ★ The admin page's "clear station logo cache" — see setLogoCacheClearHandler.
+    LocalSdrShim::setLogoCacheClearHandler([] { vsradiodns::clearCache(); });
+    // ★ The schedule goes to the shim's /stations list. A hook (not a call inside eibi.cpp) so the
+    //   EiBi test does not need the whole shim; set before the first load below.
+    vseibi::setPublisher([](const std::string& json) {
+        LocalSdrShim::instance().setStationsJson(json);
+    });
+    // ★ And the data dir BEFORE that first load — it was only set further down, so the start-up
+    //   load read /var/lib/vibeserver even where the cache lives elsewhere (the Mac).
+    vseibi::setDir(vsDataDir());
+    LocalSdrShim::setEibiHandler([](bool refresh, std::string& err, std::string& updated,
+                                    std::string& note) -> int {
+        int n = refresh ? vseibi::refresh(err) : 0;
+        if (!refresh || n == 0) { const int c = vseibi::loadFromCache(); if (c > n) n = c; }
+        updated = vseibi::status();
+        // ★★ "EiBi hasn't published the B26 (winter) schedule yet — using A26 until it appears."
+        //    In words, never as a curl error: it is the normal first days of a season.
+        note = vseibi::note();
+        return n;
+    });
+    {
+        const int n = vseibi::loadFromCache();
+        if (n > 0) std::printf("VibeServer: EiBi schedule — %d entries (cached %s)\n",
+                               n, vseibi::status().c_str());
+        else       std::printf("VibeServer: no EiBi schedule yet — download it from the setup page\n"
+                               "            so listeners can search by station name.\n");
+        // ★★ A DAILY REFRESH, DETACHED. Once a day matches the app, and a season roll-over is
+        //    picked up because the filename is derived from the date each time. Detached because
+        //    nothing here may ever block the radio: a hung download must cost a schedule, not a
+        //    receiver.
+        std::thread([]{
+            // ★★★ CHECK FIRST, THEN SLEEP — and decide from the CACHE'S AGE, never from uptime.
+            //     Sleeping 24 h before the first attempt meant the timer restarted whenever the
+            //     server did, and saving anything on the setup page restarts the server: a
+            //     receiver its owner adjusts every few days would have refreshed NEVER while
+            //     looking like it refreshed daily.
+            //     ★ A short delay before the first go, so start-up is not competing with the
+            //       radio coming up for the network.
+            std::this_thread::sleep_for(std::chrono::seconds(20));
+            for (;;) {
+                if (vseibi::needsRefresh()) {
+                    std::string e;
+                    const int n2 = vseibi::refresh(e);
+                    if (n2 > 0) {
+                        const std::string nt = vseibi::note();
+                        if (nt.empty()) std::printf("VibeServer: EiBi refreshed — %d entries\n", n2);
+                        else std::printf("VibeServer: EiBi — %d entries. %s\n", n2, nt.c_str());
+                    }
+                    else if (!e.empty())
+                        std::fprintf(stderr, "VibeServer: EiBi refresh failed — %s\n", e.c_str());
+                }
+                // ★ Hourly wake, daily WORK: needsRefresh() is a stat() and a tiny read, so the
+                //   cost is nothing, and it means a server that was off over a season rollover
+                //   picks it up within the hour rather than within the day.
+                std::this_thread::sleep_for(std::chrono::hours(1));
+            }
+        }).detach();
+    }
+
+    // ★★ THE LIVE-SETTING PATH, deliberately separate from the one above. That one is the setup
+    //    page pressing Save and it RESTARTS to apply; this one is an admin nudging the RF gain
+    //    while listening, where a restart would be absurd — the radio has already been told, and
+    //    all that is left is to remember it. Merge, write, carry on.
+    LocalSdrShim::setConfigPersistHandler([](const std::string& patch) {
+        std::string err;
+        // ★★★ WRITE THE MACHINE, NOT A SINGLE-RADIO FILE. This used to call vsconfig::save() with
+        //     a Config — the OLD one-radio shape, which has no `radios` array — so every gain
+        //     nudge rewrote config.json in that shape and DELETED EVERY RADIO ON THE MACHINE. It
+        //     destroyed the demo Pi's configuration three times before it was found, each time
+        //     looking like a different bug: radios vanishing from the landing page, the router
+        //     answering "(here)" for everything, the front door taking the wrong port.
+        // ★★ The giveaway was `port: 48003` appearing in the file — a value only the running
+        //    process knew, which is what proved a Config, not a ServerConfig, had been written.
+        vsconfig::ServerConfig srv;
+        if (!vsconfig::loadServer(g_configPath, srv, err)) srv = g_serverConfig;
+
+        vsconfig::Config next = g_runtimeConfig;
+        if (!vsconfig::fromJson(patch, next, err, /*validate=*/false)) {
+            std::fprintf(stderr, "VibeServer: could not apply setting (%s)\n", err.c_str());
+            return;
+        }
+        // ★ Fold the result back into OUR radio's entry and nobody else's. `next` began as this
+        //   radio's effective settings, so copying the per-radio fields across is exactly right.
+        for (auto& r : srv.radios) {
+            if (g_myRadioSerial.empty() || r.serial != g_myRadioSerial) continue;
+            r.mode = next.mode; r.freq = next.freq; r.rate = next.rate;
+            r.lockFreq = next.lockFreq; r.lockRate = next.lockRate;
+            r.gain = next.gain; r.lnaState = next.lnaState; r.ifGr = next.ifGr; r.ifAgc = next.ifAgc;
+            r.demodMode = next.demodMode; r.landingFreq = next.landingFreq;
+            r.dabChannel = next.dabChannel;   // the mux this radio was left on, so DAB survives a restart
+            r.dabSid = next.dabSid;           // ...and the station on it, so the resume plays it
+            r.landingDabChannel = next.landingDabChannel; r.landingDabSid = next.landingDabSid;
+            r.landingDabService = next.landingDabService;
+            r.users = next.users; r.maxBw = next.maxBw; r.maxFps = next.maxFps;
+            r.fftRate = next.fftRate; r.uncompressed = next.uncompressed;
+            r.releaseWhenIdle = next.releaseWhenIdle;
+            r.idleGrace = next.idleGrace;
+            r.rfNotch = next.rfNotch; r.dabNotch = next.dabNotch; r.zoomSpectrum = next.zoomSpectrum;
+            r.biasT = next.biasT; r.ppm = next.ppm; r.ppb = next.ppb;
+            r.directSampling = next.directSampling; r.dabRateBoost = next.dabRateBoost;
+            r.rawIq = next.rawIq; r.rawIqMax = next.rawIqMax; r.rawIqLanMaxHz = next.rawIqLanMaxHz; r.nbWide = next.nbWide;
+            r.blockedModes = next.blockedModes;
+            r.antennaPort = next.antennaPort;   // ★ a listener's/admin's socket choice — was never folded (found 2026-10-09)
+            // ★ The converter travels with the rest of the per-radio set — it describes what is
+            //   bolted to THIS radio's aerial, so it is saved exactly where the gain and the ppm
+            //   are. Left out, the setup page would appear to accept it and lose it on save.
+            r.converterOffsetHz  = next.converterOffsetHz;
+            r.converterInputLoHz = next.converterInputLoHz;
+            r.converterInputHiHz = next.converterInputHiHz;
+            break;
+        }
+        // ★★★ AND THE MACHINE'S OWN SETTINGS BELONG TO THE MACHINE. The loop above folds this
+        //     patch into ONE RADIO's entry, which is right for a gain or a ppm — but the admin
+        //     page's update schedule rides the same channel and belongs to no radio at all. It was
+        //     parsed into `next`, never copied to `srv`, and saveServer() then wrote the untouched
+        //     -1 straight back over it.
+        // ★★★ WORSE, IT LOOKED SAVED. setUpdateSchedule() had already set the running value, so the
+        //     page said "Saved — VibeServer at 03:00", read the same value back, and agreed with
+        //     itself. Only a RESTART revealed that the file had never changed (Stuart, 2026-08-09:
+        //     "it took a few goes to save" — it never saved at all, any of those goes).
+        // ★★★ ONLY WHAT THIS PATCH ACTUALLY MENTIONS. Copying them unconditionally — which is what
+        //     I did first — is WRONG the moment there is more than one radio, because every radio
+        //     runs its OWN process with its OWN copy of the machine settings, loaded when it
+        //     started. A gain nudge on radio B would then rewrite the schedule from B's stale
+        //     copy and wipe what radio A had just saved. Measured within minutes of shipping it:
+        //     one process wrote h=3 d=0, another wrote h=-1 d=-1 twenty-two seconds later.
+        // ★★ This is the same family as the config writers that "both had to be updated" — with
+        //    several processes sharing one file, a writer must touch ONLY the fields it was asked
+        //    about and leave the rest exactly as it found them on disk.
+        // ★ Substring on the key is enough: this patch is built by us, one flat object, never
+        //   nested and never containing free text.
+        const auto patched = [&](const char* k) {
+            return patch.find(std::string("\"") + k + "\"") != std::string::npos;
+        };
+        if (patched("updateSrvHour")) srv.updateSrvHour = next.updateSrvHour;
+        if (patched("updateSrvDay"))  srv.updateSrvDay  = next.updateSrvDay;
+        if (patched("updateAllHour")) srv.updateAllHour = next.updateAllHour;
+        if (patched("updateAllDay"))  srv.updateAllDay  = next.updateAllDay;
+        // ★ The decoder limit is the machine's too — the admin page's "decoders" post rides here.
+        if (patched("decoderMax"))    srv.decoderMax    = next.decoderMax;
+
+        // ★ Do NOT touch `configured` here. Only the setup page finishing means "set up"; a gain
+        //   tweak on a half-configured server must not silently declare it done.
+        if (!vsconfig::saveServer(g_configPath, srv, err)) {
+            std::fprintf(stderr, "VibeServer: could not save setting (%s)\n", err.c_str());
+            return;
+        }
+        // ★★★ AND PUSH IT TO THE RUNNING RADIO. Saving a setting is not applying it.
+        //     `setVibeServerZoomSpectrum()` was called in exactly ONE place — startup — so
+        //     toggling "real bins at deep zoom" in the setup page wrote the value to the config,
+        //     read it back, and reported success while the running engine carried on
+        //     interpolating. It took effect only on the next restart, and nothing said so.
+        // ★★ THIS IS THE BUG DOCUMENTED FIFTEEN LINES BELOW, in a different field: a page that
+        //    "said Saved, read the same value back, and agreed with itself" while the radio never
+        //    heard about it. Same shape, same file, and the second one was not found by looking —
+        //    it was found by asking why a zoomed Airspy was still blocky (Stuart, 2026-08-09,
+        //    with a screenshot of the staircase to prove it).
+        // ★ Only what this patch actually carries, and only for OUR radio — the loop above has
+        //   already resolved that, so `next` is the truth for this process.
+        LocalSdrShim::setVibeServerZoomSpectrum(next.zoomSpectrum);
+        g_runtimeConfig = next;
+        g_serverConfig  = srv;
+    });
+    std::printf("VibeServer: channel method = %s (for %d listener%s)\n",
+                shared ? "shared / fast convolution" : "direct", o.users, o.users == 1 ? "" : "s");
+    LocalSdrShim::setVibeServerWebEnabled(o.web);
+    // ★★★ THE OPERATOR SETTINGS — every one of these setters already existed and the CLI simply
+    // never called any of them. So a headless VibeServer had no admin password, no per-listener
+    // limit, no audio policy and no identity: it was the LEAST safe place to host a public
+    // receiver, which is the exact opposite of what a Pi appliance is for
+    // (Stuart, 2026-07-31: "the Pi isn't safe to use to make a server public").
+    // ★★ ADMIN PASSWORD IS THE IMPORTANT ONE. The PIN decides who may LISTEN; this decides who may
+    // touch bias-T (DC on the feedline), direct sampling (reconfigures the front end) and
+    // calibration (miscalibrates the radio invisibly and permanently). A public receiver typically
+    // wants NO pin and a STRONG admin password.
+    LocalSdrShim::setVibeServerAdminSecret(o.adminPass);
+    LocalSdrShim::setTrustedProxies(o.trustedProxies);
+    LocalSdrShim::setVibeServerSessionLimit(o.sessionLimitMin);
+    // ★★★ WHAT A LISTENER MAY DO TO THE FRONT END — see briefs/BRIEF-admin-gain-limits.md. A ceiling
+    //     rather than a lock: the control stays theirs, it simply cannot go past what the owner
+    //     allows in that band. Empty limits and -1s are exactly the behaviour before this existed.
+    LocalSdrShim::setGainLimits(o.gainLimits);
+    LocalSdrShim::setIfBwLimits(o.ifBwLimits);
+    LocalSdrShim::setGainLock(o.gainLock);
+    LocalSdrShim::setGainLocks(o.gainLocks);
+    LocalSdrShim::setIfGrFloors(o.ifGrLimits);
+    LocalSdrShim::setGainSplits(o.gainSplits);
+    LocalSdrShim::setGainCurves(o.gainCurves);
+    LocalSdrShim::setRestGain(o.restGain);
+    LocalSdrShim::setAgcLock(o.agcLock == 1);
+    /* ★★★ APPLIED WHERE THE RADIO ACTUALLY IS. The other two calls to this setter are in main()'s
+     *     startup path and the live-reload path — and on a multi-radio server BOTH of those run in
+     *     the FRONT DOOR process, which owns no radio and therefore reads the server-level default
+     *     (false). The per-radio worker never applied it at all, so `"tunerBwAuto":true` sat
+     *     correctly in the config while the tuner stayed manual and the client's IF FILTER picker
+     *     showed "Wide" — the owner having saved it twice. This function is the one that runs with
+     *     the radio's OWN Options (gainLimits, restGain and agcLock are all per-radio), so it is
+     *     where a per-radio setting belongs. */
+    LocalSdrShim::instance().setTunerBwAuto(o.tunerBwAuto);
+    LocalSdrShim::setAdminIdleMinutes(o.adminIdleMin);
+    // ★★★ THE BAND PLAN FOLLOWS THE RECEIVER, not the author. A server in the US is in ITU Region
+    //     2, where 40 m runs to 7.300 and 2 m to 148 — shipping Europe's edges everywhere would
+    //     refuse an American operator frequencies they are entitled to.
+    // ★ Position from the coordinates the owner gave; failing that from the first two characters of
+    //   the Maidenhead locator, which is a 20°x10° field and far more precision than a region needs.
+    {
+        double lat = 0, lon = 0; bool have = false;
+        if (!cfg.lat.empty() && !cfg.lon.empty()) {
+            lat = atof(cfg.lat.c_str()); lon = atof(cfg.lon.c_str());
+            have = !(lat == 0 && lon == 0);
+        }
+        if (!have && cfg.locator.size() >= 2) {
+            const char a = (char)toupper(cfg.locator[0]), b = (char)toupper(cfg.locator[1]);
+            if (a >= 'A' && a <= 'R' && b >= 'A' && b <= 'R') {
+                lon = (a - 'A') * 20.0 - 180.0 + 10.0;
+                lat = (b - 'A') * 10.0 -  90.0 +  5.0;
+                have = true;
+            }
+        }
+        vibebands::defaultRegion() = vibebands::ituRegion(lat, lon, have);
+        LocalSdrShim::setBandRegion(vibebands::defaultRegion());
+    }
+    // ★ Tell the shim whether THIS radio is the one drawing the spectrogram, so the idle park can
+    //   leave it alone. The nomination lives in the machine config; a radio that is releasing when
+    //   idle cannot provide it anyway (canDrawSpectrogram says so), which is why the shim only
+    //   uses this to skip PAUSING.
+    {
+        vsconfig::ServerConfig sc; std::string se;
+        bool mine = false;
+        if (vsconfig::loadServer(g_configPath, sc, se)) {
+            const int idx = vsconfig::spectrogramRadio(sc);
+            mine = idx >= 0 && sc.radios[(size_t)idx].serial == g_myRadioSerial;
+        }
+        LocalSdrShim::setProvidesSpectrogram(mine);
+    }
+    LocalSdrShim::setPublicSharing(o.publicSharing);
+    // ★ Only meaningful for a single-user radio: a locked range IS the limit in shared mode, so
+    //   the lists are not offered there and are not applied here either.
+    LocalSdrShim::setVibeServerTuneLimits(
+        cfg.mode == vsconfig::Mode::LockedRange ? "" : cfg.allowRanges,
+        cfg.mode == vsconfig::Mode::LockedRange ? "" : cfg.blockRanges);
+    LocalSdrShim::setUpdateSchedule(o.updateSrvHour, o.updateSrvDay,
+                                    o.updateAllHour, o.updateAllDay);
+    // ★★★ THE COMMENT SAID "macOS AND ANDROID MUST NOT" AND THE CODE DID IT ANYWAY. This line was
+    //     unconditional, and macOS Full mode runs THIS BINARY — so the Mac admin page drew the
+    //     whole maintenance section and every button in it was dead (Stuart, 2026-08-12).
+    //     Nothing on the far side saves you: the web client hides what is not offered, so an
+    //     over-generous list here is the ONLY thing that can put an inert button on the page.
+    // ★★ Every action here needs systemd or apt, and neither exists off Linux. Worse than inert:
+    //    a reboot on macOS stops at the FileVault login, and on Android the USB radio is not
+    //    re-detected until it is physically replugged — the button would STRAND the receiver.
+    //    Same rule as AGENTS.md: remove a control that cannot work rather than leave it visible.
+#if defined(__linux__) && !defined(__ANDROID__)
+    // ★ beta-on / beta-off / update-stable: the "Receive beta updates" tick-box and its way back (2026-10-22).
+    // ★★ first-update / first-update-cancel: a NEW CARD's one update check, run by the setup page once the network is set
+    //    up (2026-10-28). Offered ONLY where the card was built to do it (the image's arm file, root's directory — the
+    //    daemon cannot create it); everywhere else the two names do not exist. The helper refuses a second run anyway.
+    {
+        std::string acts = "restart,reboot,shutdown,update-check,update,update-all,maps-install,maps-remove,mapgl-detail-install,mapgl-detail-remove,diagnostics,beta-on,beta-off,update-stable";
+        if (::access("/etc/vibeserver-pocket/first-update", F_OK) == 0) acts += ",first-update,first-update-cancel";
+        LocalSdrShim::setMaintenanceActions(acts);
+    }
+#else
+    LocalSdrShim::setMaintenanceActions("");   // no section at all, rather than an empty one
+#endif
+    LocalSdrShim::setVibeServerReleaseWhenIdle(o.releaseWhenIdle);
+    LocalSdrShim::setBatteryPolicy(g_serverConfig.batteryPauseAt, g_serverConfig.batteryResumeAt);
+    LocalSdrShim::setVibeServerUncompressedAudio(o.uncompressed);
+    // ★ Identity, published to every listener — and what makes a directory entry worth anything.
+    //   See publishLocation(): the home location, or the nearest town while moving (moveloc.h).
+    g_locOpts = o;
+    { bool ch; const auto mv = vsmoveloc::current(ch); publishLocation(o, mv.valid ? &mv : nullptr); }
+    // ★★ SAY SO WHEN IT IS WIDE OPEN. Someone putting a receiver on the internet should be told at
+    // the moment they start it, not discover it from a stranger changing their bias-T.
+    if (o.adminPass.empty())
+        std::fprintf(stderr,
+            "VibeServer: NO ADMIN PASSWORD SET — anyone who can reach this server may change\n"
+            "            bias-T, direct sampling and calibration. Set --admin-pass before\n"
+            "            putting this receiver on a public address.\n");
+
+    // The shim is a singleton — one radio, one pipeline, one server per process.
+    LocalSdrShim& shim = LocalSdrShim::instance();
+    std::string err;
+    // fd < 0 selects the desktop USB path: -1 = device 0, -2 = device 1, … (see local_sdr_shim.cpp).
+    // ★★★ FIND WHATEVER RADIO IS ACTUALLY PLUGGED IN. This used to call the RTL path and nothing
+    // else, so an Airspy HF+ sitting on the USB bus — visible in lsusb, working perfectly — was
+    // reported as "no SDR found — is it plugged in?" (Raspberry Pi, 2026-07-31). The shim has had
+    // startAirspyHf() all along; the CLI simply never asked for it, because on Android the driver
+    // is chosen from the USB descriptor and on the Mac the menu-bar app picks it.
+    // ★★ A HEADLESS BOX HAS NOBODY TO ASK. It boots with whatever is in the port and must work it
+    // out itself, so: try the RTL path, and if there is no dongle but there IS an HF+, use that.
+    // ★ Order is deliberate — an explicit --device N means the user named an RTL index, so that
+    // still wins. Same "never infer what the hardware can tell you" rule, applied to discovery.
+    int port;
+    bool frontDoorOnly = false;
+    // ★★★ THE FRONT DOOR: a server that owns no radio at all.
+    //
+    //     In FULL mode the public port belongs to a process with no device — it lists the radios,
+    //     serves setup and admin, and hands each listener's connection to the radio they chose.
+    //     It is what keeps an admin able to get in when every radio has failed, which is exactly
+    //     the moment somebody needs to.
+    // ★★ ONLY WHEN NO RADIO WAS NAMED. `--radio` means "be that radio"; the supervisor starts one
+    //    process per radio that way, and this branch is the one systemd starts with no arguments.
+    // ★ SIMPLE mode never gets here: needsFrontDoor() is the Simple/Full switch, and a Simple
+    //   server must stay exactly what it has always been — one process, one radio, one port.
+    // ★ Decided once: a front door owns no device and needs no lock; anything else is about to
+    //   claim one, and must be the only process doing so.
+    const bool willBeFrontDoor =
+        o.useUsb && !o.radioGiven && vsconfig::needsFrontDoor(g_serverConfig);
+
+    // ★★★ ARM THE PARENT-DEATH WATCH BEFORE CLAIMING THE RADIO, not after. The whole point is to
+    //     guarantee the device is released if the front door dies; arming it after the claim
+    //     leaves a window in which we hold an SDR with nobody supervising us. No-op on Linux,
+    //     where PR_SET_PDEATHSIG was already set before exec and survived it.
+    if (o.supervised && o.radioGiven) vibe::dieWithParent();
+    // ★★★ AND DIE WITH THE MAC APP THAT LAUNCHED US (2026-10-03 security pass). In Full mode the
+    //     menu-bar app spawns the front door with no arguments, so neither branch above arms a
+    //     watch: a crashed or force-quit app left a PUBLIC server running — on the internet, with
+    //     the radios claimed — and nothing in any UI able to stop it. The app now passes its own
+    //     pid in VIBESERVER_PARENT_PID; the watch is the same kqueue NOTE_EXIT as dieWithParent.
+    //  ★ The radios the front door forks inherit the variable and watch the app too, which is
+    //    harmless: they already die with the front door, and the app is the front door's parent.
+    //  ★ Linux: watchPidForExit is a no-op there and nothing sets the variable; systemd supervises.
+    //  ★ SIGTERM ourselves first so the normal shutdown runs (directory unlisted, radios reaped,
+    //    spectrogram saved), then a hard _exit after 5 s if that shutdown wedges — the point is
+    //    that the server does NOT outlive the app, and a polite exit that hangs fails that.
+    if (const char* pp = getenv("VIBESERVER_PARENT_PID"); pp && *pp) {
+        char* end = nullptr;
+        const long ppid = std::strtol(pp, &end, 10);
+        if (end && *end == '\0' && ppid > 1 && ppid < INT32_MAX) {
+            vibe::watchPidForExit((int)ppid, [] {
+                std::fprintf(stderr, "VibeServer: the app that launched this server exited — shutting down\n");
+                ::kill(::getpid(), SIGTERM);
+                std::thread([] {
+                    std::this_thread::sleep_for(std::chrono::seconds(5));
+                    ::_exit(0);
+                }).detach();
+            });
+        }
+    }
+    /* ★★★ AND SHUT THE RESPONDER DOWN BEFORE RETURNING. The note at the failure path below says
+     *     it in full: returning from main with a joinable std::thread runs ~thread(), which calls
+     *     std::terminate — so this POLITE REFUSAL exited with SIGABRT, systemd read a crash rather
+     *     than a decision, and restarted it every few seconds for ever. Measured on the Pi
+     *     (2026-08-26): "leaving it to that one" immediately followed by "terminate called without
+     *     an active exception" and a unit in auto-restart, which is exactly the "the radio is
+     *     broken and rebooting does not fix it" diagnosis that note warns about.
+     *  ★ The comment at claimRadioLock says "Refusing is not an error... a failure code here would
+     *    put a red line in a journal for a non-event." It was putting a CRASH there instead. */
+    if (!willBeFrontDoor && !claimRadioLock(g_myRadioSerial)) { LocalSdrShim::stopMdns(); return 0; }
+
+    if (willBeFrontDoor) {
+        port = LocalSdrShim::startFrontDoor(g_serverConfig.port, err);
+        if (port <= 0) {
+            std::fprintf(stderr, "VibeServer: the front door could not start — %s\n", err.c_str());
+            return 1;
+        }
+        std::printf("VibeServer: front door on port %d — the radios are behind it\n", port);
+        // ★ NOW the port is real. See the deferral above.
+        if (!g_mdnsPendingLabel.empty() && !g_mdnsPendingIp.empty()) {
+            LocalSdrShim::startMdnsService(g_mdnsPendingLabel, g_mdnsPendingIp, port, g_mdnsPendingPin);
+            std::printf("VibeServer: advertising as %s.local (%s) and _vibesdr._tcp on %d (front door)\n",
+                        g_mdnsPendingLabel.c_str(), g_mdnsPendingIp.c_str(), port);
+            g_mdnsPendingLabel.clear();
+        }
+        for (size_t i = 0; i < g_serverConfig.radios.size(); i++) {
+            const auto& r = g_serverConfig.radios[i];
+            if (!r.enabled || !r.configured) continue;
+            std::printf("  %-22s port %d\n", (r.label.empty() ? r.driver : r.label).c_str(),
+                        vsconfig::portForRadio(g_serverConfig, i));
+        }
+        frontDoorOnly = true;
+        g_amFrontDoor.store(true);
+        // ★ NOW the port is real — same deferral as the mDNS advert above.
+        g_dirPort = port;
+        g_pocketPort.store(port);
+        /* ★ THE ROOT SERVICE'S :80 RULE NEEDS THIS PORT — the captive check arrives on 80 and is
+         *  redirected here. Written into OUR directory (the only place we can write); the root side
+         *  reads digits only. Pocket boxes only. */
+        if (vibepocket::enabled()) {
+            /* ★★★ THE CAPTIVE STATE IS LIVE FROM THE MOMENT THE DOOR OPENS (Stuart's v8 card, 2026-10-10: the
+             *  sheet opened on the SECOND join, never the first). It used to be read only by the main loop,
+             *  ~850 lines of start-up after the door began answering — and the root service raises the hotspot
+             *  as soon as this door accepts a connection. A phone joining in that gap got the 503 page instead
+             *  of the redirect, concluded there was nothing to sign in to, and never asked again. So a thread of
+             *  its own: one read NOW, before the port file tells the root side where we are, then every second.
+             *  Readers of the flags are atomics; setInternet is an atomic store. */
+            auto pocketPoll = [] {
+                const auto ps = vibepocket::readState();
+                const bool ap = vibepocket::apMode(ps);
+                vibepocket::setApActive(ap);
+                LocalSdrShim::setCaptiveActive(ap);
+                // ★★ The tunnel follows NetworkManager's own verdict ("full" connectivity), as the root
+                //    service reports it — never on a hotspot, and paused the moment the internet goes.
+                //  ★★ …unless the box is ALSO wired (2026-10-13): then the hotspot is not its only link, and the
+                //     root service reports NM's verdict for the wired upstream (a Pi 3 on its hotspot, cable in).
+                vibedir::setInternet((!ap || ps.wired) && ps.internet);
+            };
+            pocketPoll();
+            std::thread([pocketPoll] {
+                while (!g_stop) {
+                    std::this_thread::sleep_for(std::chrono::seconds(1));
+                    pocketPoll();
+                }
+            }).detach();
+            std::string perr;
+            if (!vibepocket::writePrivate(vibepocket::paths().portFile, std::to_string(port) + "\n", perr))
+                std::fprintf(stderr, "VibeServer: pocket — %s\n", perr.c_str());
+        }
+        if (g_applyDirectory) g_applyDirectory(g_serverConfig, false);
+        // ★★ The moving-location worker: the DOOR alone looks the town up; every process republishes it.
+        g_locFollow.store(g_serverConfig.locFollow);
+        vsmoveloc::start([] { return g_locFollow.load(); });
+        // ★★★ THE FRONT DOOR IS NOBODY'S RADIO. The config loader falls back to "the first radio
+        //     that is ready" when none was named — which is right for a single-radio server and
+        //     exactly wrong here: this process then wore the RSP's identity, so the router saw a
+        //     request for that radio as "that is me" and answered it locally with a 503, while the
+        //     landing page showed the RSP's listener count and frequency range as its own.
+        // ★ One line, several symptoms. Clearing it is what makes "not mine" true for every radio.
+        g_myRadioSerial.clear();
+        // ★ Someone else owns the radios (Android: the app itself). Route to them, start none.
+        if (!o.noSupervise) superviseRadios(argv[0], g_serverConfig);
+        else std::printf("VibeServer: not starting radios — the host runs them\n");
+    } else if (!o.useUsb) {
+        port = shim.startTcp(o.tcpHost, o.tcpPort, o.freq, o.rate, o.gain,
+                             o.fftSize, o.fftRate, o.mode, err);
+    } else if (o.radioGiven) {
+        // ★ Resolve a serial to today's index. Done HERE, at start, so a radio that has moved in
+        //   the list since the config was written still lands on the right hardware.
+        // ★★★ ONE ENUMERATION, ONE ANSWER. Resolving a serial to a flat index and then decomposing
+        //     that index against freshly counted per-driver totals is racy: the counts move. With
+        //     three radios starting together, the first process claimed the RSP, SDRplay then
+        //     reported one device fewer, and the other two were routed into the AIRSPY branch —
+        //     both failing with "no Airspy HF+ at that index", including the RTL dongle
+        //     (measured 2026-08-08). So take the driver and its own index from the SAME lookup.
+        if (!o.radioSerial.empty()) {
+            std::string drv; int drvIdx = -1;
+            for (const auto& r : vibe::detectRadios())
+                if (r.serial == o.radioSerial) { drv = r.driver; drvIdx = r.driverIndex; break; }
+            if (drvIdx < 0) {
+                /* ★★ AND SAY WHAT *IS* THERE. "no radio with serial X" leaves the owner comparing
+                 *    a string against hardware they cannot see, when we have just enumerated it.
+                 *    On a machine where the radio is present but reporting a different serial —
+                 *    or absent because a chroot cannot see the USB device at all — this line is
+                 *    the difference between a diagnosis and a guess. */
+                std::fprintf(stderr, "VibeServer: no radio with serial %s is attached\n",
+                             o.radioSerial.c_str());
+                const auto all = vibe::detectRadios();
+                const int rspListed = rspListedIn(all);   // ★ straight after the enumeration it describes
+                /* ★★★ AND TELL THE SETUP PAGE, NOT ONLY THE JOURNAL (Stuart, 2026-10-04). The file
+                 *  says "not found since T"; whether that is UNPLUGGED or LENT is judged by the front
+                 *  door with the USB bus as witness (sdr_presence.h) — this process only reports. */
+                bool known = false;
+                {
+                    const vsconfig::RadioConfig* me = nullptr;
+                    for (const auto& r : g_serverConfig.radios)
+                        if (r.serial == o.radioSerial) { me = &r; break; }
+                    // ★★ An RSP lent to OpenWebRX is exactly "not listed by the driver" — so ask the
+                    //    bus whether another program is holding a radio of this kind before calling
+                    //    it anything (sdr_presence.h). Read-only: descriptors and sysfs.
+                    // ★ vibe::radioRecordState — the one rule for what an attempt records (sdr_presence.h).
+                    if (me) {
+                        const auto bus = vibe::usbBusCounts();
+                        known = std::string(vibe::radioRecordState(me->driver, false, false, false,
+                                                                   bus.forDriver(me->driver), bus.claimedForDriver(me->driver),
+                                                                   runningOursOf(g_serverConfig, *me), rspListed)) == "busy";
+                    }
+                    if (known) std::fprintf(stderr, "VibeServer: radio %s is in use by another program on this "
+                                                    "machine — it will be picked up as soon as that program lets go\n",
+                                            o.radioSerial.c_str());
+                    radioStatusWrite(o.radioSerial, me ? me->driver : "", known ? "busy" : "notfound",
+                                     known ? "another program on this machine has it"
+                                           : all.empty() ? "no radios are detected at all"
+                                                         : "the driver did not list this serial");
+                }
+                // ★ Not "check the USB connection" about a radio we have just proved is plugged in and held.
+                if (known) {
+                } else if (all.empty()) {
+                    std::fprintf(stderr, "VibeServer: no radios are detected at all — check the "
+                                         "USB connection and permissions\n");
+                } else {
+                    std::fprintf(stderr, "VibeServer: detected instead:\n");
+                    for (const auto& r : all)
+                        std::fprintf(stderr, "  %s  driver=%s  serial=%s\n",
+                                     r.name.c_str(), r.driver.c_str(),
+                                     r.serial.empty() ? "(none)" : r.serial.c_str());
+                }
+                /* ★★★ _Exit, NOT return. Threads are already running by this point — the mDNS
+                 *  responder, the directory announcer — and returning from main() destroys their
+                 *  joinable std::thread objects, which is std::terminate: "terminate called without
+                 *  an active exception", SIGABRT, and systemd restarting us every second. Seen on the
+                 *  Pi 2026-09-08 when the V4's USB identity wedged: 44 restarts hammering a dongle
+                 *  that needed a power cycle, and an ABRT in the journal that read as a crash in the
+                 *  receiver. A missing radio is a clean, reportable exit. */
+                std::fflush(stderr);
+                std::_Exit(1);
+            }
+            /* ★ NAME EVERY SOURCE. The comment in local_sdr_shim's rate branch records that a
+             *   two-source world written as "the other one" mis-handles the third every time;
+             *   this is the fourth, and it gets its own branch rather than falling into the
+             *   dongle's `else`, which would start an RTL capture against a HackRF index. */
+            if (drv == "hackrf")
+                port = shim.startHackRf(drvIdx, o.freq, o.rate, o.gain,
+                                        o.fftSize, o.fftRate, o.mode, err);
+            /* ★★★ THE AIRSPY R2 / MINI, THE FIFTH SOURCE. Before this branch existed "airspy"
+             *     fell into the dongle's `else` below and started an RTL capture against an
+             *     Airspy's driver index — "else means dongle", once more. Named, not inferred. */
+            else if (drv == "airspy")
+                port = shim.startAirspy(drvIdx, o.freq, o.rate, o.gain,
+                                        o.fftSize, o.fftRate, o.mode, err);
+            else if (drv == "airspyhf")
+                port = shim.startAirspyHf(drvIdx, o.freq, o.rate, o.gain,
+                                          o.fftSize, o.fftRate, o.mode, err);
+            else if (drv == "sdrplay")
+                port = shim.startSdrplay(drvIdx, o.freq, o.rate, o.gain,
+                                         o.fftSize, o.fftRate, o.mode, err);
+            else
+                port = shim.start(-(drvIdx + 1), 0, 0, o.freq, o.rate, o.gain,
+                                  o.fftSize, o.fftRate, o.mode, err);
+            std::printf("VibeServer: using %s %d (serial %s)\n",
+                        drv.c_str(), drvIdx, o.radioSerial.c_str());
+            /* ★★ NAMED BUT NOT OPENED is a different fact from "not there": the device is on the bus
+             *  and something — another program, a wedged chip — has it. Recorded as such, so the page
+             *  never calls a radio that is plainly attached "unplugged". Opened = the record goes. */
+            if (port <= 0) {
+                // ★ An RTL's open says LIBUSB_ERROR_BUSY in its own words; the others, the bus can.
+                const bool rtlBusy = drv == "rtlsdr" && err.find("failed: -6 ") != std::string::npos;
+                // ★ vibe::radioRecordState — the one rule for what an attempt records (sdr_presence.h).
+                const char* state = "openfailed";
+                const auto bus = vibe::usbBusCounts();
+                for (const auto& r : g_serverConfig.radios)
+                    if (r.serial == o.radioSerial) {
+                        state = vibe::radioRecordState(drv, true, false, rtlBusy, bus.forDriver(drv),
+                                                       bus.claimedForDriver(drv), runningOursOf(g_serverConfig, r), -1);
+                        break;
+                    }
+                radioStatusWrite(o.radioSerial, drv, state, err);
+            } else {
+                radioStatusClear(o.radioSerial);
+                /* ★★★ AND WHEN WE LEND IT OUT AND CANNOT TAKE IT BACK. The shim learns that only by
+                 *  failing a take-back; this decides whether the failure PROVES another program has
+                 *  it, tells the shim (which then says so to listeners) and records it for the front
+                 *  door, whose radio list and setup page cannot see inside this process. */
+                std::string myLabel;
+                for (const auto& r : g_serverConfig.radios)
+                    if (r.serial == o.radioSerial) { myLabel = r.label.empty() ? r.driver : r.label; break; }
+                LocalSdrShim::setRadioDisplayName(vsconfig::publicLabel(myLabel));
+                const std::string mySerial = o.radioSerial, myDrv = drv;
+                LocalSdrShim::setRadioBusyHook([mySerial, myDrv](const std::string& why) {
+                    if (why.empty()) { radioStatusClear(mySerial); return; }
+                    vsconfig::ServerConfig srv; std::string e;
+                    if (!vsconfig::loadServer(g_configPath, srv, e)) srv = g_serverConfig;
+                    const vsconfig::RadioConfig* me = nullptr;
+                    for (const auto& r : srv.radios) if (r.serial == mySerial) { me = &r; break; }
+                    const bool rtlBusy = myDrv == "rtlsdr"
+                                      && why == "the radio is in use by another program on this machine";
+                    const bool known = me && radioKnownInUse(srv, *me, vibe::usbBusCounts(), rtlBusy,
+                                                             myDrv == "sdrplay" ? rspListedWithout(mySerial) : -1);
+                    LocalSdrShim::setRadioInUseElsewhere(known);
+                    if (known) radioStatusWrite(mySerial, myDrv, "busy", why);
+                });
+            }
+        } else {
+        // ★★★ PICK A RADIO OUT OF THE FLAT LIST — the SAME list vs_device_count() and
+        //     vs_device_name() publish, so "the third radio" means the same thing to the setup
+        //     screen, the config API and this. Until now `--device N` reached ONLY the dongle
+        //     path (its error even says "RTL-SDR index N out of range"), and there was no way at
+        //     all to name an RSP or an Airspy: you got whichever the discovery chain preferred.
+        //     With three radios on one machine that is not a preference, it is a lottery.
+        const int nRtl = (int)rtlsdr_get_device_count();
+        const int nRsp = vibe::SdrplaySource::deviceCount();
+        const int nAhf = vibe::AirspyHfSource::deviceCount();
+        /* ★★★ AND THE HACKRF, WHICH THIS CHAIN WOULD OTHERWISE MISROUTE. The order here MUST
+         *     match detectRadios(), because the whole point of this block is that "the third
+         *     radio" means the same thing everywhere — the setup screen, the config API and this.
+         *     detectRadios() appends HackRF LAST, so it is last here too, and adding it anywhere
+         *     else would silently renumber every existing radio on a machine that has one. */
+        /* ★★★ AND THE AIRSPY R2 / MINI, appended AFTER the HackRF in detectRadios() so no
+         *     existing index moves — so it is tested first here, above the HackRF's range. */
+        const int nHrf = vibe::HackRfSource::deviceCount();
+        if (o.radio >= nRtl + nRsp + nAhf + nHrf) {
+            std::printf("VibeServer: using Airspy R2/Mini %d\n",
+                        o.radio - nRtl - nRsp - nAhf - nHrf);
+            port = shim.startAirspy(o.radio - nRtl - nRsp - nAhf - nHrf, o.freq, o.rate, o.gain,
+                                    o.fftSize, o.fftRate, o.mode, err);
+        } else if (o.radio >= nRtl + nRsp + nAhf) {
+            std::printf("VibeServer: using HackRF %d (experimental)\n",
+                        o.radio - nRtl - nRsp - nAhf);
+            port = shim.startHackRf(o.radio - nRtl - nRsp - nAhf, o.freq, o.rate, o.gain,
+                                    o.fftSize, o.fftRate, o.mode, err);
+        } else if (o.radio >= nRtl + nRsp) {
+            std::printf("VibeServer: using Airspy HF+ %d\n", o.radio - nRtl - nRsp);
+            port = shim.startAirspyHf(o.radio - nRtl - nRsp, o.freq, o.rate, o.gain,
+                                      o.fftSize, o.fftRate, o.mode, err);
+        } else if (o.radio >= nRtl) {
+            std::printf("VibeServer: using SDRplay RSP %d\n", o.radio - nRtl);
+            port = shim.startSdrplay(o.radio - nRtl, o.freq, o.rate, o.gain,
+                                     o.fftSize, o.fftRate, o.mode, err);
+        } else {
+            std::printf("VibeServer: using RTL-SDR %d\n", o.radio);
+            port = shim.start(-(o.radio + 1), 0, 0, o.freq, o.rate, o.gain,
+                              o.fftSize, o.fftRate, o.mode, err);
+        }
+        }
+    } else if (!o.deviceGiven && vibe::AirspyHfSource::deviceCount() > 0) {
+        std::printf("VibeServer: Airspy HF+ detected\n");
+        port = shim.startAirspyHf(0, o.freq, o.rate, o.gain,
+                                  o.fftSize, o.fftRate, o.mode, err);
+    } else if (!o.deviceGiven && vibe::AirspySource::deviceCount() > 0
+                              && vibe::SdrplaySource::deviceCount() == 0
+                              && rtlsdr_get_device_count() == 0) {
+        /* ★★★ THE AIRSPY R2 / MINI IN THE DISCOVERY CHAIN. Without this branch an R2 alone on a
+         *     headless box fell to the dongle's `else`, found no RTL and reported "no SDR found"
+         *     — the RSP's fault of 2026-08-02, one radio later.
+         *  ★★ Reached only when no RTL and no RSP is attached (the HF+ has already been taken
+         *     above), so a machine that works today picks the same radio tomorrow. The RTL test
+         *     is explicit for the reason the HackRF note below gives: the dongle is the `else`.
+         *  ★ AHEAD of the HackRF, which is experimental — the HackRF branch also requires that no
+         *    R2/Mini is attached, so an untested driver never wins over one that works. */
+        std::printf("VibeServer: Airspy R2/Mini detected\n");
+        port = shim.startAirspy(0, o.freq, o.rate, o.gain,
+                                o.fftSize, o.fftRate, o.mode, err);
+    } else if (!o.deviceGiven && vibe::HackRfSource::deviceCount() > 0
+                              && vibe::SdrplaySource::deviceCount() == 0
+                              && vibe::AirspySource::deviceCount() == 0
+                              && rtlsdr_get_device_count() == 0) {
+        /* ★★★ LAST IN THE DISCOVERY CHAIN TOO, AND THE RTL COUNT IS PART OF THAT. An experimental
+         *     driver nobody here can test must never be picked ahead of a radio that works, so it
+         *     is reached only when no RTL, no RSP and no HF+ is attached — i.e. when the HackRF is
+         *     the only radio on the machine.
+         *  ★★ The RTL check has to be EXPLICIT, because the dongle is not a branch above this one:
+         *     it is the final `else`. Testing only for the drivers with their own `else if` above
+         *     reads as "nothing else is here" and is not — a machine with a dongle AND a HackRF
+         *     would have silently switched to the untested radio. That is the "else means dongle"
+         *     trap this file has already fixed twice, arriving from the other direction. */
+        std::printf("VibeServer: HackRF detected (experimental)\n");
+        port = shim.startHackRf(0, o.freq, o.rate, o.gain,
+                                o.fftSize, o.fftRate, o.mode, err);
+    } else if (!o.deviceGiven && vibe::SdrplaySource::deviceCount() > 0) {
+        // ★★★ AND THE RSP, WHICH THIS CHAIN STILL DID NOT ASK FOR. Exactly the fault the note
+        // above describes for the Airspy, one radio later: an RSP1B on the bus — named correctly
+        // by lsusb, and sdrplay_api_GetDevices returning it with a serial — fell through to the
+        // RTL branch, found no dongle, and was reported as "no SDR found — is it plugged in?"
+        // (Raspberry Pi, 2026-08-02). The shim has had startSdrplay() all along; nothing called it
+        // on a headless box, because until today that box had no SDRplay API installed to build
+        // against, so the gap could not show.
+        // ★ A three-radio project needs the discovery chain to know about three radios. If a
+        //   fourth is ever added, this is the list that has to grow with it.
+        std::printf("VibeServer: SDRplay RSP detected\n");
+        port = shim.startSdrplay(0, o.freq, o.rate, o.gain,
+                                 o.fftSize, o.fftRate, o.mode, err);
+    } else {
+        port = shim.start(-(o.device + 1), 0, 0, o.freq, o.rate, o.gain,
+                          o.fftSize, o.fftRate, o.mode, err);
+    }
+    if (port <= 0) {
+        // ★★★ SHUT THE RESPONDER DOWN BEFORE RETURNING, or the process ABORTS instead of exiting.
+        //     mDNS is started above, on its own std::thread. Returning from main with a joinable
+        //     thread runs ~thread(), which calls std::terminate — so a clean, well-explained
+        //     start-up failure became `terminate called without an active exception` and SIGABRT.
+        //     ★★ AND THE ABORT IS WHAT MADE IT LOOK LIKE DEAD HARDWARE. systemd sees a crash, not
+        //        a refusal, so it restarts on a 5-second timer for ever. The owner's diagnosis is
+        //        "the radio is broken and rebooting does not fix it" (Stuart, 2026-08-10) when the
+        //        truth was one out-of-range gain and a message printed just above, scrolling past
+        //        five times a minute.
+        //     ★ The two normal exits already call this; only the failure path did not. An exit
+        //       path that skips the cleanup the other exits do is a bug waiting for its moment.
+        LocalSdrShim::stopMdns();
+        std::fprintf(stderr, "VibeServer: failed to start — %s\n",
+                     err.empty() ? "(no reason given)" : err.c_str());
+        // Only offer the source hint when the failure could plausibly BE the source — a port
+        // clash has nothing to do with rtl_tcp, and a wrong hint sends people hunting in the
+        // wrong place.
+        if (!o.useUsb && err.find("port") == std::string::npos)
+            std::fprintf(stderr, "Is there an rtl_tcp listening on %s:%d?\n", o.tcpHost.c_str(), o.tcpPort);
+        return 1;
+    }
+
+    // ★★★ STATE THE BIAS-T, EVERY START, WHETHER OR NOT WE WANT IT ON.
+    //
+    //     A dongle's bias-T is a GPIO that holds its setting for as long as the device has power,
+    //     so it outlives the program that set it. A receiver that never states a preference
+    //     therefore INHERITS one — and on 2026-08-08 a V4 came up with its red light on and 4.5 V
+    //     going out to the antenna, left there by a Windows tool used hours earlier on another
+    //     machine. Nothing in VibeServer had ever turned it on, and nothing in VibeServer would
+    //     ever have turned it off.
+    //
+    // ★★ WORSE THAN A WRONG SETTING: it is current out of the same USB budget, and DC into
+    //    whatever is connected. The owner could not even SEE it — the server reports whether a
+    //    radio HAS a bias-T, never whether it is on.
+    // ★ Same principle as starting at minimum gain: assert a known safe state rather than
+    //   discovering one. Off unless this radio's config asks for it.
+    LocalSdrShim::instance().setBiasTee(g_runtimeConfig.biasT);
+
+    // ★★★ AND THE AGC, HERE, AFTER THE RADIO IS OPEN. The start-up path applied gain limits, the
+    //     resting gain and the AGC LOCK — but never the AGC ITSELF, so an owner who switched it on
+    //     in the setup page got it only until the next restart, after which the server came back
+    //     with it off while the page still said on. Stuart, 2026-08-21, having set it locked on:
+    //     "still had to toggle it in the webclient for it to activate" — the toggle was not
+    //     enabling a feature, it was doing the job this line should have done.
+    //  ★★★ AND IT MUST BE AFTER THE OPEN, not with the other gain settings. setVibeAgcRtl raises the
+    //      CEILING to the tuner's maximum by reading the device's gain table; with no device it
+    //      sets the flag and returns, leaving the ceiling unset — and overloadTick does nothing
+    //      without one. That is not a guess: it is exactly how this failed on Android, and the
+    //      comment on the live-apply path already warns of it.
+    //  ★ The live-apply path (a setup-page save) keeps its own call, so a change still takes effect
+    //    without a restart; this is the half that was missing.
+    LocalSdrShim::instance().setVibeAgcRtl(g_runtimeConfig.rtlAgc || g_runtimeConfig.agcLock == 1);
+    // ★★ THE SAME PLACE, FOR THE SAME REASON — after the radio is open. This call was MISSING from
+    //    the startup path (it existed only in the live-reload path), so `tunerBwAuto` in the config
+    //    applied when the setup page was saved and was then silently LOST on every restart — the
+    //    exact "I have to set it again on every load" symptom the config field was added to cure.
+    LocalSdrShim::instance().setTunerBwAuto(g_runtimeConfig.tunerBwAuto);
+    // ★ The rest of the protected set, asserted for the same reason: these all persist in the
+    //   RADIO, so a value left by another program (or by this owner on a different radio) would
+    //   otherwise be inherited silently. 0 / -1 mean "leave the radio's default alone".
+    if (g_runtimeConfig.ppm != 0) LocalSdrShim::instance().setPpm(g_runtimeConfig.ppm);
+    /* ★★★ A RADIO CHILD IS BEHIND OUR OWN FRONT DOOR, SO IT MUST TRUST ITS X-Forwarded-For.
+     *
+     *  setTunnelLoopbackTrust() lives in directory.cpp, which runs in the FRONT DOOR ONLY. The
+     *  door therefore un-masks tunnel visitors correctly — and the per-radio child, which is what
+     *  actually serves the spectrum socket and answers secsLeftFor(), never heard about it. So in
+     *  the child every visitor proxied from the door still arrived as 127.0.0.1 and was treated as
+     *  "the person at the machine": the session limit waived and the countdown blank.
+     *  ★★ MEASURED, Lenovo, 2026-09-13 — same radio, same moment:
+     *       LAN     peerAddress='192.168.86.61'  loopback=0  ->  1800 s, counting
+     *       tunnel  peerAddress='127.0.0.1'      loopback=1  ->  -1, EXEMPT
+     *     and the door logged "trusting X-Forwarded-For from 2 proxy entries" while the child
+     *     logged nothing at all. Android has one process and has always been right, which is why
+     *     the XCover counted down and the Linux boxes did not.
+     *  ★ GATED ON BEING A CHILD, not on a tunnel existing. A child is spawned by the front door
+     *    and only the door talks to it over loopback, so that is the trust boundary — and the
+     *    door already extends exactly this trust, so nothing new is exposed. A standalone server
+     *    (no --radio-serial) keeps the safe default of believing nobody.
+     *  ▶ Residual, unchanged by this: anything else with local access could forge the header on a
+     *    loopback connection. That is the same exposure the front door already accepts, and is
+     *    the trustedProxies item from the 2026-09-10 audit rather than something added here. */
+    if (!o.radioSerial.empty()) {
+        LocalSdrShim::setTunnelLoopbackTrust(true);
+        std::printf("  radio child: X-Forwarded-For from the front door is believed\n");
+    }
+
+    /* ★★★ THE CONVERTER, ASSERTED AT START LIKE THE REST — and unconditionally, unlike the values
+     *   above it. Those are "leave the radio's own default alone" settings, where 0 means "say
+     *   nothing"; this one describes what is BOLTED TO THE AERIAL, and 0 is a real answer meaning
+     *   "there is no converter". Setting it every time is what makes removing one take effect. */
+    LocalSdrShim::instance().setConverter(g_runtimeConfig.converterOffsetHz,
+                                          g_runtimeConfig.converterInputLoHz,
+                                          g_runtimeConfig.converterInputHiHz);
+    // ★ Set unconditionally, for the same reason the converter is: this is what makes turning it
+    //   OFF take effect, and what puts a dongle left in direct sampling back on its tuner.
+    LocalSdrShim::instance().setAutoDirectSampling(g_runtimeConfig.autoDirectSampling,
+                                                   g_runtimeConfig.directSamplingBelowHz);
+    if (g_runtimeConfig.autoDirectSampling)
+        std::printf("  automatic direct sampling: below %.3f MHz the tuner is bypassed "
+                    "(no gain control there)\n", g_runtimeConfig.directSamplingBelowHz / 1e6);
+    if (g_runtimeConfig.converterOffsetHz != 0)
+        std::printf("  converter: LO %.3f MHz — listeners see true RF, the tuner is offset\n",
+                    g_runtimeConfig.converterOffsetHz / 1e6);
+    if (g_runtimeConfig.ppb != 0) LocalSdrShim::instance().setAhfCalibrationPpb(g_runtimeConfig.ppb);
+    if (g_runtimeConfig.directSampling >= 0)
+        LocalSdrShim::instance().setDirectSampling(g_runtimeConfig.directSampling);
+    if (g_runtimeConfig.biasT)
+        std::printf("  bias-T: ON — this radio is putting DC on its feedline (from your settings)\n");
+
+    // ── One forwarded port: route by prefix, hand the connection over ───────────────────────
+    // ★★★ AFTER THE SERVER IS UP, NOT BEFORE. listenForHandoff needs a running server to attach
+    //     its thread to, and registering it earlier failed with "server not running" — quietly,
+    //     leaving every radio unreachable through the front door while each looked healthy on its
+    //     own port (2026-08-08).
+    {
+        const std::string dir = handoffDir();
+        if (dir.empty()) {
+            std::fprintf(stderr, "VibeServer: nowhere to put the hand-off sockets — radios will "
+                                 "only be reachable on their own ports\n");
+        } else {
+            if (!g_myRadioSerial.empty()) {
+                const std::string me = dir + "/" + g_myRadioSerial + ".sock";
+                std::string herr;
+                if (LocalSdrShim::listenForHandoff(me, herr))
+                    LocalSdrShim::setPathPrefix("/r/" + vsconfig::radioId(g_myRadioSerial),
+                                            "/r/" + g_myRadioSerial);
+                else
+                    std::fprintf(stderr, "VibeServer: not accepting handed-over connections — %s\n",
+                                 herr.c_str());
+            }
+            if (frontDoorOnly) {
+                LocalSdrShim::setHandoffRouter([dir](const std::string& path, const std::string& head) -> std::string {
+                    /* ★★★ THE PIN'D DOOR AND A LEGACY APP (BRIEF-v11 §5, the last hole). The setup
+                     *     page mints its nonce HERE, so a bare /vibeserver/auth used to stay at the
+                     *     door — and a 10.3.1 app on a PIN-protected server then presented a nonce
+                     *     the radio process had never issued. The app names itself in User-Agent
+                     *     ("VibeSDR/…", "VibeSDR Jr/…"), a browser never does — so an APP's bare
+                     *     auth goes to the primary radio with its /connection, and the page's stays. */
+                    auto uaIsApp = [&]() {
+                        const size_t p = head.find("User-Agent: ");
+                        return p != std::string::npos && head.compare(p + 12, 7, "VibeSDR") == 0;
+                    };
+                    /* ★★★ AND THE APP'S BARE /vibeserver/admin-ticket GOES WITH IT — ONE RULE, TWO
+                     *     READERS (2026-10-01). A ticket is minted against a challenge, and a
+                     *     challenge is only good at the process that ISSUED its nonce. The app's bare
+                     *     auth went to the radio and its ticket request stayed here, so this door
+                     *     refused every ticket the app asked for ("admin ticket refused" here, "admin
+                     *     unlock granted" at the radio, the same second, on the Lenovo). The app then
+                     *     opened its ADMIN page with no ticket — the landing page, and from it the
+                     *     radio, beside the app already on it. A ticket is good on every process, so
+                     *     minting it at the radio costs nothing. */
+                    const bool appAuth = (path.rfind("/vibeserver/auth", 0) == 0
+                                     || path.rfind("/vibeserver/admin-ticket", 0) == 0) && uaIsApp();
+                    /* ★★★ A LEGACY CLIENT NEVER SAYS /r/<id>/ — SEND IT TO THE PRIMARY RADIO.
+                     *     The App Store app (10.3.1, tree of 2026-07-29) strips any path from an
+                     *     address on purpose and knows only host:port; the door arrived ten days
+                     *     later (91bc7adf) and answered its bare /connection and WebSocket
+                     *     upgrades with 503, which that app can only show as "Connection Error"
+                     *     (xavxx, Discord, 2026-09-17). The V11 rule (BRIEF-v11-compatibility §5):
+                     *     a legacy client gets the core experience. A bare radio endpoint at the
+                     *     door is, by construction, a client that predates the door, so it is
+                     *     handed to the primary radio exactly as /r/<primary>/ would be.
+                     *  ★ /vibeserver/auth is NOT forwarded: the setup page mints its own nonce
+                     *    here. A PIN-protected server therefore still refuses a legacy app (its
+                     *    nonce comes from the wrong process) — an open server works in full. */
+                    if (appAuth ||
+                        path.rfind("/connection", 0) == 0 ||
+                        path.rfind("/ws/user-spectrum", 0) == 0 ||
+                        path.rfind("/ws/audio", 0) == 0) {
+                        vsconfig::ServerConfig sc; std::string se;
+                        if (!vsconfig::loadServer(g_configPath, sc, se)) sc = g_serverConfig;
+                        int idx = vsconfig::primaryRadio(sc);
+                        if (idx < 0 || idx >= (int)sc.radios.size()
+                            || !sc.radios[(size_t)idx].enabled || !sc.radios[(size_t)idx].configured
+                            || sc.radios[(size_t)idx].serial.empty()) {
+                            idx = -1;
+                            for (size_t k = 0; k < sc.radios.size(); ++k)
+                                if (sc.radios[k].enabled && sc.radios[k].configured && !sc.radios[k].serial.empty()) { idx = (int)k; break; }
+                        }
+                        if (idx < 0) return "";
+                        static std::atomic<int> said{0};
+                        if (said.fetch_add(1) == 0)
+                            std::fprintf(stderr, "VibeServer: a client with no /r/<id>/ (a pre-August app) — routed to the primary radio %s\n",
+                                         sc.radios[(size_t)idx].serial.c_str());
+                        return dir + "/" + sc.radios[(size_t)idx].serial + ".sock";
+                    }
+                    // ★★ The picture comes from a radio, and the front door has none: the
+                    //    spectrogram and the MEASURED band conditions are both read off a live wide
+                    //    FFT, so they go to whichever radio the owner nominated.
+                    if (path.rfind("/vibeserver/spectrogram", 0) == 0 ||
+                        path.rfind("/vibeserver/conditions", 0) == 0) {
+                        vsconfig::ServerConfig sc; std::string se;
+                        if (!vsconfig::loadServer(g_configPath, sc, se)) sc = g_serverConfig;
+                        const int idx = vsconfig::spectrogramRadio(sc);
+                        if (idx < 0) return "";
+                        return dir + "/" + sc.radios[(size_t)idx].serial + ".sock";
+                    }
+                    if (path.rfind("/r/", 0) != 0) return "";
+                    /* ★★★ THE ID ENDS AT '?' AND '#' TOO, NOT ONLY AT '/'. This looked for the next
+                     *     SLASH, so a request with a query and no trailing slash —
+                     *     "/r/59a1a7d0?join=1" — made the serial "59a1a7d0?join=1", matched no
+                     *     radio, and the front door served its own "that radio is not answering".
+                     *
+                     * ★★★ AND THAT IS THE ORDINARY PATH THROUGH A TUNNEL. The landing page's radio
+                     *     card links to "/r/<id>/?join=1" WITH a trailing slash, so it worked on a
+                     *     LAN and over a port forward — but Cloudflare normalises the trailing
+                     *     slash away in transit, and the origin receives "/r/<id>?join=1". So the
+                     *     one route every listener takes from the front door was broken through
+                     *     the tunnel and only through the tunnel (Stuart, 2026-09-11: "but the
+                     *     tunnel always fails", while the local IP was always fine).
+                     * ★ Measured: the front door's own log says it plainly —
+                     *     route /r/59a1a7d0?join=1 -> (here)        [503]
+                     *     route /r/59a1a7d0        -> …2235030199.sock  [200]
+                     * ★ find_first_of, so any future query-bearing link is safe as well. */
+                    const size_t e2 = path.find_first_of("/?#", 3);
+                    const std::string serial = path.substr(3, e2 == std::string::npos
+                                                              ? std::string::npos : e2 - 3);
+                    if (serial.empty() || serial == g_myRadioSerial
+                        || (!g_myRadioSerial.empty()
+                            && serial == vsconfig::radioId(g_myRadioSerial))) return "";
+                    // ★ Links carry the opaque id now; the serial still works so older links,
+                    //   bookmarks and anything already in someone's history keep resolving.
+                    const std::string want = serial;
+                    // ★★ ONLY RADIOS THIS MACHINE OFFERS. Without this the serial is
+                    //    attacker-controlled text used to build a filesystem path.
+                    vsconfig::ServerConfig sc; std::string e3;
+                    if (!vsconfig::loadServer(g_configPath, sc, e3)) sc = g_serverConfig;
+                    for (const auto& r : sc.radios)
+                        if (r.enabled && r.configured && !r.serial.empty()
+                            && (r.serial == want || vsconfig::radioId(r.serial) == want))
+                            return dir + "/" + r.serial + ".sock";
+                    return "";
+                });
+                /* ★★★ AND WHEN THAT RADIO'S PROCESS IS NOT THERE TO TAKE IT — say what we KNOW. Today
+                 *  that is one thing: its process recorded, within the last minute, that another
+                 *  program on this machine holds the radio (radioStatusInUseFresh — the same test the
+                 *  radio list's `inUseElsewhere` uses, so the two cannot disagree). Then the radio's
+                 *  /vibeserver.json is answered here, as its own process would if it were up and
+                 *  holding nothing: present false, inUseElsewhere true, nobody listening. Anything
+                 *  else — starting, crashed, unplugged — stays the honest 503 it always was.
+                 *  ★ Only radios this machine offers, matched by id or serial exactly like the router. */
+                LocalSdrShim::setRadioDownAnswer([](const std::string& path) -> std::string {
+                    if (path.rfind("/r/", 0) != 0) return "";
+                    const size_t e2 = path.find_first_of("/?#", 3);
+                    const std::string want = path.substr(3, e2 == std::string::npos ? std::string::npos : e2 - 3);
+                    if (want.empty()) return "";
+                    vsconfig::ServerConfig sc; std::string e3;
+                    if (!vsconfig::loadServer(g_configPath, sc, e3)) sc = g_serverConfig;
+                    for (const auto& r : sc.radios) {
+                        if (!r.enabled || !r.configured || r.serial.empty()) continue;
+                        if (r.serial != want && vsconfig::radioId(r.serial) != want) continue;
+                        if (!radioStatusInUseFresh(radioStatusRead(r.serial))) return "";
+                        return std::string("{\"server\":\"vibeserver\",\"present\":false,\"inUseElsewhere\":true")
+                             + ",\"radioName\":\"" + jsonEscape(vsconfig::publicLabel(r.label.empty() ? r.driver : r.label)) + "\""
+                             + ",\"driver\":\"" + jsonEscape(r.driver) + "\""
+                             + ",\"listeners\":0,\"maxUsers\":" + std::to_string(r.users)
+                             + ",\"busy\":false,\"freeInSec\":-1}";
+                    }
+                    return "";
+                });
+            }
+        }
+    }
+
+    // ★★ THE SINGLE-RADIO CASE LISTS TOO, and this is the first point where its port is real —
+    //    `o.port` may have been 0, meaning "scan for a free one". A single-radio server IS its own
+    //    front door: there is nothing in front of it, so the address a listener needs is this one.
+    //  ★ Harmless on the front-door path, which has already applied and returns early above.
+    if (!g_amFrontDoor.load()) {
+        g_dirPort = port;
+        if (g_applyDirectory) g_applyDirectory(g_serverConfig, false);
+    }
+
+    if (o.useUsb) std::printf("VibeServer listening on port %d\n", port);
+    else          std::printf("VibeServer listening on port %d  (IQ from rtl_tcp %s:%d)\n",
+                              port, o.tcpHost.c_str(), o.tcpPort);
+    std::printf("  clients: http://<this-machine>:%d/    auth: %s\n",
+                port, o.pin.empty() ? "OPEN (no PIN)" : "PIN required (except from this machine)");
+    if (o.maxBw > 0 || o.maxFps > 0)
+        std::printf("  ceilings: bandwidth %.0f Hz, spectrum %.0f fps\n", o.maxBw, o.maxFps);
+    std::printf("Ctrl-C to stop.\n");
+
+    // Status line once a second — the CLI's whole UI. Deliberately the same numbers the menu-bar
+    // status view will show (BRIEF §3), so the GUI is a renderer of this, not its own accounting.
+    // ★ Set AFTER start(), because loading needs the window (centre and span) to know whether the
+    //   stored history belongs to this profile at all.
+    // ★★ POCKET: THE SPECTROGRAM LIVES IN RAM. It is ~3 MB rewritten every quarter of an hour — the
+    //    biggest SD write the server makes — for a 24 h picture that a box powered on for an afternoon
+    //    barely fills. Lost at power-off, which is what a pocket box's history is anyway.
+    LocalSdrShim::instance().setSpectrogramPath(
+        (vibepocket::enabled() && ::access("/run/vibeserver", W_OK) == 0 ? std::string("/run/vibeserver")
+                                                                          : vsDataDir())
+        + "/spectrogram.bin");
+    // ★ Beside the spectrogram, and for the same reason: this is state the SERVER writes and must
+    //   keep across a restart. A ban that evaporates on reboot is not a ban — and this Pi reboots.
+    LocalSdrShim::instance().setBanListPath(vsDataDir() + "/bans.jsonl");
+    // ★ Beside the ban list, and shared for the same reason: the front door and every radio are
+    //   separate processes, and a notice set on one must be seen by all of them.
+    LocalSdrShim::instance().setNoticePath(vsDataDir() + "/notice.json");
+    // ★ Beside the bans, and for the same reason: this is history the owner needs ACROSS
+    //   restarts, and an update restarts the server.
+    // ★★★ ONE FILE PER RADIO, NOT ONE PER MACHINE — three writers shared this path.
+    //
+    //     Every radio process ran this same line, so all of them loaded the WHOLE machine's
+    //     history into memory and every one of them answered /connections with all of it. The
+    //     admin page fans out across radios and concatenates (admin.ts, fromEveryRadio), so a
+    //     three-radio machine showed every visitor THREE TIMES — which reads as a repeating
+    //     connection pattern and is exactly what an owner would examine for abuse. Stuart,
+    //     2026-08-11, looking at a Ukrainian address: "is this a bot or spam... a very distinct
+    //     connection pattern". It was three copies of one ordinary listen.
+    //
+    //     ★★ AND THEY WERE ALL WRITING TO IT. saveIfDue() appends, and past a cap
+    //        rewriteLocked() REWRITES the whole file from that process's own memory — so one
+    //        process rewriting while another appends silently loses the other's records. Three
+    //        concurrent writers to one append-and-rewrite file is a corruption waiting to be
+    //        noticed, quite apart from the triple-counting.
+    //
+    //     ★ Splitting also makes "which radio is most popular" answerable: the page already tags
+    //       each record with the radio it came from, and that tag was meaningless while every
+    //       radio returned everything.
+    //     ★ A server with no radio of its own (the front door) and a single-radio Simple server
+    //       both keep the original path, so nothing changes for them and their history survives.
+    // ★★★ THE MACHINE-WIDE OCCUPANCY REGISTRY. Every radio is its own process, so "one listener,
+    //     one radio" needs somewhere they can all see — the same runtime directory the handover
+    //     sockets already use. A front door (no serial of its own) registers nothing and simply
+    //     routes. See LocalSdrShim::setOccupancyRegistry.
+    // ★★ WHAT THIS RADIO IS ATTACHED TO, AND WHAT THE OWNER WANTS SAID. Both reach listeners
+    //    through /vibeserver.json, which is the ONLY landing-page source a Simple single-radio
+    //    server has — it never fetches the radio directory because it has no picker.
+    // ★ The aerial is this radio's; the message belongs to the machine, so a front door (which
+    //   owns no radio) still carries it.
+    {
+        // ★★★ WHICH RADIO AM I? Matching on g_myRadioSerial ALONE is wrong for a SIMPLE server:
+        //     that variable is only set when a configured radio matched a real device, so a
+        //     one-radio machine can reach here with it empty — and every per-radio setting below
+        //     then silently applied to nobody. It cost the soft session limit, which read as
+        //     "hard" in the startup log with `sessionLimitSoft: true` sitting in the config.
+        // ★★ Fall back to the PRIMARY radio, which is what the rest of the file means by "the
+        //    radio this process is" when no serial was named. Front door only: it owns no radio,
+        //    so it takes none of these and keeps the machine-wide message below.
+        const vsconfig::RadioConfig* mine = nullptr;
+        if (!g_myRadioSerial.empty()) {
+            for (const auto& r : g_serverConfig.radios)
+                if (r.serial == g_myRadioSerial) { mine = &r; break; }
+        } else if (!frontDoorOnly && !g_serverConfig.radios.empty()) {
+            const int pi = vsconfig::primaryRadio(g_serverConfig);
+            if (pi >= 0 && pi < (int)g_serverConfig.radios.size()) mine = &g_serverConfig.radios[pi];
+        }
+        LocalSdrShim::instance().setAntennaIcon(mine ? mine->antennaIcon : std::string());
+        // ★ And what the aerial covers / what is filtered out (2026-10-06) — the listener's notice
+        //   when they tune into a band-stop or off the end of the aerial. Per radio, like the icon.
+        LocalSdrShim::instance().setAntennaBands(mine ? mine->antennaRanges : std::string(),
+                                                 mine ? mine->antennaFilters : std::string());
+        // ★ The external antenna switch (2026-10-09) — per radio; also applied live on a save (applyAntennaSwitch).
+        applyAntennaSwitch(mine ? mine->antennaSwitch : std::string());
+        // ★ Per radio, like the limit it modifies — a shared 30-listener receiver and a
+        //   one-at-a-time dongle want different answers to "is the limit a deadline".
+        LocalSdrShim::instance().setSessionLimitSoft(mine ? mine->sessionLimitSoft : false);
+        // ★★ Ask before tuning (2026-10-21) — per radio, beside the limit; off unless the owner chose it.
+        LocalSdrShim::instance().setAskBeforeTuning(mine ? mine->askBeforeTuning : o.askBeforeTuning);
+        // ★ MACHINE-level, not per radio: the rule is about one visitor holding SEVERAL of this
+        //   machine's radios, so it cannot be a property of any one of them.
+        // ★ The CAP, not the switch — the switch is derived from it in the config reader so the
+        //   two can never disagree. See ServerConfig::maxRadiosPerIp.
+        LocalSdrShim::instance().setMaxRadiosPerIp(g_serverConfig.maxRadiosPerIp);
+        // ★★★ THE DECODER LIMIT — MACHINE-level too, and for a harder reason: every radio is its
+        //     own process, so the slots must live somewhere they all see. The runtime dir is where
+        //     the hand-off sockets already meet; the slots are flock()ed files in it (see
+        //     vibe_decoder_host.h), released by the kernel if a radio process dies holding one.
+        LocalSdrShim::setDecoderSlotDir(handoffDir());
+        LocalSdrShim::setDecoderMax(o.decoderMax >= 0 ? o.decoderMax : g_serverConfig.decoderMax);
+        // ★ Per radio, like everything else here: one machine may run a shared FM-DX dial and a
+        //   private HF receiver at the same time, and they want opposite answers.
+        // ★ Nothing to set for the shared dial: it IS "unlocked centre + more than one listener",
+        //   which the two settings below already carry. See vsSharedDial() in the shim.
+        LocalSdrShim::instance().setIdleKickMinutes(mine ? mine->idleKickMin : 0);
+        LocalSdrShim::instance().setDabScanLabels(mine ? mine->dabScanLabels : -1);   // ★ read from the radio record directly, like idleKickMin — no flatten hop to forget
+        LocalSdrShim::instance().setLandingInfo(mine ? mine->antenna : std::string(),
+                                                g_serverConfig.landingMessage,
+                                                g_serverConfig.landingLinkUrl,
+                                                g_serverConfig.landingLinkLabel);
+    }
+    if (!g_myRadioSerial.empty()) {
+        std::string label = g_myRadioSerial;
+        for (const auto& r : g_serverConfig.radios)
+            if (r.serial == g_myRadioSerial && !r.label.empty()) { label = r.label; break; }
+        LocalSdrShim::instance().setOccupancyRegistry(handoffDir(), g_myRadioSerial, label);
+    }
+    LocalSdrShim::instance().setConnLogPath(
+        g_myRadioSerial.empty() ? vsDataDir() + "/connections.jsonl"
+                                : vsDataDir() + "/connections-" + g_myRadioSerial + ".jsonl");
+
+    // ★★★ BOOKMARKS HAD NOWHERE TO BE SAVED. The shim has kept them on disk since the phone
+    //     needed it — VibeLocalSdrModule.kt sets a path — and THE DAEMON NEVER CALLED IT. bmSave()
+    //     opens with `if (g_bmPath.empty()) return;`, so on a Pi or a Mac every bookmark lived in
+    //     memory only: imported fine, displayed fine, and gone at the next restart. And every
+    //     settings save RESTARTS the server, so an owner importing a list and then changing one
+    //     setting lost the lot (Stuart, 2026-08-11: "I've tried a few times to import this and it
+    //     populates only to never show again afterwards").
+    //     ★★ Same family as the spectrogram, the ban list and the connection log, all of which are
+    //        given paths within twenty lines of here. This one was simply missed — and it fails
+    //        SILENTLY, because a memory-only store behaves perfectly right up until it is asked to
+    //        survive something.
+    //     ★★ PER RADIO, for the reason the connection log now is: three radio processes sharing
+    //        one file all load it, all append to it, and one rewriting while another appends
+    //        loses records. A radio's bookmarks belong to that radio's process, which is the only
+    //        writer it has. The front door, which owns no radio, keeps the machine-wide file.
+    LocalSdrShim::instance().setBookmarksPath(
+        g_myRadioSerial.empty() ? vsDataDir() + "/bookmarks.json"
+                                : vsDataDir() + "/bookmarks-" + g_myRadioSerial + ".json");
+
+    // ── ★★ WHERE LISTENERS ARE CONNECTING FROM ────────────────────────────────────────────────
+    // Flags beside the listener list, and the top-countries chart. See vibeserver/geoip.cpp for
+    // why this is the RIRs' OWN published allocation data and not a geolocation API: no account,
+    // no licence, and — the part that matters — no visitor's address ever leaves this machine.
+    geoip::setDir(vsDataDir());
+    if (!geoip::load())
+        std::printf("VibeServer: no country data yet — downloading in the background.\n");
+    LocalSdrShim::setGeoIpHandler([](const std::string& ip) { return geoip::lookup(ip); });
+
+    // ── ★★ WHICH NETWORK an address belongs to — for the listener list and for ASN BANS ───────
+    // ★★★ THIS IS WHAT MAKES BLOCKING WORK AGAINST ABUSE. A single address is a treadmill: ban
+    //     .7 and the next request is .8. Even a /24 loses to a proxy pool spread across a
+    //     provider. Blocking the ASN blocks the whole network in one decision — which is exactly
+    //     why it also needs care, and why the page names the network you are about to block.
+    // ★ NOT from the registry files. Their opaque-id is a per-holder UUID with no name, and their
+    //   `asn` records say which AS NUMBERS were allocated to whom — not which AS announces a
+    //   given prefix. That only exists in BGP. See asndb.cpp.
+    asndb::setDir(vsDataDir());
+    vseibi::setDir(vsDataDir());
+
+    // ── ★★ THE GPU MAP — bundled files + the optional High Detail pack ───────────────────────────
+    // The bundle is found relative to the binary (vibe_mapgl.h: $exe/../lib/vibeserver/mapgl, the
+    // Mac app's Resources/mapgl, /usr/lib/vibeserver/mapgl). The detail pack lives in the machine's
+    // writable data directory — /var/lib/vibeserver/mapgl on Linux, which the unit's
+    // StateDirectory= makes ours — shared by every radio process on the box.
+    vibemapgl::setDataDir(vsDataDir() + "/mapgl");
+    {
+        const std::string b = vibemapgl::bundleDir();
+        if (b.empty()) std::printf("VibeServer: no GPU map files installed — the maps fall back to the old renderer.\n");
+        else           std::printf("VibeServer: GPU map files at %s\n", b.c_str());
+    }
+    // ★ The desktop downloader (curl) — shared with Mac Simple mode, see mapgl_curl.h.
+    vibemapgl::installCurlDownloader();
+    asndb::load();
+    LocalSdrShim::setAsnHandler([](const std::string& ip, uint32_t& asn, std::string& name) {
+        return asndb::lookup(ip, asn, name);
+    });
+    // ★ OFF THE STARTUP PATH. It is ~50 MB across five registries; doing it inline would leave
+    //   the radio silent for a minute on every boot, and a receiver that is slow to start reads
+    //   as a broken one. Refreshed at most weekly — allocations move slowly.
+    // ★★ ONE background thread for BOTH datasets, in sequence. Two threads would have the Pi
+    //    downloading and parsing ~90 MB at once while the DSP is trying to keep up — and this
+    //    machine has four cores and a radio to run. Sequential costs a minute and disturbs
+    //    nothing.
+    if (geoip::stale(7) || asndb::stale(7)) {
+        std::thread([]{
+            std::string err;
+            if (geoip::stale(7)) {
+                if (geoip::refresh(err))
+                    std::printf("VibeServer: country data ready — %d ranges.\n", geoip::count());
+                else
+                    std::printf("VibeServer: country data unavailable (%s) — listeners will show "
+                                "no flag, which is the honest answer.\n", err.c_str());
+            }
+            if (asndb::stale(7)) {
+                if (asndb::refresh(err))
+                    std::printf("VibeServer: network data ready — %d ranges.\n", asndb::count());
+                else
+                    std::printf("VibeServer: network data unavailable (%s) — network blocking "
+                                "will match nobody until it downloads.\n", err.c_str());
+            }
+        }).detach();
+    }
+
+    // ── ★★★ THE MAINTENANCE ACTIONS — the four buttons that exist INSTEAD of a web terminal ──
+    //
+    // See local_sdr_shim.cpp's /vibeserver/admin/ router for the full argument. In short: the
+    // need Stuart described ("send a reboot command from my iPhone... loft or up the allotment")
+    // is bounded — reboot, restart, update — and a terminal is an unbounded hole for a bounded
+    // need, behind a password whose day job is guarding gain sliders, on a receiver that is
+    // publicly listed and served over plain HTTP.
+    //
+    // ★★★ THE COMMANDS ARE LITERALS IN THIS FILE. Not templated, not built from any part of the
+    //     request, not read from config. `action` selects WHICH fixed string runs and can do
+    //     nothing else — so there is no argument to escape, and no injection to get wrong. The
+    //     moment one of these takes a parameter from the network, that property is gone.
+    //
+    // ★★ FIRE AND FORGET, ON A DETACHED THREAD. `reboot` never returns, and blocking the caller
+    //    would leave the admin page waiting on a socket the kernel is about to take away — which
+    //    renders as "the reboot failed" for the one action that most obviously worked.
+    // ★★ THE OUTPUT OF THE LAST MAINTENANCE ACTION. The helper tees everything it prints into
+    //    this file; the admin page polls it so "Install updates" shows apt working rather than a
+    //    button that goes silent for two minutes.
+    // ★★★ THE LOG IS ROOT'S NOW, IN /var/lib/vibeserver-maint (2026-10-03 security pass). It used
+    //     to sit in OUR state directory, where the root helper's truncate/chmod/append followed any
+    //     symlink this process left there — a compromised daemon could have pointed root's writes
+    //     at any file on the machine. The new directory is root:vibeserver 0750 and the file 0640:
+    //     we can read it for the page, and can neither replace nor delete it.
+    // ★★ SO "THE LAST RUN'S LOG IS STALE" IS DECIDED BY THE REQUEST FILE, NOT BY DELETING THE LOG.
+    //    While maintenance.request exists the helper has not started (it truncates the log BEFORE it
+    //    removes the request), so the page is told "waiting" instead of being shown the previous
+    //    run's finished output — the "first press did nothing" fault the old unlink existed to fix.
+    /* ★★★ DOWNLOAD DIAGNOSTICS (2026-10-20, Stuart: on every Linux VibeServer's admin page, not only a Portable's).
+     *  The root helper (maintenance action `diagnostics`, which runs vibeserver-diagnostics) leaves the file in its own
+     *  root-owned directory — root:vibeserver 0640, so we can READ it and can never replace or redirect it. Read with
+     *  O_NOFOLLOW, capped, scrubbed once more of the secrets THIS process knows (diag_scrub.h), named for the machine.
+     *  ★ VIBESERVER_DIAG_FILE moves it for the end-to-end test; it comes from our root-owned unit's environment. */
+    LocalSdrShim::setAdminDiagnosticsHandler([](std::string& body, std::string& name, std::string& err) -> bool {
+        const char* env = std::getenv("VIBESERVER_DIAG_FILE");
+        const std::string path = env && *env ? env : "/var/lib/vibeserver-maint/diagnostics.txt";
+        const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) { err = "no diagnostics file yet — press Download diagnostics again"; return false; }
+        char buf[65536]; ssize_t n;
+        body.clear();
+        while ((n = ::read(fd, buf, sizeof buf)) > 0) {
+            body.append(buf, (size_t)n);
+            if (body.size() > 16u * 1024 * 1024) break;          // ★ the helper caps it far lower; this is a ceiling
+        }
+        ::close(fd);
+        if (body.empty()) { err = "the diagnostics file is empty — press Download diagnostics again"; return false; }
+        std::vector<std::string> secrets;
+        vsconfig::ServerConfig sc; std::string e;
+        if (!vsconfig::loadServer(g_configPath, sc, e)) sc = g_serverConfig;
+        secrets.push_back(sc.adminPass); secrets.push_back(sc.pin);
+        for (const auto& r : sc.radios) secrets.push_back(r.pin);
+        {   // the directory key (directory.cpp keeps it in the data directory's directory.json)
+            std::ifstream f(vsDataDir() + "/directory.json"); std::stringstream ss; ss << f.rdbuf();
+            const std::string d = ss.str(); const size_t k = d.find("\"key\":\"");
+            if (k != std::string::npos) { const size_t a = k + 7, b = d.find('"', a); if (b != std::string::npos) secrets.push_back(d.substr(a, b - a)); }
+        }
+        body = vsdiag::scrubSecrets(std::move(body), secrets);
+        char host[256] = {0}; ::gethostname(host, sizeof host - 1);
+        char ts[32]; const time_t now = ::time(nullptr); struct tm tmv{}; ::localtime_r(&now, &tmv);
+        std::strftime(ts, sizeof ts, "%Y%m%d-%H%M%S", &tmv);
+        name = vsdiag::fileName(host, ts);
+        return true;
+    });
+
+#if defined(__linux__) && !defined(__ANDROID__)
+    /* ★★★ RECEIVE BETA UPDATES (Stuart, 2026-10-22: "user ticks it and then V12 gets offered, user unticks it V11 gets
+     *  offered instead"). Both halves are READ FROM THE SYSTEM on every status call, never remembered here:
+     *   · ticked = the beta apt source exists (the root helper's beta-on writes it, beta-off removes it) — so the box
+     *     can never show a tick that apt does not act on, whoever changed the file;
+     *   · the offer = what the helper last worked out from apt (update-offer, root:vibeserver 0640 in its own
+     *     directory, read with O_NOFOLLOW like the log). An offer written under the OTHER tick state is marked
+     *     stale rather than shown, so the page never says "back to stable" with beta ticked. */
+    LocalSdrShim::setUpdateOfferHandler([]() -> std::string {
+        struct stat bl{};
+        const bool beta = ::lstat("/etc/apt/sources.list.d/vibesdr-beta.list", &bl) == 0 && S_ISREG(bl.st_mode);
+        std::string fBeta, installed, offer, version, checked;
+        const int fd = ::open("/var/lib/vibeserver-maint/update-offer", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd >= 0) {
+            char buf[1024]; const ssize_t n = ::read(fd, buf, sizeof buf - 1); ::close(fd);
+            std::string body(buf, n > 0 ? (size_t)n : 0), line;
+            std::istringstream in(body);
+            while (std::getline(in, line)) {
+                const size_t eq = line.find('=');
+                if (eq == std::string::npos) continue;
+                const std::string k = line.substr(0, eq);
+                std::string v;
+                // ★ A version's characters and nothing else — this lands in JSON and on a page.
+                for (char c : line.substr(eq + 1))
+                    if (std::isalnum((unsigned char)c) || c == '.' || c == '+' || c == '~' || c == ':' || c == '-') v += c;
+                if (k == "beta") fBeta = v; else if (k == "installed") installed = v;
+                else if (k == "offer") offer = v; else if (k == "version") version = v;
+                else if (k == "checked") checked = v;
+            }
+        }
+        const bool stale = !offer.empty() && fBeta != (beta ? "1" : "0");
+        std::string j = std::string("{\"beta\":") + (beta ? "true" : "false");
+        j += ",\"installed\":\"" + installed + "\"";
+        j += ",\"offer\":\"" + (stale ? std::string() : offer) + "\"";
+        j += ",\"version\":\"" + (stale ? std::string() : version) + "\"";
+        j += std::string(",\"stale\":") + (stale ? "true" : "false");
+        j += ",\"checked\":" + std::to_string(checked.empty() ? 0LL : std::atoll(checked.c_str()));
+        /* ★★ A NEW CARD'S ONE UPDATE CHECK (2026-10-28): present only on a card built to do it (the image's arm file).
+         *  `state` is the helper's record on the settings partition — "" = never run (the setup page then asks for it,
+         *  once), checking | downloading | installing while it runs, then updated | uptodate | offline | failed |
+         *  cancelled. Written BEFORE anything touches the network, so a run that died (power cut) reads as its last
+         *  step — the page reports it as not finished, and nothing ever runs it again. */
+        if (::access("/etc/vibeserver-pocket/first-update", F_OK) == 0) {
+            std::string fs, ffrom, fto, fwhy;
+            struct stat fst{};
+            const bool there = ::lstat("/var/lib/vibeserver-pocket/first-update", &fst) == 0;
+            const int ff = ::open("/var/lib/vibeserver-pocket/first-update", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            if (ff >= 0) {
+                char buf[512]; const ssize_t n = ::read(ff, buf, sizeof buf - 1); ::close(ff);
+                std::istringstream in(std::string(buf, n > 0 ? (size_t)n : 0));
+                std::string line;
+                while (std::getline(in, line)) {
+                    const size_t eq = line.find('=');
+                    if (eq == std::string::npos) continue;
+                    const std::string k = line.substr(0, eq);
+                    std::string v;
+                    for (char c : line.substr(eq + 1))
+                        if (std::isalnum((unsigned char)c) || c == '.' || c == '+' || c == '~' || c == ':' || c == '-') v += c;
+                    if (k == "state") fs = v; else if (k == "from") ffrom = v; else if (k == "to") fto = v; else if (k == "why") fwhy = v;
+                }
+            }
+            if (there && fs.empty()) fs = "failed";   // ★ a record that cannot be read still means "it ran" — never again
+            j += ",\"first\":{\"state\":\"" + fs + "\",\"from\":\"" + ffrom + "\",\"to\":\"" + fto
+               + "\",\"why\":\"" + fwhy + "\"}";
+        }
+        j += "}";
+        return j;
+    });
+#endif
+
+    LocalSdrShim::setAdminLogHandler([](std::string& text, bool& running, int& exitCode) {
+        text.clear(); running = false; exitCode = 0;
+        struct stat rq{};
+        if (::lstat("/var/lib/vibeserver/maintenance.request", &rq) == 0) {
+            // ★ Bounded: a helper that never runs (path unit disabled, package half-removed) must
+            //   not leave the page saying "waiting" for ever — that is a silent no-op by another name.
+            if (std::time(nullptr) - (std::time_t)rq.st_mtime > 60) {
+                text = "The maintenance helper has not picked up the request after a minute — "
+                       "is vibeserver-maintenance.path enabled? (sudo systemctl enable --now "
+                       "vibeserver-maintenance.path)";
+                exitCode = 1;
+                return;
+            }
+            text = "Waiting for the maintenance helper to start…";
+            running = true;
+            return;
+        }
+        // ★ O_NOFOLLOW for symmetry with every other read here; the directory is root's, so a link
+        //   cannot appear in it, but if one ever did this refuses it instead of reading through it.
+        const int fd = ::open("/var/lib/vibeserver-maint/maintenance.log", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) return;
+        FILE* f = ::fdopen(fd, "rb");
+        if (!f) { ::close(fd); return; }
+        // ★ Tail, not the whole file: an apt run can print a lot, and this is polled every
+        //   second. The page only ever shows the end of it anyway.
+        fseek(f, 0, SEEK_END);
+        long len = ftell(f);
+        const long kMax = 16 * 1024;
+        if (len > kMax) { fseek(f, len - kMax, SEEK_SET); len = kMax; } else fseek(f, 0, SEEK_SET);
+        text.resize((size_t)len);
+        const size_t got = fread(&text[0], 1, (size_t)len, f);
+        text.resize(got);
+        fclose(f);
+        // ★★ RUNNING IS THE ABSENCE OF THE END MARKER, which the helper writes from an EXIT trap
+        //    so it appears even when the action fails. Deciding this any other way (asking
+        //    systemd, timing out) would leave a crashed action looking like a busy one.
+        const std::string kDone = "__VIBESERVER_DONE__";
+        const size_t at = text.rfind(kDone);
+        if (at == std::string::npos) { running = !text.empty(); return; }
+        exitCode = atoi(text.c_str() + at + kDone.size());
+        text.erase(at);                       // the marker is plumbing, not something to show
+        while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+    });
+
+    LocalSdrShim::setAdminActionHandler([](const std::string& action, std::string& err) -> bool {
+        // ★★★ WRITE A REQUEST; DO NOT TRY TO BECOME ROOT. The unit sets NoNewPrivileges=yes, so
+        //     sudo can never work here however correct the sudoers file is — sudo says so itself:
+        //     "The 'no new privileges' flag is set, which prevents sudo from running as root."
+        //     The choice was to weaken the sandbox or to stop asking the daemon to elevate. This
+        //     is the second: systemd watches for this file (vibeserver-maintenance.path) and runs
+        //     a ROOT helper that owns the list of permitted actions.
+        //     ★★ It is also a tighter boundary than sudo was. The whitelist now lives in a
+        //        root-owned script this process cannot write to, so a compromised daemon can ask
+        //        for one of five things by name and nothing else. Same argument as refusing a web
+        //        terminal, one layer down.
+        //     ★ Validated HERE TOO, so a typo never reaches the helper and the admin page gets an
+        //       immediate answer rather than silence.
+        // ★ sdrplay-restart is asked for by the stall watchdog, never drawn on the page: the
+        //   SDRplay API service stopped answering and only a restart of the service cures it.
+        static const char* kActions[] = { "reboot", "shutdown", "restart",
+                                          "update-check", "update", "update-all",
+                                          /* ★ The optional detail map pack — see the helper. Named
+                                           *  actions only, so this can install exactly one thing. */
+                                          "maps-install", "maps-remove",
+                                          /* ★ Performed by the shim itself (vibe_mapgl.h), never
+                                           *  by the helper; listed so the two lists agree. */
+                                          "mapgl-detail-install", "mapgl-detail-remove",
+                                          "sdrplay-restart",
+                                          /* ★ Download diagnostics: the helper builds the file, the
+                                           *  handler below serves it (2026-10-20). */
+                                          "diagnostics",
+                                          /* ★★ RECEIVE BETA UPDATES (2026-10-22): the tick-box adds or removes
+                                           *  the beta apt source; update-stable is the one DOWNGRADE, sent only
+                                           *  by a person pressing BACK TO STABLE — never by the schedule, which
+                                           *  sends `update` (--only-upgrade). See the helper. */
+                                          "beta-on", "beta-off", "update-stable",
+                                          /* ★★ A NEW CARD'S ONE UPDATE CHECK (2026-10-28) — see the helper's
+                                           *  first_update. Cancel is handled just below, never by the helper. */
+                                          "first-update", "first-update-cancel" };
+        bool known = false;
+        for (const char* a : kActions) if (action == a) { known = true; break; }
+        if (!known) { err = "unknown action: " + action; return false; }
+
+        /* ★★ CANCEL THE NEW CARD'S UPDATE CHECK. The helper is BUSY with it (a oneshot; a second request would wait
+         *  behind it), so Cancel is not a request: it is one empty file in our own directory that the running helper
+         *  looks for every second. Only its existence is read there, never its contents. The helper stops a download
+         *  and leaves the installed VibeServer as it was; once dpkg has started it lets it finish (and says so). */
+        if (action == "first-update-cancel") {
+            const int fd = ::open("/var/lib/vibeserver/first-update.cancel",
+                                  O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0640);
+            if (fd < 0 && errno != EEXIST) { err = "could not write the cancel request"; return false; }
+            if (fd >= 0) ::close(fd);
+            std::printf("VibeServer: first-update cancel requested\n");
+            return true;
+        }
+        // ★ The helper is what makes any of this possible; if it is not installed, say that
+        //   plainly instead of writing a request nothing will ever read.
+        if (::access("/usr/lib/vibeserver/vibeserver-maintenance", X_OK) != 0) {
+            err = "maintenance actions are not available on this server "
+                  "(the helper is not installed — reinstalling the package restores it)";
+            return false;
+        }
+
+        const std::string path = "/var/lib/vibeserver/maintenance.request";
+        // ★★ Write to a temp file and rename. systemd's PathExists= fires the moment the name
+        //    appears, so a partially-written file could be read before the action is complete —
+        //    rename is atomic and cannot be seen half-done.
+        const std::string tmp = path + ".tmp";
+        FILE* f = fopen(tmp.c_str(), "w");
+        if (!f) {
+            err = "could not write the maintenance request (is /var/lib/vibeserver writable?)";
+            return false;
+        }
+        fputs(action.c_str(), f);
+        fclose(f);
+        if (rename(tmp.c_str(), path.c_str()) != 0) {
+            remove(tmp.c_str());
+            err = "could not submit the maintenance request";
+            return false;
+        }
+        /* ★★★ THE LAST ACTION'S LOG IS NO LONGER CLEARED HERE. Until 2026-10-03 this unlinked it so
+         *  the page's first poll could not read the PREVIOUS run's finished output in the second
+         *  before the helper started (Stuart, 2026-09-10: "it didn't look like it was doing anything
+         *  until I pressed it a 2nd time"). The log now lives in a root-owned directory we cannot
+         *  write to, and the same fault is closed by the log handler instead: while the request
+         *  file exists, the page is told "waiting", never shown the old log. */
+        std::printf("VibeServer: maintenance '%s' requested\n", action.c_str());
+        return true;
+    });
+
+    while (!g_stop) {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        // ★ The DSP path only raises a FLAG; the write happens here, off that thread.
+        LocalSdrShim::instance().saveSpectrogramIfDue();
+        LocalSdrShim::instance().saveConnLogIfDue();
+        // ★ The heartbeat that makes a crashed radio give its slot back — see refreshOccupancy.
+        LocalSdrShim::instance().refreshOccupancy();
+        // ★ The pocket hotspot's state is read by its own thread, started with the front door (see there).
+        // ★★ THE MOVING LOCATION, every 10 s, in every process (the door writes it; radios serve it too).
+        {
+            static int locTick = 0;
+            static std::string lastKey = "?";
+            if (++locTick >= 10) {
+                locTick = 0;
+                bool ch; const auto mv = vsmoveloc::current(ch);
+                const std::string key = mv.valid ? (mv.region ? "r:" : "t:") + mv.label : std::string();
+                if (key != lastKey) {
+                    const bool first = lastKey == "?";
+                    lastKey = key;
+                    if (!first) {
+                        publishLocation(g_locOpts, mv.valid ? &mv : nullptr);
+                        if (g_amFrontDoor.load() && g_applyDirectory) g_applyDirectory(g_serverConfig, false);
+                    }
+                }
+            }
+        }
+
+        // ── ★★★ SCHEDULED UPDATES ────────────────────────────────────────────────────────
+        // ★★ Two independent schedules. They ask the SAME helper the admin page's buttons ask,
+        //    by writing the same request file — one path to privilege, one action whitelist.
+        // ★★★ THE GUARD IS THE DATE OF THE LAST RUN, not a countdown. A countdown restarts with
+        //     the process, and this process is restarted BY the very update it performs — which
+        //     would loop.
+        {
+            static int lastSrvYday = -1, lastAllYday = -1;
+            const std::time_t now = std::time(nullptr);
+            std::tm lt{};
+            localtime_r(&now, &lt);
+            auto due = [&](int hour, int day, int& lastYday) {
+                if (hour < 0) return false;
+                if (day >= 0 && lt.tm_wday != day) return false;
+                if (lt.tm_hour != hour || lastYday == lt.tm_yday) return false;
+                lastYday = lt.tm_yday;
+                return true;
+            };
+            // ★ VibeServer first when both land on the same hour: it is the small, low-risk one,
+            //   and if the system upgrade then wants a reboot we have already taken ours.
+            std::string err;
+            if (due(o.updateSrvHour, o.updateSrvDay, lastSrvYday)) {
+                if (LocalSdrShim::instance().adminAction("update", err))
+                     std::printf("VibeServer: scheduled VibeServer update started\n");
+                else std::printf("VibeServer: scheduled update failed to start — %s\n", err.c_str());
+            }
+            if (due(o.updateAllHour, o.updateAllDay, lastAllYday)) {
+                if (LocalSdrShim::instance().adminAction("update-all", err))
+                     std::printf("VibeServer: scheduled system update started\n");
+                else std::printf("VibeServer: scheduled system update failed to start — %s\n", err.c_str());
+            }
+        }
+        if (!shim.isRunning()) {
+            std::fprintf(stderr, "VibeServer: capture stopped unexpectedly.\n");
+            break;
+        }
+        // ★★ A SAVE FROM THE SETUP PAGE ASKS FOR A RESTART. Exit cleanly and let systemd bring us
+        //    back with the new config — the settings that matter most (the channel method, the
+        //    locked window, the capture rate) are read ONCE at start, and Stuart's rule is "never
+        //    switch methods live, it is in the setup".
+        // ★ Exit 0, not a failure code: this is a requested restart, and `Restart=always` must
+        //   treat it as routine. A non-zero exit here would look like a crash in the journal of a
+        //   box nobody can see.
+        // ★ Hold off until the reply has had time to leave — see where this is set.
+        if (g_restartRequested.load() && nowMonoSecs() >= g_restartNotBefore.load()) {
+            std::printf("\nConfiguration saved — restarting to apply it.\n");
+            // ★★ SAVE BEFORE A RESTART. This is the common case by far — every settings save
+            //    restarts the server, and losing a day of history to a one-field change is what
+            //    made persistence necessary in the first place.
+            LocalSdrShim::instance().saveSpectrogram();
+            LocalSdrShim::stopMdns();
+            /* ★★★ A SAVE MUST NEVER BE ABLE TO TAKE THE RECEIVER OFF THE AIR, and without this it
+             *  could. The restart here is `return 0` and a reliance on systemd's Restart=always —
+             *  which only works if we actually EXIT. Stuart's OWRX box, 2026-09-11: the server
+             *  printed "Configuration saved — restarting to apply it", logged "local SDR stopped",
+             *  and then sat there. Seven minutes later the process was still alive (same pid),
+             *  answering nothing on 48000, with five sleeping threads and both USB devices
+             *  released. systemd never restarted it because it never died.
+             *
+             *  ★★ THE SUSPECT IS THE SDRplay TEARDOWN. That box had just been set up with an RSP1A,
+             *     and this file already records that unwinding SDRplay device selection has hung
+             *     inside the API's own shared mutex before (see the note on restartStream and
+             *     setPaused). A blocking Uninit/Release is exactly this shape.
+             *
+             *  ★ So do not depend on a clean stop to get us restarted. The spectrogram is already
+             *    saved on the line above and the config is on disk; there is nothing left worth
+             *    waiting for. If stop() has not returned in eight seconds, leave anyway — _exit
+             *    skips destructors deliberately, because a destructor is precisely what is stuck.
+             *    The kernel closes the USB handles, systemd brings us straight back.
+             *  ★ Detached, and it exits the process rather than being joined: the whole point is
+             *    that the thread it is guarding may never finish. */
+            /* ★★★ AND THE WATCHDOG'S OWN LAST WORDS MUST NOT BE ABLE TO HANG IT.
+             *
+             *  This printed its message and then did not exit. Stuart's OWRX box, 2026-09-13,
+             *  after a settings save through the tunnel:
+             *      13:58:22  Configuration saved — restarting to apply it.
+             *      13:58:31  shutdown did not complete in 8s — exiting anyway ...
+             *  and FORTY MINUTES LATER the same pid was still alive, answering nothing on 48000.
+             *  The message is proof the thread woke and reached the print; _exit() is a syscall
+             *  that cannot fail. So the hang was BETWEEN them, and the only call there was
+             *  `fflush(nullptr)` — which flushes EVERY open stream in the process, including the
+             *  popen() pipe for cloudflared and whatever stdout is attached to. A blocking flush
+             *  down a pipe nobody is draining never returns.
+             *
+             *  ★★★ THE GUARD AGAINST A HANG MUST NOT CONTAIN ONE. The whole reason this thread
+             *      exists is that something else is already stuck; anything it calls must be
+             *      bounded. write(2) is a single unbuffered syscall on a fd we know is open, and
+             *      it is what _exit's own contract expects — no destructors, no stream machinery,
+             *      no locks held by the threads we are escaping.
+             *  ★ Nothing is lost by dropping the flush: the spectrogram is saved above, the config
+             *    is on disk, and this message goes straight to fd 2 rather than through stdio. */
+            armShutdownWatchdog();   // ★ the same net the plain stop has — see there
+            LocalSdrShim::noteProcessExiting();   // ★ exit or execv next — see stopLocked (2026-10-05)
+            shim.stop();
+            // ★★★ IF NOTHING WILL BRING US BACK, BRING OURSELVES BACK. "Restart" here is `return
+            //     0` and a reliance on systemd's Restart=always — so on a box with no init, every
+            //     settings save from the Server tab KILLED THE SERVER and the page then waited for
+            //     something that was never coming, reporting "Could not reach the server."
+            //     (tgcfabian, 2026-08-09: the radio tabs saved fine because only the master save
+            //     restarts.) A save that takes the receiver off the air is the worst possible
+            //     outcome for the one control an owner must use.
+            // ★★ REAP FIRST. execve keeps our pid, so PR_SET_PDEATHSIG will NOT fire for the radio
+            //    children — they would survive, keep their devices, and the fresh instance would
+            //    fork a second set that could not open anything.
+            // ★ selfExePath() with the original argv: same binary, same flags, same --radio.
+            // ★★★ NOT "/proc/self/exe" — THAT DOES NOT EXIST ON macOS, and this was the second exec
+            //     site in this file. The first was fixed when Full mode came to the Mac;
+            //     THIS ONE WAS MISSED, so every settings save on a Mac stopped the server, failed
+            //     to bring it back, and left the setup page waiting for ever on "restarting"
+            //     (Stuart, 2026-08-11). The failure is invisible on Linux, which is exactly why
+            //     the sibling survived the first fix.
+            //     ★★ The repo's own rule, again: WHEN YOU FIX ONE, GREP FOR ITS SIBLINGS. Two
+            //        execs of the same binary, one fixed and one not, is the same shape as the
+            //        fftRate/clientBins twins and the nr/notch pair.
+            if (!haveServiceManager()) {
+                reapRadios();
+                std::printf("No service manager here, so restarting myself.\n");
+                std::fflush(stdout);
+                const std::string me = selfExePath();
+                if (!me.empty()) execv(me.c_str(), g_argv);
+                execvp(g_argv[0], g_argv);        // last resort: PATH lookup
+                std::fprintf(stderr, "VibeServer: could not restart myself (%s) — "
+                                     "start it again with: vibeserver --serve\n", strerror(errno));
+            }
+            return 0;
+        }
+    }
+
+    armShutdownWatchdog();   // ★★★ a plain stop (systemctl restart, a reboot) had NO net — see there
+    std::printf("\nStopping…\n");
+    std::fflush(stdout);
+    // ★★★ AND ON A PLAIN STOP, which is the path `systemctl restart` and a reboot actually take —
+    //     SIGTERM sets g_stop and we arrive here. The first cut of this only saved on the
+    //     SETUP-PAGE restart, so a reboot silently lost the history it was written to protect; the
+    //     edit had matched the wrong `stopMdns()` of the two. Both exits save now.
+    LocalSdrShim::instance().saveSpectrogram();
+    // ★★★ STOP THE mDNS RESPONDER, or every exit is an ABRT. It keeps a STATIC std::thread, so
+    //     at process exit its destructor runs on a still-joinable thread and std::terminate
+    //     fires: "terminate called without an active exception", status=6/ABRT in the journal on
+    //     EVERY restart from the moment advertising was first wired in (2026-08-05, 16:40 — the
+    //     timeline is what identified it, since the message names nothing).
+    //     ★ Harmless in itself, and exactly the kind of noise that hides the first REAL crash.
+    LocalSdrShim::stopMdns();
+    // ★★★ THE PROCESS ENDS HERE, so the dongle is left to the kernel — closing it after the cancel is
+    //     the libusb abort every stop of the Pi 2's radio took (see stopLocked, 2026-10-05).
+    LocalSdrShim::noteProcessExiting();
+    shim.stop();
+    return 0;
+}

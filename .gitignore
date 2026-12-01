@@ -1,0 +1,159 @@
+# Learn more https://docs.github.com/en/get-started/getting-started-with-git/ignoring-files
+
+# dependencies
+node_modules/
+
+# Expo
+.expo/
+dist/
+web-build/
+expo-env.d.ts
+
+# Native
+.kotlin/
+*.orig.*
+*.jks
+*.p8
+*.p12
+*.key
+*.mobileprovision
+
+# Metro
+.metro-health-check*
+
+# debug
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+
+# macOS
+.DS_Store
+*.pem
+
+# local env files
+.env*.local
+
+# typescript
+*.tsbuildinfo
+
+# Native build artifacts (keep source, exclude build output)
+/ios/build/
+/ios/Pods/
+/android/build/
+/android/.gradle/
+/android/app/build/
+
+# Release binaries (distributed via GitHub Releases, not repo)
+*.ipa
+*.apk
+
+# Reference assets (local dev only)
+Reference/
+
+# Android release signing secrets (NEVER commit)
+android/keystore.properties
+android/app/upload-keystore.jks
+*.keystore
+
+# stray local iOS build/derived-data dirs
+ios/build-check/
+ios/build/
+
+# local storage cleanup helper (not part of the app)
+cleanup.sh
+
+# V5 vibedsp host-test build output (dev machine only)
+android/app/src/main/cpp/vibedsp/test/build/
+
+# vibedsp host harness binary + cmake build dir
+android/app/src/main/cpp/vibedsp/test/fm_probe
+android/app/src/main/cpp/vibedsp/test/build/
+
+# Spike (WristSDR) watch build output + logs — dev machine only
+spike/WristSDR/build/
+spike/WristSDR/build-*.log
+/build/
+vibeserver/mac/AppIcon.icns
+vibeserver/mac/Resources/
+
+# Notarised VibeServer release artefacts (attached to GitHub releases, not tracked)
+VibeServer-*.zip
+
+# tvOS native project (generated once by EXPO_TV=1 prebuild, then hand-maintained — see briefs/BRIEF-tvos-app.md)
+/tvos/Pods/
+/tvos/build/
+tvos/.xcode.env.local
+
+# App Store submission helper — lives in ~/.appstoreconnect/tools/, carries private contact details
+scripts/asc-submit.py
+
+# Wrangler local cache — contained a Cloudflare account id and personal email
+.wrangler/
+
+# Scratch probe scripts left at the root
+fr2.mjs
+
+# SDRplay headers staged into the build context at publish time — theirs to license,
+# so they are copied from the build machine per build and never committed. See
+# scripts/publish-apt-docker.sh and vibeserver/linux/Dockerfile.build.
+vibeserver/linux/sdrplay-inc/
+
+# cloudflared for Android — 27 MB, rebuilt by tools/cloudflared-android/build.sh
+android/app/src/main/cpp/cloudflared/
+
+# ★ cloudflared binaries we SHIP but do not author — fetched by tools/cloudflared-desktop/fetch.sh.
+#   Committing 110 MB of somebody else's release artefacts would bloat every clone for ever.
+tools/cloudflared-desktop/bin/
+
+# Tunnel-drop debugging harness — a scratch probe, not release material. It was swept into a
+# release commit by `git add -A` on 2026-08-26 and taken back out before it reached GitHub.
+.ws-hold.mjs
+tools/vibeiq/out/
+
+# ★ Sanitiser build trees (scripts/sanitize-tests.sh). Separate directories on purpose: a
+#   sanitised object must never find its way into a release binary.
+build-san/
+vibeserver/build-san/
+
+# Fuzzing artefacts (scripts/fuzz-dab.sh). ★ The corpus is worth keeping ON DISK — it is what
+# makes the next run start where the last one stopped — but it is 7.6 MB of generated inputs
+# after four minutes and grows without limit, so it stays local. A crash file is the thing to
+# commit, and only with the fix that closes it.
+vibeserver/build-fuzz/
+vibeserver/fuzz-crashes/
+vibeserver/fuzz-corpus/
+
+# Map vector source cache (scripts/gen-map-data.mjs) — ~66 MB of Natural Earth / GeoNames /
+# OurAirports / NGA downloads. Kept ON DISK so re-running the generator while tuning the tier and
+# rounding rules is cheap, but it is somebody else re-publishable data, never a build input.
+.mapdata-cache/
+
+# ★ The directory SERVES the map data but does not OWN it: assets/mapdata/v1 is the single source,
+#   and scripts/sync-mapdata.sh copies it here before a wrangler deploy. Committing both doubles a
+#   48 MB dataset in the repo and creates a second copy to forget to regenerate.
+directory/public/mapdata/
+# ★ Same reasoning for the shared basemap renderer: web/mapkit/vibemap.js is the one source, and
+#   scripts/gen-vibemap-source.mjs copies it here (and embeds it for the app) before a deploy. A
+#   committed copy is a copy to forget to regenerate, and a stale one deploys just as cleanly.
+directory/public/mapkit/
+# The packaged detail tarball is a release artefact, rebuilt by gen-map-data.mjs on demand.
+dist/mapdata/
+
+# GPU map tile packs (scripts/gen-map-tiles.mjs) — large build output, never committed
+/build/maptiles/
+
+# ★ Build artefacts that had been committed (audit 2026-10-03). The JS bundle is generated fresh
+#   by the React Native Gradle plugin into app/build/generated/assets/react/<variant>/ for every
+#   release; a copy in src/main/assets was a July snapshot that debug APKs packaged as a fallback.
+#   The vibedsp host-test build trees carry .o files, binaries and the build machine's paths.
+android/app/src/main/assets/index.android.bundle
+android/app/src/main/cpp/vibedsp/test/build-*/
+
+# ★ Expo export output (was committed once, 2026-06; nothing reads it)
+dist-ios-tmp/
+
+# Claude Code: per-machine approvals can hold the full text of a command, secrets included (Ars Technica,
+# 2026-11-09). Ignored here, not only in a global ignore file that a new Mac or a fresh clone may not have.
+.claude/settings.local.json
+.claude/*.local.json
+CLAUDE.local.md

@@ -1,0 +1,384 @@
+/**
+ * decoders.ts — /ws/dxcluster client (RTTY, NAVTEX, WEFAX, SSTV, FT8/FT4 spots).
+ *
+ * The decoders all run SERVER-SIDE in the shim — no WASM, no Emscripten, no DSP
+ * in the browser. We attach, and it streams back decoded text / image lines /
+ * spots. This is the same channel the old UberSDR skin used, so the framing is
+ * long-established; the layouts below were read out of local_sdr_shim.cpp
+ * (startDecoder :1770, startWefax :1794, startSstv :1844, emitSpot :1233).
+ *
+ * Wire formats (all binary except spots, which are JSON text):
+ *
+ *   FSK (RTTY / NAVTEX)
+ *     0x01 | u64 BE timestamp | u32 BE length | UTF-8 text
+ *     0x03 | u8 state
+ *     0x07 | u32 BE clean | u32 BE repaired | u32 BE lost   NAVTEX: one message's FEC count, after its NNNN
+ *
+ *   WEFAX
+ *     0x01 | u32 BE line | u32 BE width | width bytes greyscale
+ *     0x02 = image start,  0x03 = image stop
+ *
+ *   SSTV
+ *     0x07 | u32 BE width | u32 BE height        image start
+ *     0x01 | u32 BE y | u32 BE width | width*3 RGB
+ *     0x02 | u16 BE len | name                   mode detected
+ *     0x03 | 0x00 | u16 BE len | text            status
+ *     0x04                                       sync
+ *     0x05 | u32                                 complete
+ *     0x08                                       redraw start
+ *
+ *   FT8 / FT4 (text frame)
+ *     {"type":"digital_spot","data":{mode,callsign,snr,frequency,band,grid,timestamp}}
+ *
+ * NB WEFAX and SSTV BOTH use 0x01 for a line, with different payloads — so
+ * frames can only be parsed against the decoder currently attached. Never sniff.
+ */
+
+import { withAuth, type AuthState } from './auth';
+import { wsBase } from './origin';
+import { guard, guardCallbacks, guardJson } from '../../../src/services/faultLog';
+
+export type DecoderMode = 'rtty' | 'navtex' | 'wefax' | 'sstv' | 'rds' | 'time' | null;
+
+export interface Spot {
+  mode: 'FT8' | 'FT4';
+  callsign: string;
+  snr: number;
+  frequency: number;   // RF Hz (dial + audio offset, computed server-side)
+  band: string;        // e.g. "20m" — the shim works this out
+  grid: string;        // Maidenhead, may be empty
+  timestamp: number;   // ms
+}
+
+export interface DecoderCallbacks {
+  /** Decoded characters (RTTY/NAVTEX), appended as they arrive. */
+  onText?: (text: string) => void;
+  /** Decoder lock/idle state (RTTY/NAVTEX). */
+  onState?: (state: number) => void;
+  /** ★ RTTY AUTO's tuning guide (server 0x06 | i16 BE): audio-pitch move in Hz (+ = up), 0 = fine. */
+  onTuneHint?: (audioHz: number) => void;
+  /** ★ NAVTEX: the message just closed by NNNN, as the server's FEC counted it (0x07, 2026-10-05). */
+  onNavtexFec?: (fec: { clean: number; repaired: number; lost: number }) => void;
+  /** A new image is starting. height is 0 for WEFAX (it grows without bound). */
+  onImageStart?: (width: number, height: number) => void;
+  /** One image line. `rgb` is true for SSTV (3 bytes/px), false for WEFAX (grey). */
+  onImageLine?: (y: number, width: number, px: Uint8Array, rgb: boolean) => void;
+  onImageDone?: () => void;
+  /** SSTV 0x08: the server is about to repaint the CURRENT picture with its slant/offset fixed. */
+  onImageRedraw?: () => void;
+  /** SSTV mode name, e.g. "Martin 1". */
+  onSstvMode?: (name: string) => void;
+  onStatus?: (text: string) => void;
+  /** WEFAX transmission phase (server 0x04): 0 standing by, 1 start tone, 2 phasing, 3 receiving chart, 4 stop tone. */
+  onWefaxPhase?: (phase: number) => void;
+  /** An FT8/FT4 decode. */
+  onSpot?: (spot: Spot) => void;
+  /** ★★ The server REFUSED a decoder — most often because every decoder slot on the box is in use.
+   *  `message` is the server's own words, shown as they are (one definition, every client). */
+  onRefused?: (message: string, what: 'decoder' | 'spots') => void;
+  onOpen?: () => void;
+  onClose?: () => void;
+}
+
+/** Attach parameters. Defaults match the shim's own (startDecoder). */
+export interface DecoderParams {
+  center_frequency?: number;
+  shift?: number;
+  baud_rate?: number;
+  encoding?: string;
+  framing?: string;
+  inverted?: boolean;
+  // WEFAX
+  lpm?: number;
+  image_width?: number;
+  carrier?: number;
+  deviation?: number;
+  use_phasing?: boolean;
+  auto_start?: boolean;
+  auto_stop?: boolean;
+}
+
+/** The shim's extension names. */
+const EXT: Record<Exclude<DecoderMode, null>, string> = {
+  rtty: 'fsk',
+  // ★ Not an audio decoder — attaching 'rds' turns on the extended RDS stream. It goes
+  // through the decoder path deliberately: selecting it IS the toggle, so the cost is paid
+  // only while it is open (see briefs/BRIEF-rds-receiver.md).
+  rds: 'rds',
+  navtex: 'navtex',
+  wefax: 'wefax',
+  sstv: 'sstv',
+  // ★ The time signals. One extension; WHICH station is a parameter, exactly as RTTY's shift and
+  //   baud are — they share a decoder and differ only in how the seconds are marked.
+  time: 'time',
+};
+
+export class DecoderClient {
+  private ws: WebSocket | null = null;
+  private url: string;
+  private cb: DecoderCallbacks;
+  private closedByUs = false;
+  /** The parameters the current decoder was attached with, so a reconnect restores it exactly. */
+  private params: DecoderParams = {};
+  /** What's attached — REQUIRED to parse frames (0x01 is ambiguous). */
+  private mode: DecoderMode = null;
+  private spotsOn = false;
+  /** connect() has been called (the page is live) — the socket itself opens only when wanted, see _sync. */
+  private enabled = false;
+  private idleTimer: ReturnType<typeof setTimeout> | null = null;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(host: string, auth: AuthState, cb: DecoderCallbacks, sessionId = '') {
+    // ★ Same rule as every other URL: an https page cannot open a ws:// socket. See origin.ts.
+    // ★★★ WITH THE SESSION ID, like the spectrum and audio sockets. This socket carried none, so on
+    //     a per-VFO server the decoders could not tell WHOSE audio to decode and fell back to "the
+    //     first listener": another listener's WEFAX replaced your RTTY, and FT8 decoded somebody
+    //     else's frequency (Pi 500, 2026-09-30). The app has always sent it.
+    const q = sessionId ? `/ws/dxcluster?user_session_id=${encodeURIComponent(sessionId)}` : '/ws/dxcluster';
+    this.url = `${wsBase(host)}${withAuth(q, auth)}`;
+    this.cb = guardCallbacks('web-ui', cb);   // ★ a decoder panel that throws stays its own problem
+  }
+
+  /* ★★★ OPENED ONLY WHILE SOMETHING IS RUNNING (Stuart, 2026-10-10: "make the connection as efficient as possible,
+   *  minimal data rate"; "light everywhere — light on CPU on client and server and light on data"). This socket was
+   *  opened at page load and held for the life of the page, whether or not a decoder was ever started:
+   *   • behind the Cloudflare tunnel it carried nothing, was cut at ~100 s idle and reconnected for ever — the
+   *     console "as long as my arm";
+   *   • on a shared dial the server MIRRORS a running decoder to every decoder socket, and this client throws
+   *     frames away unless a decoder of its OWN is attached (_handleBinary) — data and server work for nothing;
+   *   • one more socket, thread and peer per listener on the server, for most listeners who never decode.
+   *  Now: connect() only enables. The socket opens when a decoder is attached or spots switched on, and closes
+   *  IDLE_CLOSE_MS after the last one stops (a grace, so switching RTTY → NAVTEX does not reconnect). Callers are
+   *  unchanged — attach/detach/setSpots drive it. */
+  connect() {
+    this.enabled = true;
+    this._sync();
+  }
+
+  private static readonly IDLE_CLOSE_MS = 8000;
+  private _wanted() { return this.enabled && (this.mode !== null || this.spotsOn); }
+  private _sync() {
+    if (this._wanted()) {
+      if (this.idleTimer !== null) { clearTimeout(this.idleTimer); this.idleTimer = null; }
+      if (!this.ws && this.retryTimer === null) this._open();
+    } else if (this.ws && this.idleTimer === null) {
+      this.idleTimer = setTimeout(() => {
+        this.idleTimer = null;
+        if (!this._wanted()) this._drop();
+      }, DecoderClient.IDLE_CLOSE_MS);
+    }
+  }
+  private _drop() {
+    const ws = this.ws;
+    this.ws = null;
+    if (ws) { ws.onclose = null; ws.onmessage = null; ws.onerror = null; try { ws.close(); } catch { /* gone */ } }
+  }
+
+  private _open() {
+    this.closedByUs = false;
+    const ws = new WebSocket(this.url);
+    ws.binaryType = 'arraybuffer';
+    this.ws = ws;
+    ws.onopen = () => {
+      this.cb.onOpen?.();
+      // Re-assert across reconnects — the shim keeps no per-client state.
+      // ★★★ WITH THE PARAMETERS, and that was the bug: this re-attached the MODE alone, so every
+      //     reconnect silently reverted the decoder to the server's DEFAULTS. Selecting RWM gave
+      //     "[RWM] reading the minute" and then, moments later, "[MSF] …" — the station had been
+      //     thrown away and msf is the default (Stuart, 2026-08-11).
+      //     ★★ It was never specific to the time decoder: RTTY's shift, baud, encoding and
+      //        inversion, and WEFAX's LPM, were dropped the same way and silently reverted. The
+      //        time decoder only made it VISIBLE, because it prints the station's name.
+      if (this.mode) this._sendAttach(this.mode, this.params);
+      if (this.spotsOn) this._send({ type: 'subscribe_digital_spots' });
+    };
+    // ★ Guarded per message — dropped, counted and logged (faultLog), never silent.
+    ws.onmessage = (e) => {
+      if (typeof e.data === 'string') this._handleText(e.data);
+      else {
+        const buf = e.data as ArrayBuffer;
+        guard('web-decoder', 'binary', () => this._handleBinary(buf), `len=${buf.byteLength}`);
+      }
+    };
+    ws.onclose = () => {
+      if (this.ws !== ws) return;          // superseded or dropped on purpose
+      this.ws = null;
+      this.cb.onClose?.();
+      // ★ Reconnect only while something still needs it — an idle page leaves it closed.
+      if (!this.closedByUs && this._wanted() && this.retryTimer === null) {
+        this.retryTimer = setTimeout(() => { this.retryTimer = null; if (this._wanted() && !this.ws) this._open(); }, 3000);
+      }
+    };
+    ws.onerror = () => {};
+  }
+
+  close() {
+    this.closedByUs = true;
+    this.enabled = false;
+    if (this.idleTimer !== null) { clearTimeout(this.idleTimer); this.idleTimer = null; }
+    if (this.retryTimer !== null) { clearTimeout(this.retryTimer); this.retryTimer = null; }
+    this._drop();
+  }
+
+  private _send(o: Record<string, unknown>) {
+    const ws = this.ws;
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(o));
+  }
+
+  private _sendAttach(mode: Exclude<DecoderMode, null>, params: DecoderParams = {}) {
+    this._send({ type: 'audio_extension_attach', extension_name: EXT[mode], ...params });
+  }
+
+  /** Attach a decoder (detaching whatever was running). */
+  attach(mode: Exclude<DecoderMode, null>, params: DecoderParams = {}) {
+    this.mode = mode;
+    // ★ Remembered so a reconnect can re-assert the SAME decoder, not the default one.
+    this.params = params;
+    if (this.ws?.readyState === WebSocket.OPEN) this._sendAttach(mode, params);
+    else this._sync();                     // opening: onopen re-asserts mode + params
+  }
+
+  detach() {
+    if (!this.mode) return;
+    this.mode = null;
+    this.params = {};
+    this._send({ type: 'audio_extension_detach' });
+    this._sync();
+  }
+
+  /** FT8/FT4 spots run independently of the text/image decoders. */
+  setSpots(on: boolean) {
+    if (this.spotsOn === on) return;
+    this.spotsOn = on;
+    if (this.ws?.readyState === WebSocket.OPEN) this._send({ type: on ? 'subscribe_digital_spots' : 'unsubscribe_digital_spots' });
+    this._sync();                          // opening: onopen subscribes
+  }
+
+  get attached(): DecoderMode { return this.mode; }
+  get spotsEnabled(): boolean { return this.spotsOn; }
+
+  // ── Inbound ────────────────────────────────────────────────────────────────
+
+  private _handleText(raw: string) {
+    guardJson('web-decoder', raw, (m) => this._handleMessage(m));
+  }
+
+  private _handleMessage(msg: any) {
+    if (msg.type === 'decoder_refused') {
+      // ★★ FORGET WHAT WAS REFUSED, so a reconnect does not ask again and again: the onopen handler
+      //    re-asserts `mode` and `spotsOn`, which is exactly right for a decoder that was RUNNING and
+      //    exactly wrong for one the server said no to. The listener asks again when they choose to.
+      const what = msg.what === 'spots' ? 'spots' : 'decoder';
+      if (what === 'spots') this.spotsOn = false; else { this.mode = null; this.params = {}; }
+      this._sync();
+      this.cb.onRefused?.(String(msg.message || 'The server could not start that decoder.'), what);
+      return;
+    }
+    if (msg.type === 'digital_spot' && msg.data) {
+      const d = msg.data;
+      this.cb.onSpot?.({
+        mode: d.mode === 'FT4' ? 'FT4' : 'FT8',
+        callsign: d.callsign ?? '',
+        snr: d.snr ?? 0,
+        frequency: d.frequency ?? 0,
+        band: d.band ?? '',
+        grid: d.grid ?? '',
+        timestamp: d.timestamp ?? Date.now(),
+      });
+    }
+  }
+
+  private _handleBinary(buf: ArrayBuffer) {
+    if (buf.byteLength < 1) return;
+    const dv = new DataView(buf);
+    const op = dv.getUint8(0);
+
+    // Frames are only meaningful against the attached decoder — 0x01 means
+    // "text" for FSK, "greyscale line" for WEFAX and "RGB line" for SSTV.
+    switch (this.mode) {
+      case 'rtty':
+      case 'navtex':
+      // ★ Same text framing: a decoded minute, and the state/carrier lines that say what the
+      //   decoder is doing WHILE it waits — a panel silent for a minute looks broken.
+      case 'time':
+        if (op === 0x01 && buf.byteLength >= 13) {
+          const len = dv.getUint32(9, false);           // big-endian
+          const text = new TextDecoder().decode(new Uint8Array(buf, 13, Math.min(len, buf.byteLength - 13)));
+          if (text) this.cb.onText?.(text);
+        } else if (op === 0x03 && buf.byteLength >= 2) {
+          this.cb.onState?.(dv.getUint8(1));
+        } else if (op === 0x06 && buf.byteLength >= 3 && this.mode === 'rtty') {
+          this.cb.onTuneHint?.(dv.getInt16(1, false));
+        } else if (op === 0x07 && buf.byteLength >= 13 && this.mode === 'navtex') {
+          this.cb.onNavtexFec?.({ clean: dv.getUint32(1, false), repaired: dv.getUint32(5, false), lost: dv.getUint32(9, false) });
+        }
+        return;
+
+      case 'wefax':
+        if (op === 0x01 && buf.byteLength >= 9) {
+          const line = dv.getUint32(1, false);
+          const width = dv.getUint32(5, false);
+          const px = new Uint8Array(buf, 9, Math.min(width, buf.byteLength - 9));
+          this.cb.onImageLine?.(line, width, px, false);
+        } else if (op === 0x02) {
+          this.cb.onImageStart?.(0, 0);                 // width arrives with the first line
+        } else if (op === 0x03) {
+          this.cb.onImageDone?.();
+        } else if (op === 0x04 && buf.byteLength >= 2) {
+          this.cb.onWefaxPhase?.(dv.getUint8(1));
+        } else if (op === 0x08) {
+          // ★ The decoder's own account of a phasing decision (2026-10-07) — for whoever opens the console.
+          console.info('[wefax]', new TextDecoder().decode(new Uint8Array(buf, 1)));
+        }
+        return;
+
+      case 'sstv':
+        switch (op) {
+          case 0x07:
+            if (buf.byteLength >= 9) {
+              this.cb.onImageStart?.(dv.getUint32(1, false), dv.getUint32(5, false));
+            }
+            return;
+          case 0x01:
+            if (buf.byteLength >= 9) {
+              const y = dv.getUint32(1, false);
+              const w = dv.getUint32(5, false);
+              const px = new Uint8Array(buf, 9, Math.min(w * 3, buf.byteLength - 9));
+              this.cb.onImageLine?.(y, w, px, true);
+            }
+            return;
+          case 0x02:
+            if (buf.byteLength >= 3) {
+              const len = dv.getUint16(1, false);
+              this.cb.onSstvMode?.(
+                new TextDecoder().decode(new Uint8Array(buf, 3, Math.min(len, buf.byteLength - 3))));
+            }
+            return;
+          case 0x03:
+            if (buf.byteLength >= 4) {
+              const len = dv.getUint16(2, false);        // note the 0x00 pad byte at [1]
+              this.cb.onStatus?.(
+                new TextDecoder().decode(new Uint8Array(buf, 4, Math.min(len, buf.byteLength - 4))));
+            }
+            return;
+          case 0x05:
+            this.cb.onImageDone?.();
+            return;
+          case 0x08:
+            // ★★ A REDRAW IS NOT A NEW PICTURE (audit 2026-10-04, decoders.ts:303 / main.ts:11514). This
+            //    called onImageStart, so the web client banked the UNCORRECTED copy as PREV (the
+            //    picture had just completed) and drew the corrected one on a fresh 600-line canvas —
+            //    every slant-corrected SSTV picture left its own crooked twin behind as PREV. The app
+            //    (DecoderClient.ts) ignores 0x08 and lets the repainted lines land in place; so now
+            //    does this, through onImageRedraw.
+            this.cb.onImageRedraw?.();
+            return;
+          default:
+            return;                                      // 0x04 sync — nothing to show
+        }
+
+      default:
+        return;   // nothing attached; spots arrive as text, not here
+    }
+  }
+}
